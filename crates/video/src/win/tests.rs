@@ -1,6 +1,7 @@
 //! GPU pipeline tests on the real hardware: BGRA texture → video processor → hardware
-//! encoder → Media Foundation decoder. They skip (pass) on machines without a
-//! hardware encoder, e.g. CI VMs.
+//! encoder → Media Foundation decoder. They skip (pass) when a required hardware
+//! encoder or Media Foundation decoder isn't available, e.g. CI VMs or machines
+//! without the optional HEVC/AV1 Video Extensions.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -115,6 +116,10 @@ fn roundtrip(codec: VideoCodec, src_w: u32, src_h: u32, n: u32) {
     let bytes: usize = frames.iter().map(|f| f.data.len()).sum();
     eprintln!("{} frames, {bytes} bytes", frames.len());
 
+    if !super::decoder::available(codec) {
+        eprintln!("no Media Foundation {} decoder: skipping decode", codec.name());
+        return;
+    }
     let mut dec = MfDecoder::new(codec).unwrap();
     eprintln!("{} decoder: {}", codec.name(), dec.name);
     let mut decoded = vec![];
@@ -163,6 +168,46 @@ fn gpu_downscale() {
 }
 
 #[test]
+fn mf_cpu_h264_roundtrip() {
+    if !super::decoder::available(VideoCodec::H264) {
+        eprintln!("no Media Foundation H.264 decoder: skipping");
+        return;
+    }
+    // Non-16-aligned height (180 -> coded 192) also exercises visible aperture cropping
+    // on the linear system-memory fallback path.
+    const CW: u32 = 320;
+    const CH: u32 = 180;
+    const N: u32 = 10;
+
+    let mut enc = crate::encoder::H264Encoder::new(CW, CH, 30, 2000).unwrap();
+    let mut yuv = openh264::formats::YUVBuffer::new(CW as usize, CH as usize);
+    let sources: Vec<Vec<u8>> = (0..N).map(|t| gradient(CW, CH, t)).collect();
+    let encoded: Vec<Vec<u8>> = sources
+        .iter()
+        .enumerate()
+        .map(|(t, px)| {
+            crate::convert::bgra_to_i420(px, CW, CH, &mut yuv);
+            enc.encode(&yuv, t as u64 * 33).unwrap().unwrap().data
+        })
+        .collect();
+
+    let mut dec = MfDecoder::new_cpu(VideoCodec::H264).unwrap();
+    assert!(!dec.name.contains("(DXVA)"), "expected CPU decoder, got {}", dec.name);
+    let mut decoded = Vec::new();
+    for data in &encoded {
+        if let Some(d) = dec.decode(data).unwrap() {
+            decoded.push(d);
+        }
+    }
+    assert!(decoded.len() + 1 >= encoded.len(), "decoded {} of {}", decoded.len(), encoded.len());
+    for (t, d) in decoded.iter().enumerate() {
+        assert_eq!((d.width, d.height), (CW, CH), "frame {t}");
+        let err = mean_abs_diff(&d.to_rgba(), &sources[t]);
+        assert!(err < 8.0, "frame {t}: mean abs error {err}");
+    }
+}
+
+#[test]
 fn probe() {
     let found = super::share::probe_encoders();
     eprintln!("hardware encoders: {found:?}");
@@ -208,6 +253,18 @@ fn bench_1440p() {
         latency.sort_by(f64::total_cmp);
         let bytes: usize = frames.iter().map(|(_, f)| f.data.len()).sum();
 
+        if !super::decoder::available(codec) {
+            eprintln!(
+                "{:>5} {BW}x{BH}: encode {:.0} fps max, submit→output p50 {:.2} ms p99 {:.2} ms, {:.1} Mbit/s at 240 fps | \
+                 no Media Foundation decoder",
+                codec.name(),
+                f64::from(N) / elapsed,
+                latency[latency.len() / 2],
+                latency[latency.len() * 99 / 100],
+                bytes as f64 * 8.0 / (f64::from(N) / 240.0) / 1e6,
+            );
+            continue;
+        }
         let mut dec = MfDecoder::new(codec).unwrap();
         let mut times = Vec::new();
         let mut decoded = 0;

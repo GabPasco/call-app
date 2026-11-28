@@ -11,12 +11,13 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType,
     IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoArea, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFVideoArea, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::Interface;
@@ -51,6 +52,9 @@ pub(crate) struct MfDecoder {
     /// Coded frame size (e.g. 1920×1088) and the visible area inside it.
     frame: (u32, u32),
     visible: (u32, u32, u32, u32),
+    /// Row pitch in bytes for linear system-memory NV12 buffers (`MF_MT_DEFAULT_STRIDE`,
+    /// or the coded width when unset). Negative means bottom-up.
+    stride: i32,
     pub(crate) name: String,
     sample_time: i64,
     /// Consecutive inputs for which polling for the output found nothing.
@@ -64,6 +68,15 @@ const MAX_POLL_MISSES: u32 = 3;
 
 impl MfDecoder {
     pub(crate) fn new(codec: VideoCodec) -> Result<Self> {
+        Self::new_with_dxva(codec, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_cpu(codec: VideoCodec) -> Result<Self> {
+        Self::new_with_dxva(codec, false)
+    }
+
+    fn new_with_dxva(codec: VideoCodec, use_dxva: bool) -> Result<Self> {
         mf::startup()?;
         let candidates = decoders(codec)?;
         if candidates.is_empty() {
@@ -72,7 +85,7 @@ impl MfDecoder {
         let mut last_err = None;
         for activate in candidates {
             let name = mf::friendly_name(&activate);
-            match Self::open(&activate, codec, name.clone()) {
+            match Self::open(&activate, codec, name.clone(), use_dxva) {
                 Ok(d) => return Ok(d),
                 Err(e) => {
                     tracing::debug!(decoder = %name, "decoder failed to open: {e:#}");
@@ -89,6 +102,7 @@ impl MfDecoder {
         activate: &windows::Win32::Media::MediaFoundation::IMFActivate,
         codec: VideoCodec,
         name: String,
+        use_dxva: bool,
     ) -> Result<Self> {
         // SAFETY: COM calls on objects we own, with valid arguments.
         unsafe {
@@ -101,7 +115,7 @@ impl MfDecoder {
             if let Ok(api) = transform.cast::<ICodecAPI>() {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             }
-            let d3d_aware = attrs.as_ref().is_some_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0);
+            let d3d_aware = use_dxva && attrs.as_ref().is_some_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0);
             let manager = if d3d_aware {
                 match attach_device(&transform) {
                     Ok(m) => Some(m),
@@ -123,6 +137,7 @@ impl MfDecoder {
             mf::set_size(&input, &MF_MT_FRAME_SIZE, 1280, 720)?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             transform.SetInputType(0, &input, 0).context("set decoder input type")?;
+            let name = if manager.is_some() { format!("{name} (DXVA)") } else { name };
             let mut d = Self {
                 transform,
                 gpu: manager,
@@ -130,7 +145,8 @@ impl MfDecoder {
                 out_size_hint: 0,
                 frame: (0, 0),
                 visible: (0, 0, 0, 0),
-                name: if d3d_aware { format!("{name} (DXVA)") } else { name },
+                stride: 0,
+                name,
                 sample_time: 0,
                 poll_misses: 0,
             };
@@ -154,7 +170,8 @@ impl MfDecoder {
                 i += 1;
             };
             self.transform.SetOutputType(0, &t, 0).context("set decoder output type")?;
-            self.read_geometry(&t);
+            let current = self.transform.GetOutputCurrentType(0).unwrap_or(t);
+            self.read_geometry(&current);
             let info = self.transform.GetOutputStreamInfo(0)?;
             self.provides_samples = info.dwFlags
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
@@ -168,6 +185,12 @@ impl MfDecoder {
         let (w, h) = mf::frame_size(t).unwrap_or((0, 0));
         self.frame = (w, h);
         self.visible = (0, 0, w, h);
+        // SAFETY: plain attribute getter; MF_MT_DEFAULT_STRIDE stores a signed i32 as UINT32.
+        self.stride = unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+            .ok()
+            .map(|v| v as i32)
+            .filter(|&s| s != 0)
+            .unwrap_or(w as i32);
         let mut area = MFVideoArea::default();
         // SAFETY: MFVideoArea is plain data of exactly the blob's size.
         let bytes = unsafe {
@@ -255,7 +278,9 @@ impl MfDecoder {
             let our_sample = if self.provides_samples {
                 None
             } else {
-                let size = self.out_size_hint.max(self.frame.0 * self.frame.1 * 3 / 2).max(1);
+                let stride = self.stride.unsigned_abs().max(self.frame.0);
+                let rows = self.frame.1.saturating_add(self.frame.1.div_ceil(2));
+                let size = self.out_size_hint.max(stride.saturating_mul(rows)).max(1);
                 let s = MFCreateSample()?;
                 s.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
                 Some(s)
@@ -296,18 +321,55 @@ impl MfDecoder {
         {
             return gpu.read_back(&dxgi, visible);
         }
-        // SAFETY: the 2D buffer is locked only while copying out of it.
+        if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+            // SAFETY: the 2D buffer is locked only while copying out of it.
+            unsafe {
+                let mut scan0 = std::ptr::null_mut();
+                let mut pitch = 0i32;
+                b2.Lock2D(&mut scan0, &mut pitch).context("lock decoded frame")?;
+                let result = if pitch <= 0 {
+                    Err(anyhow::anyhow!("bottom-up NV12 is not supported"))
+                } else {
+                    // System memory NV12: the chroma plane follows the coded height of luma.
+                    copy_planes(scan0, pitch as usize, self.frame.1 as usize, visible)
+                };
+                let _ = b2.Unlock2D();
+                return result;
+            }
+        }
+        // Plain linear memory buffer (e.g. our `MFCreateMemoryBuffer` output when
+        // decoding without DXVA, or a software MFT that does not expose `IMF2DBuffer`).
+        // SAFETY: the buffer is locked only while copying out of it, and we check that
+        // its valid length covers both NV12 planes before reading.
         unsafe {
-            let b2: IMF2DBuffer = buffer.cast().context("decoder output is not a 2D buffer")?;
-            let mut scan0 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            b2.Lock2D(&mut scan0, &mut pitch).context("lock decoded frame")?;
-            anyhow::ensure!(pitch > 0, "bottom-up NV12 is not supported");
-            // System memory NV12: the chroma plane follows the coded height of luma.
-            let result = copy_planes(scan0, pitch as usize, self.frame.1 as usize, visible);
-            let _ = b2.Unlock2D();
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            buffer.Lock(&mut ptr, None, Some(&mut len)).context("lock decoded frame")?;
+            let result = self.read_linear_nv12(ptr, len as usize, visible);
+            let _ = buffer.Unlock();
             result
         }
+    }
+
+    /// Copy an NV12 frame out of a locked linear `IMFMediaBuffer`.
+    ///
+    /// # Safety
+    /// `ptr` must point to `len` readable bytes.
+    unsafe fn read_linear_nv12(
+        &self,
+        ptr: *const u8,
+        len: usize,
+        visible: (u32, u32, u32, u32),
+    ) -> Result<DecodedFrame> {
+        anyhow::ensure!(self.stride > 0, "bottom-up NV12 is not supported");
+        let pitch = self.stride as usize;
+        let plane_rows = self.frame.1 as usize;
+        let needed = pitch
+            .checked_mul(plane_rows.saturating_add(plane_rows.div_ceil(2)))
+            .context("decoded frame size overflow")?;
+        anyhow::ensure!(len >= needed, "decoded buffer too small ({len} < {needed})");
+        // SAFETY: `ptr` has at least `needed` readable bytes, covering both planes.
+        unsafe { copy_planes(ptr, pitch, plane_rows, visible) }
     }
 }
 
