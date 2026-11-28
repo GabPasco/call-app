@@ -8,6 +8,7 @@ mod call;
 mod cli;
 mod config;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 
@@ -51,6 +52,12 @@ enum Cmd {
     },
     /// List the monitors and windows that can be shared.
     Sources,
+    /// Download and install the latest release.
+    Update {
+        /// Only report whether a newer version exists.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn main() {
@@ -59,6 +66,7 @@ fn main() {
         attach_console();
     }
     init_logging();
+    update::init();
     if let Err(e) = run(args) {
         tracing::error!("{e:#}");
         eprintln!("error: {e:#}");
@@ -72,6 +80,10 @@ fn run(args: Args) -> Result<()> {
         .thread_name("call-rt")
         .build()
         .context("starting the async runtime")?;
+
+    if let Some(Cmd::Update { check }) = args.command {
+        return update::run_cli(runtime.handle(), check);
+    }
 
     let store = ConfigStore::for_profile(args.profile.as_deref())?;
     let mut config = store.load();
@@ -102,6 +114,7 @@ fn run(args: Args) -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Update { .. }) => unreachable!("handled above"),
         None => {
             let ctx_slot: Arc<std::sync::OnceLock<eframe::egui::Context>> = Arc::default();
             let repaint = {
@@ -113,14 +126,19 @@ fn run(args: Args) -> Result<()> {
                 })
             };
             let shared = Shared::new(config, store, repaint);
+            let updater = update::Updater::new(runtime.handle(), shared.clone());
+            updater.start_background();
             let controller = ControllerHandle::spawn(runtime.handle(), shared);
             let title = match args.profile.as_deref() {
                 Some(p) => format!("call-app ({p})"),
                 None => "call-app".to_string(),
             };
-            let result = ui::run(controller.clone(), ctx_slot, &title);
+            let result = ui::run(controller.clone(), updater.clone(), ctx_slot, &title);
             controller.shutdown(std::time::Duration::from_secs(3));
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            if result.is_ok() && updater.restart_requested() {
+                update::restart()?;
+            }
             result
         }
     }

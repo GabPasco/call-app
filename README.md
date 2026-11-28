@@ -34,6 +34,21 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
 
+## Updates
+
+The app updates itself from this repo's [GitHub Releases](../../releases). A few seconds after launch, and then every 6 hours, it checks the latest release. If the release is newer, it downloads the update, checks it against the published SHA-256 and swaps it in. The new version runs the next time you start the app, or right away if you click **Restart now**. Nothing downloads while a call is ringing or in progress, and debug builds never check on their own.
+
+- Turn it off under **Settings → Updates → Install updates automatically**. **Check for updates** still works.
+- From a terminal: `call-app update` installs the latest release, and `call-app update --check` only reports it.
+- Builds check `GabPasco/call-app`. A fork can point elsewhere at build time: `$env:CALL_APP_UPDATE_REPO = "you/call-app"; cargo build --release`.
+
+### Publishing a release
+
+1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0`) and commit.
+2. Tag and push: `git tag v0.2.0; git push origin v0.2.0`.
+
+The `release` workflow (`.github/workflows/release.yml`) checks that the tag matches the version, runs the tests, builds, and publishes `call-app-windows-x86_64.exe` plus `call-app-windows-x86_64.exe.sha256`. The updater needs exactly those asset names. Tags must be semver (`vX.Y.Z`). Drafts, pre-releases and `-beta` tags are ignored.
+
 ## Testing on one PC
 
 `--profile` gives each instance its own identity and settings:

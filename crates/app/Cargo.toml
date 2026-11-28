@@ -24,6 +24,11 @@ clap = { version = "4", features = ["derive"] }
 directories = "6"
 toml = "0.9"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Self-update. Already in the tree through iroh, so they add little to the build.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+semver = "1"
+sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

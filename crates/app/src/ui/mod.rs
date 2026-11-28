@@ -6,6 +6,7 @@ mod call_view;
 mod home;
 mod icon;
 mod theme;
+mod update_view;
 mod widgets;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,6 +20,7 @@ use eframe::egui::{
 };
 
 use crate::call::{Command, ControllerHandle, NoticeKind, Phase, Shared, UiState, lock};
+use crate::update::Updater;
 use widgets::{Icon, Kind};
 
 /// How long a notice stays on screen; hovering keeps it open. Errors that land
@@ -54,6 +56,7 @@ pub fn shortcut_text(ctx: &egui::Context, s: &KeyboardShortcut) -> String {
 
 pub fn run(
     ctl: ControllerHandle,
+    updater: Updater,
     ctx_slot: Arc<OnceLock<egui::Context>>,
     title: &str,
 ) -> anyhow::Result<()> {
@@ -73,7 +76,7 @@ pub fn run(
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(ctl, &cc.egui_ctx, base_title)))
+            Ok(Box::new(App::new(ctl, updater, &cc.egui_ctx, base_title)))
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))
@@ -163,6 +166,9 @@ impl Flash {
 pub struct App {
     ctl: ControllerHandle,
     shared: Shared,
+    updater: Updater,
+    /// The update version whose home banner was closed with "Later".
+    update_dismissed: Option<semver::Version>,
     tab: Tab,
     base_title: String,
     last_title: String,
@@ -200,12 +206,19 @@ pub struct App {
 }
 
 impl App {
-    fn new(ctl: ControllerHandle, ctx: &egui::Context, base_title: String) -> Self {
+    fn new(
+        ctl: ControllerHandle,
+        updater: Updater,
+        ctx: &egui::Context,
+        base_title: String,
+    ) -> Self {
         let shared = ctl.shared.clone();
         let name_edit = shared.config().display_name.clone();
         let mut app = Self {
             ctl,
             shared,
+            updater,
+            update_dismissed: None,
             tab: Tab::Home,
             last_title: base_title.clone(),
             base_title,

@@ -76,6 +76,8 @@ pub struct Config {
     pub share_fps: u32,
     /// Use still visuals instead of ripples and transitions.
     pub reduce_motion: bool,
+    /// Download and install new versions in the background.
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -92,6 +94,7 @@ impl Default for Config {
             share_max_resolution: ShareResolution::default(),
             share_fps: 30,
             reduce_motion: false,
+            auto_update: true,
         }
     }
 }

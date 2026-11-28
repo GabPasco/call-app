@@ -1,0 +1,53 @@
+# Push a tag like v0.2.0 to build call-app and publish a GitHub release.
+# Running copies of the app find it through the auto updater (crates/app/src/update.rs),
+# which looks for exactly these two asset names.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # .cargo/config.toml points CMAKE at a local Visual Studio install; the runner
+      # has CMake on PATH, and an existing env var wins over [env] there.
+      CMAKE: cmake
+      ASSET: call-app-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the crate version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'call-app' | Select-Object -ExpandProperty version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match the workspace version $version. Bump [workspace.package] version in Cargo.toml."
+          }
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test -p call-app --release
+
+      - name: Build
+        run: cargo build -p call-app --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/call-app.exe $env:ASSET
+          $hash = (Get-FileHash $env:ASSET -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:ASSET" | Out-File -Encoding ascii -NoNewline "$env:ASSET.sha256"
+          Get-Content "$env:ASSET.sha256"
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME $env:ASSET "$env:ASSET.sha256" --title $env:GITHUB_REF_NAME --generate-notes

@@ -68,6 +68,7 @@ impl App {
                     "Talk and share your screen directly with a friend. End-to-end encrypted, no accounts.",
                 );
                 self.network_status(ui, state);
+                self.update_banner(ui);
 
                 if ui.available_width() >= TWO_COLUMN_MIN {
                     ui.columns(2, |cols| {
@@ -594,6 +595,11 @@ impl App {
                             widgets::hint(ui, "Available once you're connected to the network.");
                         }
                     }
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Updates");
+                    self.update_settings(ui);
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
