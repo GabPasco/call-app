@@ -1,15 +1,18 @@
-//! Home screen (name, invite, join, contacts) and the settings tab.
+//! Home screen (name, join, invite, contacts) and the settings tab.
 
-use std::time::{Duration, Instant};
+use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Shape, Vec2};
 
-use eframe::egui::{self, Align, Layout, RichText, Vec2};
-
-use super::{App, theme, widgets};
+use super::widgets::{Icon, Kind};
+use super::{App, keys, shortcut_text, theme, widgets};
 use crate::call::logic::{normalize_target, short_id};
 use crate::call::{Command, Phase, UiState};
-use crate::config::{SHARE_FPS_CHOICES, ShareResolution};
+use crate::config::{Contact, SHARE_FPS_CHOICES, ShareResolution};
 
-const CONTENT_MAX_WIDTH: f32 = 900.0;
+const CONTENT_MAX_WIDTH: f32 = 960.0;
+/// Below this width the home screen uses a single column.
+const TWO_COLUMN_MIN: f32 = 760.0;
+/// Show a filter box once the list gets long.
+const CONTACT_FILTER_MIN: usize = 6;
 
 /// Center a column of at most `max` width.
 fn centered_column(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui)) {
@@ -25,124 +28,194 @@ fn centered_column(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui))
     });
 }
 
+fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(title)
+            .size(theme::SIZE_TITLE)
+            .strong()
+            .color(theme::TEXT),
+    );
+    ui.label(RichText::new(subtitle).color(theme::TEXT_WEAK));
+    ui.add_space(theme::GAP);
+}
+
+/// Why calling isn't possible right now, if it isn't.
+fn call_blocker(phase: &Phase) -> Option<&'static str> {
+    match phase {
+        Phase::Idle => None,
+        Phase::Starting => Some("Still connecting to the network…"),
+        Phase::Failed { .. } => Some("Offline. Retry the connection first."),
+        _ => Some("Finish the current call first."),
+    }
+}
+
+/// What the join box thinks of its current text.
+enum JoinCheck {
+    Empty,
+    Own,
+    Invalid(&'static str),
+    Valid(String),
+}
+
 impl App {
     pub(super) fn home(&mut self, ui: &mut egui::Ui, state: &UiState) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-                centered_column(ui, CONTENT_MAX_WIDTH, |ui| {
-                    match &state.phase {
-                        Phase::Failed { error } => {
-                            widgets::card(ui, |ui| {
-                                widgets::card_title(ui, "Couldn't connect to the network");
-                                ui.label(RichText::new(error).color(theme::RED_HI));
-                                widgets::hint(
-                                    ui,
-                                    "Check your internet connection, then try again.",
-                                );
-                                if widgets::primary_button(ui, "Retry").clicked() {
-                                    self.send(Command::Retry);
-                                }
-                            });
-                            ui.add_space(12.0);
-                        }
-                        Phase::Starting => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new("Connecting to the network…")
-                                        .color(theme::TEXT_WEAK),
-                                );
-                            });
-                            ui.add_space(8.0);
-                        }
-                        _ => {}
-                    }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            centered_column(ui, CONTENT_MAX_WIDTH, |ui| {
+                page_header(
+                    ui,
+                    "Start a call",
+                    "Talk and share your screen directly with a friend. End-to-end encrypted, no accounts.",
+                );
+                self.network_status(ui, state);
 
-                    let wide = ui.available_width() >= 720.0;
-                    if wide {
-                        ui.columns(2, |cols| {
-                            cols[0].vertical(|ui| self.left_column(ui, state));
-                            cols[1].vertical(|ui| self.contacts_card(ui, state));
-                        });
-                    } else {
-                        self.left_column(ui, state);
-                        ui.add_space(12.0);
-                        self.contacts_card(ui, state);
-                    }
-                    ui.add_space(16.0);
-                });
+                if ui.available_width() >= TWO_COLUMN_MIN {
+                    ui.columns(2, |cols| {
+                        cols[0].vertical(|ui| self.left_column(ui, state));
+                        cols[1].vertical(|ui| self.contacts_card(ui, state));
+                    });
+                } else {
+                    self.left_column(ui, state);
+                    ui.add_space(theme::GAP);
+                    self.contacts_card(ui, state);
+                }
+                ui.add_space(theme::GAP_LG);
             });
+        });
+    }
+
+    fn network_status(&mut self, ui: &mut egui::Ui, state: &UiState) {
+        match &state.phase {
+            Phase::Failed { error } => {
+                widgets::banner(ui, theme::RED.linear_multiply(0.22), |ui| {
+                    ui.horizontal(|ui| {
+                        widgets::icon(ui, Icon::Warning, 20.0, theme::RED_TEXT);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Couldn't connect to the network")
+                                    .strong()
+                                    .color(theme::TEXT),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error)
+                                        .size(theme::SIZE_SMALL)
+                                        .color(theme::RED_TEXT),
+                                )
+                                .wrap(),
+                            );
+                            widgets::hint(ui, "Check your internet connection, then try again.");
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::btn(ui, Kind::Primary, None, "Retry").clicked() {
+                                self.send(Command::Retry);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(theme::GAP);
+            }
+            Phase::Starting => {
+                widgets::banner(ui, theme::SURFACE, |ui| {
+                    ui.horizontal(|ui| {
+                        widgets::spinner(ui, 16.0, theme::ACCENT_HI);
+                        ui.label(
+                            RichText::new("Connecting to the network…").color(theme::TEXT_WEAK),
+                        );
+                    });
+                });
+                ui.add_space(theme::GAP);
+            }
+            _ => {}
+        }
     }
 
     fn left_column(&mut self, ui: &mut egui::Ui, state: &UiState) {
         self.name_card(ui);
-        ui.add_space(12.0);
-        self.invite_card(ui, state);
-        ui.add_space(12.0);
+        ui.add_space(theme::GAP);
         self.join_card(ui, state);
+        ui.add_space(theme::GAP);
+        self.invite_card(ui, state);
     }
 
     fn name_card(&mut self, ui: &mut egui::Ui) {
         widgets::card(ui, |ui| {
-            widgets::card_title(ui, "Your name");
-            widgets::hint(ui, "Shown to the people you call.");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.name_edit)
-                    .hint_text("Display name")
-                    .char_limit(48)
-                    .desired_width(f32::INFINITY),
-            );
-            if resp.lost_focus() {
-                let name = self.name_edit.trim().to_string();
-                if name.is_empty() {
-                    self.name_edit = self.shared.config().display_name.clone();
-                } else if name != self.shared.config().display_name {
-                    self.shared.edit_config(|c| c.display_name = name.clone());
-                    self.name_edit = name;
-                }
-            }
+            ui.horizontal(|ui| {
+                let id = state_id(self);
+                widgets::avatar(ui, &self.name_edit, &id, 44.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Your name").strong().color(theme::TEXT));
+                        if self.flash.active(ui.ctx(), "name") {
+                            widgets::status_line(ui, Icon::Check, theme::GREEN_TEXT, "Saved");
+                        }
+                    });
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.name_edit)
+                            .hint_text("How friends see you")
+                            .char_limit(48)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(10, 7)),
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::text_edit(
+                            true,
+                            &self.name_edit,
+                            &self.name_edit,
+                            "Your name",
+                        )
+                    });
+                    if resp.lost_focus() {
+                        self.commit_name();
+                    }
+                    widgets::hint(ui, "Shown to the people you call. Saved automatically.");
+                });
+            });
         });
+    }
+
+    fn commit_name(&mut self) {
+        let name = self.name_edit.trim().to_string();
+        let current = self.shared.config().display_name.clone();
+        if name.is_empty() {
+            self.name_edit = current;
+        } else if name != current {
+            self.shared.edit_config(|c| c.display_name = name.clone());
+            self.name_edit = name;
+            self.flash.set("name");
+        }
     }
 
     fn invite_card(&mut self, ui: &mut egui::Ui, state: &UiState) {
         widgets::card(ui, |ui| {
             widgets::card_title(ui, "Invite a friend");
+            widgets::hint(
+                ui,
+                "Send your invite code over Discord, WhatsApp, email… Anyone with it can call you \
+                 while the app is open.",
+            );
+            ui.add_space(4.0);
             match &state.ticket {
                 Some(ticket) => {
-                    let copied = self
-                        .copied_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                    let label = if copied {
-                        "Copied ✓"
+                    widgets::code_box(ui, "Your invite code", ticket)
+                        .on_hover_text("Your invite code. Click to select it.");
+                    ui.add_space(2.0);
+                    let copied = self.flash.active(ui.ctx(), "ticket");
+                    let (kind, icon, label) = if copied {
+                        (Kind::Success, Icon::Check, "Copied to clipboard")
                     } else {
-                        "Copy invite code"
+                        (Kind::Primary, Icon::Copy, "Copy invite code")
                     };
-                    if widgets::primary_button(ui, label).clicked() {
+                    if widgets::btn(ui, kind, Some(icon), label).clicked() {
                         ui.ctx().copy_text(ticket.clone());
-                        self.copied_at = Some(Instant::now());
+                        self.flash.set("ticket");
                     }
-                    if copied {
-                        ui.ctx().request_repaint_after(Duration::from_millis(250));
-                    }
-                    widgets::hint(
-                        ui,
-                        "Send this code to your friend (Discord, WhatsApp…). They paste it under Join. \
-                         Anyone with the code can call you while the app is open.",
-                    );
-                    let preview: String = ticket.chars().take(42).collect();
-                    ui.label(
-                        RichText::new(format!("{preview}…"))
-                            .monospace()
-                            .size(11.5)
-                            .color(theme::TEXT_WEAK),
-                    )
-                    .on_hover_text(ticket.as_str());
                 }
                 None => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        widgets::spinner(ui, 16.0, theme::ACCENT_HI);
                         ui.label(
                             RichText::new("Preparing your invite code…").color(theme::TEXT_WEAK),
                         );
@@ -155,58 +228,115 @@ impl App {
         });
     }
 
+    fn check_join(&self, state: &UiState) -> JoinCheck {
+        if self.join_input.trim().is_empty() {
+            return JoinCheck::Empty;
+        }
+        match normalize_target(&self.join_input) {
+            Err(e) => JoinCheck::Invalid(e),
+            Ok(t)
+                if state.ticket.as_deref() == Some(t.as_str())
+                    || state.my_id.as_deref() == Some(t.as_str()) =>
+            {
+                JoinCheck::Own
+            }
+            Ok(t) => JoinCheck::Valid(t),
+        }
+    }
+
     fn join_card(&mut self, ui: &mut egui::Ui, state: &UiState) {
         widgets::card(ui, |ui| {
-            widgets::card_title(ui, "Join");
-            widgets::hint(ui, "Paste the invite code your friend sent you.");
+            widgets::card_title(ui, "Join with an invite code");
+            widgets::hint(
+                ui,
+                "Got a code from a friend? Paste it here and press Call.",
+            );
+            ui.add_space(4.0);
+            let blocker = call_blocker(&state.phase);
             let mut submit = false;
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 90.0).max(120.0);
+                let w = (ui.available_width() - 96.0).max(120.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.join_input)
-                        .hint_text("Invite code")
-                        .desired_width(w),
+                        .hint_text("Paste invite code (Ctrl+V)")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(w)
+                        .margin(egui::Margin::symmetric(10, 8)),
                 );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::text_edit(
+                        true,
+                        &self.join_input,
+                        &self.join_input,
+                        "Invite code",
+                    )
+                });
                 if resp.changed() {
                     self.join_error = None;
                 }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submit = true;
                 }
-                let can_call = state.phase == Phase::Idle;
-                if ui
-                    .add_enabled(
-                        can_call,
-                        egui::Button::new(RichText::new("Call").strong())
-                            .min_size(Vec2::new(76.0, 30.0)),
-                    )
-                    .clicked()
-                {
+                let ready =
+                    blocker.is_none() && matches!(self.check_join(state), JoinCheck::Valid(_));
+                let call = ui
+                    .add_enabled_ui(ready, |ui| {
+                        widgets::btn_sized(
+                            ui,
+                            Kind::Success,
+                            Some(Icon::Phone),
+                            "Call",
+                            Vec2::new(88.0, 36.0),
+                        )
+                    })
+                    .inner;
+                let call = match blocker {
+                    Some(why) => call.on_disabled_hover_text(why),
+                    None => call.on_disabled_hover_text("Paste an invite code first"),
+                };
+                if call.clicked() {
                     submit = true;
                 }
             });
             if submit {
                 self.submit_join(state);
             }
-            if let Some(e) = &self.join_error {
-                ui.label(RichText::new(e).color(theme::RED_HI).size(12.5));
-            }
+            match (&self.join_error, self.check_join(state)) {
+                (Some(e), _) => widgets::status_line(ui, Icon::Warning, theme::RED_TEXT, e),
+                (None, JoinCheck::Own) => widgets::status_line(
+                    ui,
+                    Icon::Warning,
+                    theme::AMBER,
+                    "That's your own invite code. Send it to your friend instead.",
+                ),
+                (None, JoinCheck::Invalid(e)) if self.join_input.trim().len() >= 8 => {
+                    widgets::status_line(ui, Icon::Warning, theme::AMBER, e)
+                }
+                (None, JoinCheck::Valid(_)) => match blocker {
+                    Some(why) => widgets::status_line(ui, Icon::Info, theme::TEXT_WEAK, why),
+                    None => widgets::status_line(
+                        ui,
+                        Icon::Check,
+                        theme::GREEN_TEXT,
+                        "Looks good. Press Enter to call.",
+                    ),
+                },
+                _ => return,
+            };
         });
     }
 
     fn submit_join(&mut self, state: &UiState) {
-        match normalize_target(&self.join_input) {
-            Err(e) => self.join_error = Some(e.to_string()),
-            Ok(target) => {
-                if state.ticket.as_deref() == Some(target.as_str())
-                    || state.my_id.as_deref() == Some(target.as_str())
-                {
-                    self.join_error =
-                        Some("That's your own invite code. Send it to your friend instead.".into());
-                    return;
-                }
-                if state.phase != Phase::Idle {
-                    self.join_error = Some("Not ready to call yet.".into());
+        match self.check_join(state) {
+            JoinCheck::Empty => self.join_error = Some("Paste an invite code first.".into()),
+            JoinCheck::Invalid(e) => self.join_error = Some(e.into()),
+            JoinCheck::Own => {
+                self.join_error =
+                    Some("That's your own invite code. Send it to your friend instead.".into());
+            }
+            JoinCheck::Valid(target) => {
+                if let Some(why) = call_blocker(&state.phase) {
+                    self.join_error = Some(why.into());
                     return;
                 }
                 let label = self
@@ -217,7 +347,7 @@ impl App {
                     .unwrap_or_else(|| "your friend".into());
                 self.join_error = None;
                 self.join_input.clear();
-                self.send(Command::Dial { target, label });
+                self.dial(target, label);
             }
         }
     }
@@ -225,126 +355,281 @@ impl App {
     fn contacts_card(&mut self, ui: &mut egui::Ui, state: &UiState) {
         let contacts = self.shared.config().contacts.clone();
         widgets::card(ui, |ui| {
-            widgets::card_title(ui, "Contacts");
+            ui.horizontal(|ui| {
+                widgets::card_title(ui, "Contacts");
+                if !contacts.is_empty() {
+                    ui.label(
+                        RichText::new(contacts.len().to_string())
+                            .size(theme::SIZE_SMALL)
+                            .color(theme::TEXT_WEAK),
+                    );
+                }
+            });
             if contacts.is_empty() {
-                widgets::hint(
-                    ui,
-                    "No contacts yet. During a call, press \"Save contact\" to call that friend \
-                     again later without an invite code.",
-                );
+                empty_contacts(ui);
                 return;
             }
-            let can_call = state.phase == Phase::Idle;
-            for c in &contacts {
+            widgets::hint(ui, "Call them any time, no invite code needed.");
+
+            // Keep the field while a query is active, even if removals drop the list below the threshold.
+            if contacts.len() >= CONTACT_FILTER_MIN || !self.contact_filter.is_empty() {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    widgets::avatar(ui, &c.name, &c.id, 32.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(&c.name).strong());
-                        ui.label(
-                            RichText::new(short_id(&c.id))
-                                .monospace()
-                                .size(11.0)
-                                .color(theme::TEXT_WEAK),
-                        );
+                    widgets::icon(ui, Icon::Search, 16.0, theme::TEXT_WEAK);
+                    let has_query = !self.contact_filter.is_empty();
+                    let clear_w = if has_query {
+                        theme::CONTROL_H + ui.spacing().item_spacing.x
+                    } else {
+                        0.0
+                    };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.contact_filter)
+                            .hint_text("Find a contact")
+                            .desired_width(ui.available_width() - clear_w),
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::text_edit(
+                            true,
+                            &self.contact_filter,
+                            &self.contact_filter,
+                            "Find a contact",
+                        )
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let confirming = self.confirm_remove.as_deref() == Some(c.id.as_str());
-                        if confirming {
-                            if widgets::red_button(ui, "Remove", 0.0).clicked() {
-                                self.shared.edit_config(|cfg| cfg.remove_contact(&c.id));
-                                self.confirm_remove = None;
-                            }
-                            if widgets::button(ui, "Keep").clicked() {
-                                self.confirm_remove = None;
-                            }
-                        } else {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("✕").color(theme::TEXT_WEAK))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Remove contact")
-                                .clicked()
-                            {
-                                self.confirm_remove = Some(c.id.clone());
-                            }
-                            ui.add_enabled_ui(can_call, |ui| {
-                                if widgets::green_button(ui, "Call", 64.0).clicked() {
-                                    self.send(Command::Dial {
-                                        target: c.id.clone(),
-                                        label: c.name.clone(),
-                                    });
-                                }
-                            });
-                        }
-                    });
+                    if resp.has_focus()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    {
+                        self.contact_filter.clear();
+                    }
+                    if has_query
+                        && widgets::icon_btn(ui, Kind::Ghost, Icon::Close, "Clear search (Esc)")
+                            .clicked()
+                    {
+                        self.contact_filter.clear();
+                    }
                 });
             }
+            ui.add_space(4.0);
+
+            let needle = self.contact_filter.trim().to_lowercase();
+            let shown: Vec<&Contact> = contacts
+                .iter()
+                .filter(|c| {
+                    needle.is_empty()
+                        || c.name.to_lowercase().contains(&needle)
+                        || c.id.starts_with(&needle)
+                })
+                .collect();
+            if shown.is_empty() {
+                ui.horizontal(|ui| {
+                    widgets::hint(
+                        ui,
+                        &format!("No contact matches \"{}\".", self.contact_filter.trim()),
+                    );
+                    if ui.link("Clear search").clicked() {
+                        self.contact_filter.clear();
+                    }
+                });
+            }
+            let blocker = call_blocker(&state.phase);
+            for c in shown {
+                self.contact_row(ui, c, blocker);
+            }
         });
+    }
+
+    fn contact_row(&mut self, ui: &mut egui::Ui, c: &Contact, blocker: Option<&str>) {
+        let bg = ui.painter().add(Shape::Noop);
+        let confirming = self.confirm_remove.as_deref() == Some(c.id.as_str());
+        let inner = ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            widgets::avatar(ui, &c.name, &c.id, 36.0);
+            let actions_w = 150.0;
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - actions_w).max(60.0));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(1.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&c.name).strong().color(theme::TEXT)).truncate(),
+                )
+                .on_hover_text(&c.name);
+                ui.label(
+                    RichText::new(short_id(&c.id))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::TEXT_WEAK),
+                )
+                .on_hover_text(&c.id);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if confirming {
+                    // The confirmation gets its own row below.
+                } else {
+                    let remove = widgets::icon_btn(
+                        ui,
+                        Kind::Ghost,
+                        Icon::Close,
+                        &format!("Remove {}", c.name),
+                    );
+                    if remove.clicked() {
+                        self.confirm_remove = Some(c.id.clone());
+                    }
+                    let call = ui
+                        .add_enabled_ui(blocker.is_none(), |ui| {
+                            widgets::btn(ui, Kind::Success, Some(Icon::Phone), "Call")
+                        })
+                        .inner
+                        .on_hover_text(format!("Call {}", c.name))
+                        .on_disabled_hover_text(blocker.unwrap_or_default());
+                    call.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            blocker.is_none(),
+                            format!("Call {}", c.name),
+                        )
+                    });
+                    if call.clicked() {
+                        self.dial(c.id.clone(), c.name.clone());
+                    }
+                }
+            });
+        });
+        let mut rect = inner.response.rect;
+        if confirming {
+            let confirm = ui.horizontal_wrapped(|ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Remove {}?", c.name))
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                widgets::hint(ui, "You'll need a new invite code to call them.");
+                ui.end_row();
+                ui.add_space(6.0);
+                if widgets::btn(ui, Kind::Danger, None, "Remove").clicked() {
+                    self.shared.edit_config(|cfg| cfg.remove_contact(&c.id));
+                    self.confirm_remove = None;
+                }
+                if widgets::btn(ui, Kind::Secondary, None, "Cancel")
+                    .on_hover_text("Esc")
+                    .clicked()
+                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.confirm_remove = None;
+                }
+            });
+            rect = rect.union(confirm.response.rect);
+        }
+        let rect = rect.expand2(Vec2::new(0.0, 5.0));
+        let hovered = ui.rect_contains_pointer(rect);
+        let fill = if confirming {
+            theme::RED.linear_multiply(0.14)
+        } else if hovered {
+            theme::SURFACE_HI
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.painter().set(
+            bg,
+            Shape::rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), fill),
+        );
+        ui.add_space(8.0);
     }
 
     // ------------------------------------------------------------ settings
 
     pub(super) fn settings(&mut self, ui: &mut egui::Ui, state: &UiState) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-                centered_column(ui, 620.0, |ui| {
-                    widgets::card(ui, |ui| {
-                        widgets::card_title(ui, "Audio");
-                        self.audio_settings(ui);
-                    });
-                    ui.add_space(12.0);
-                    widgets::card(ui, |ui| {
-                        widgets::card_title(ui, "Privacy");
-                        let mut only = self.shared.config().only_contacts_can_call;
-                        if ui
-                            .checkbox(&mut only, "Only contacts can call me")
-                            .changed()
-                        {
-                            self.shared.edit_config(|c| c.only_contacts_can_call = only);
-                        }
-                        widgets::hint(ui, "Calls from anyone else are declined automatically.");
-                    });
-                    ui.add_space(12.0);
-                    widgets::card(ui, |ui| {
-                        widgets::card_title(ui, "Screen sharing");
-                        self.share_settings(ui);
-                    });
-                    ui.add_space(12.0);
-                    widgets::card(ui, |ui| {
-                        widgets::card_title(ui, "Identity");
-                        match &state.my_id {
-                            Some(id) => {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(id)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(theme::TEXT_WEAK),
-                                    );
-                                });
-                                if widgets::button(ui, "Copy my id").clicked() {
-                                    ui.ctx().copy_text(id.clone());
-                                }
-                                widgets::hint(
-                                    ui,
-                                    "Contacts can call you by this id, without an invite code.",
-                                );
-                            }
-                            None => widgets::hint(ui, "Not connected yet."),
-                        }
-                        widgets::hint(
-                            ui,
-                            &format!("Settings file: {}", self.shared.store.path().display()),
-                        );
-                    });
-                    ui.add_space(16.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            centered_column(ui, 640.0, |ui| {
+                page_header(ui, "Settings", "Changes are saved automatically.");
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Audio");
+                    widgets::hint(ui, "Takes effect right away, also during a call.");
+                    ui.add_space(4.0);
+                    self.audio_settings(ui);
                 });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Screen sharing");
+                    widgets::hint(ui, "Used the next time you start sharing. Lower values help on slow connections.");
+                    ui.add_space(4.0);
+                    self.share_settings(ui);
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Accessibility");
+                    let mut reduce = self.shared.config().reduce_motion;
+                    if ui.checkbox(&mut reduce, "Reduce motion").changed() {
+                        self.shared.edit_config(|c| c.reduce_motion = reduce);
+                    }
+                    widgets::hint(ui, "Replaces the ringing ripples and interface animations with still visuals.");
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Privacy");
+                    let mut only = self.shared.config().only_contacts_can_call;
+                    if ui.checkbox(&mut only, "Only contacts can call me").changed() {
+                        self.shared.edit_config(|c| c.only_contacts_can_call = only);
+                    }
+                    widgets::hint(ui, "Calls from anyone else are declined automatically, even with your invite code.");
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Your id");
+                    match &state.my_id {
+                        Some(id) => {
+                            widgets::hint(ui, "Contacts can call you by this id, without an invite code.");
+                            widgets::code_box(ui, "Your id", id);
+                            let copied = self.flash.active(ui.ctx(), "id");
+                            let (kind, icon, label) = if copied {
+                                (Kind::Success, Icon::Check, "Copied")
+                            } else {
+                                (Kind::Secondary, Icon::Copy, "Copy id")
+                            };
+                            if widgets::btn(ui, kind, Some(icon), label).clicked() {
+                                ui.ctx().copy_text(id.clone());
+                                self.flash.set("id");
+                            }
+                        }
+                        None => {
+                            widgets::hint(ui, "Available once you're connected to the network.");
+                        }
+                    }
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Keyboard shortcuts");
+                    let ctx = ui.ctx().clone();
+                    egui::Grid::new("shortcuts").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                        let rows = [
+                            (shortcut_text(&ctx, &keys::MUTE), "Mute or unmute"),
+                            (shortcut_text(&ctx, &keys::SHARE), "Share screen / stop sharing"),
+                            (shortcut_text(&ctx, &keys::HANG_UP), "Hang up"),
+                            (shortcut_text(&ctx, &keys::STATS), "Show connection stats"),
+                            (shortcut_text(&ctx, &keys::FULLSCREEN), "Full screen (while watching a share)"),
+                            ("Enter / Esc".to_string(), "Accept / decline an incoming call"),
+                            ("Esc".to_string(), "Cancel an outgoing call, leave full screen"),
+                            (shortcut_text(&ctx, &keys::SETTINGS), "Open or close settings"),
+                        ];
+                        for (k, what) in rows {
+                            widgets::kbd(ui, &k);
+                            ui.label(RichText::new(what).color(theme::TEXT));
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(theme::GAP);
+                ui.horizontal_wrapped(|ui| {
+                    widgets::hint(ui, "Settings file:");
+                    ui.label(
+                        RichText::new(self.shared.store.path().display().to_string())
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::TEXT_WEAK),
+                    );
+                });
+                ui.add_space(theme::GAP_LG);
             });
+        });
     }
 
     /// Device pickers, noise suppression and volume. Also used from the in-call menu.
@@ -366,21 +651,33 @@ impl App {
         };
 
         let mut devices_changed = false;
-        egui::Grid::new("audio_settings")
+        egui::Grid::new(ui.scope_id().with("audio_settings"))
             .num_columns(2)
-            .spacing([12.0, 10.0])
+            .spacing([14.0, 10.0])
             .show(ui, |ui| {
-                ui.label("Microphone");
-                devices_changed |= device_combo(ui, "mic_combo", &mut input, &inputs);
+                let l = ui.label(RichText::new("Microphone").color(theme::TEXT_WEAK));
+                devices_changed |=
+                    device_combo(ui, "mic_combo", l.id, "Microphone", &mut input, &inputs);
                 ui.end_row();
-                ui.label("Speaker");
-                devices_changed |= device_combo(ui, "speaker_combo", &mut output, &outputs);
+                let l = ui.label(RichText::new("Speaker").color(theme::TEXT_WEAK));
+                devices_changed |=
+                    device_combo(ui, "speaker_combo", l.id, "Speaker", &mut output, &outputs);
                 ui.end_row();
-                ui.label("Volume");
-                let resp = ui.add(
-                    egui::Slider::new(&mut volume, 0.0..=2.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                );
+                let vol_label = ui.label(RichText::new("Volume").color(theme::TEXT_WEAK));
+                let resp = ui
+                    .add(
+                        egui::Slider::new(&mut volume, 0.0..=2.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .custom_parser(|s| {
+                                s.trim()
+                                    .trim_end_matches('%')
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|v| v / 100.0)
+                            }),
+                    )
+                    .labelled_by(vol_label.id);
                 if resp.changed() {
                     self.shared.config().output_volume = volume;
                     self.send(Command::ApplyAudioSettings);
@@ -389,27 +686,36 @@ impl App {
                     self.shared.edit_config(|c| c.output_volume = volume);
                 }
                 ui.end_row();
+                ui.label("");
+                if ui
+                    .checkbox(&mut denoise, "Noise suppression")
+                    .on_hover_text("Removes steady background noise like fans and keyboards.")
+                    .changed()
+                {
+                    self.shared.edit_config(|c| c.denoise = denoise);
+                    self.send(Command::ApplyAudioSettings);
+                }
+                ui.end_row();
             });
 
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut denoise, "Noise suppression").changed() {
-                self.shared.edit_config(|c| c.denoise = denoise);
-                self.send(Command::ApplyAudioSettings);
+            if self.devices.loading {
+                widgets::spinner(ui, 16.0, theme::ACCENT_HI);
+                widgets::hint(ui, "Looking for devices…");
+            } else if widgets::btn(ui, Kind::Secondary, None, "Refresh devices")
+                .on_hover_text("Plugged in a headset? Refresh to see it.")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.refresh_devices(&ctx);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.devices.loading {
-                    ui.spinner();
-                } else if ui.button("Refresh devices").clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.refresh_devices(&ctx);
-                }
-            });
         });
         if let Some(e) = error {
-            ui.label(
-                RichText::new(format!("Couldn't list audio devices: {e}"))
-                    .color(theme::RED_HI)
-                    .size(12.5),
+            widgets::status_line(
+                ui,
+                Icon::Warning,
+                theme::RED_TEXT,
+                &format!("Couldn't list audio devices: {e}"),
             );
         }
 
@@ -430,31 +736,42 @@ impl App {
         let before = (res, fps);
         egui::Grid::new("share_settings")
             .num_columns(2)
-            .spacing([12.0, 10.0])
+            .spacing([14.0, 10.0])
             .show(ui, |ui| {
-                ui.label("Max resolution");
-                egui::ComboBox::from_id_salt("share_res")
+                let res_label = ui.label(RichText::new("Max resolution").color(theme::TEXT_WEAK));
+                let combo = egui::ComboBox::from_id_salt("share_res")
                     .selected_text(res.label())
                     .show_ui(ui, |ui| {
                         for r in ShareResolution::ALL {
                             ui.selectable_value(&mut res, r, r.label());
                         }
                     });
+                let shown = res.label();
+                combo.response.labelled_by(res_label.id).widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::ComboBox,
+                        true,
+                        format!("Max resolution: {shown}"),
+                    )
+                });
                 ui.end_row();
-                ui.label("Frame rate");
-                egui::ComboBox::from_id_salt("share_fps")
+                let fps_label = ui.label(RichText::new("Frame rate").color(theme::TEXT_WEAK));
+                let combo = egui::ComboBox::from_id_salt("share_fps")
                     .selected_text(format!("{fps} fps"))
                     .show_ui(ui, |ui| {
                         for f in SHARE_FPS_CHOICES {
                             ui.selectable_value(&mut fps, f, format!("{f} fps"));
                         }
                     });
+                combo.response.labelled_by(fps_label.id).widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::ComboBox,
+                        true,
+                        format!("Frame rate: {fps} fps"),
+                    )
+                });
                 ui.end_row();
             });
-        widgets::hint(
-            ui,
-            "Used the next time you start sharing. Lower values help on slow connections.",
-        );
         if (res, fps) != before {
             self.shared.edit_config(|c| {
                 c.share_max_resolution = res;
@@ -464,16 +781,44 @@ impl App {
     }
 }
 
+/// Our own id for the avatar color, so it matches what friends see.
+fn state_id(app: &App) -> String {
+    app.shared.state().my_id.clone().unwrap_or_default()
+}
+
+fn empty_contacts(ui: &mut egui::Ui) {
+    ui.add_space(10.0);
+    ui.vertical_centered(|ui| {
+        widgets::icon(ui, Icon::UserPlus, 36.0, theme::TEXT_DISABLED);
+        ui.add_space(4.0);
+        ui.label(RichText::new("No contacts yet").strong().color(theme::TEXT));
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "During a call, press \"Save contact\" to call that friend again later without an invite code.",
+                )
+                .size(theme::SIZE_SMALL)
+                .color(theme::TEXT_WEAK),
+            )
+            .halign(Align::Center)
+            .wrap(),
+        );
+    });
+    ui.add_space(10.0);
+}
+
 /// A device dropdown with "System default" first. Returns true if the choice changed.
 fn device_combo(
     ui: &mut egui::Ui,
     id: &str,
+    label_id: egui::Id,
+    label: &str,
     value: &mut Option<String>,
     devices: &[String],
 ) -> bool {
     let before = value.clone();
     let selected = value.clone().unwrap_or_else(|| "System default".into());
-    egui::ComboBox::from_id_salt(id)
+    let resp = egui::ComboBox::from_id_salt(ui.scope_id().with(id))
         .selected_text(selected)
         .truncate()
         .show_ui(ui, |ui| {
@@ -486,5 +831,10 @@ fn device_combo(
                 ui.selectable_value(value, Some(v.clone()), format!("{v} (not found)"));
             }
         });
+    let shown = value.clone().unwrap_or_else(|| "System default".into());
+    // labelled_by links the visible label; the explicit name below also carries the value.
+    resp.response.labelled_by(label_id).widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("{label}: {shown}"))
+    });
     *value != before
 }

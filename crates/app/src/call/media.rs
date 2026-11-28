@@ -146,7 +146,11 @@ fn start_engine(
         Err(e) => {
             let msg = format!("{e:#}");
             shared.update_call(|c| c.audio_error = Some(msg.clone()));
-            shared.notify(NoticeKind::Error, format!("Audio unavailable: {msg}"));
+            shared.notify_detail(
+                NoticeKind::Error,
+                "Your microphone or speaker couldn't start. Check the audio devices, then try again.",
+                Some(msg),
+            );
             None
         }
     }
@@ -268,9 +272,13 @@ fn start_share(
                 c.share_starting = false;
                 c.sharing = None;
             });
-            shared.notify(
+            shared.notify_detail(
                 NoticeKind::Error,
-                format!("Couldn't share {}: {e:#}", src.name),
+                format!(
+                    "Couldn't share {}. It may have closed or be protected; try another screen or window.",
+                    src.name
+                ),
+                Some(format!("{e:#}")),
             );
             None
         }

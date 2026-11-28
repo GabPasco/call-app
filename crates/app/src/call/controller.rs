@@ -493,6 +493,7 @@ impl Controller {
         tracing::info!("dialing {label}");
         self.set_phase(Phase::Outgoing {
             peer_label: label.clone(),
+            peer_id: target.clone(),
             ringing: false,
             since,
         });
@@ -506,9 +507,15 @@ impl Controller {
     }
 
     fn cancel(&mut self) {
-        match std::mem::replace(&mut self.session, Session::None) {
-            Session::Dialing { task, .. } => task.abort(),
-            Session::Ringing { call, .. } => call.close("cancelled"),
+        let label = match std::mem::replace(&mut self.session, Session::None) {
+            Session::Dialing { task, label, .. } => {
+                task.abort();
+                label
+            }
+            Session::Ringing { call, label, .. } => {
+                call.close("cancelled");
+                label
+            }
             other => {
                 self.session = other;
                 if matches!(self.session, Session::Reconnecting { .. }) {
@@ -516,8 +523,10 @@ impl Controller {
                 }
                 return;
             }
-        }
+        };
         self.set_phase(Phase::Idle);
+        self.shared
+            .notify(NoticeKind::Info, format!("Call to {label} cancelled"));
     }
 
     fn accept(&mut self) {
@@ -683,6 +692,7 @@ impl Controller {
                     tracing::info!("connected to {label}, ringing");
                     self.set_phase(Phase::Outgoing {
                         peer_label: label.clone(),
+                        peer_id: target.clone(),
                         ringing: true,
                         since,
                     });
@@ -694,10 +704,19 @@ impl Controller {
                         since,
                     };
                 }
-                Err(e) => self.finish(Some((
-                    NoticeKind::Error,
-                    format!("Couldn't reach {label}: {e:#}"),
-                ))),
+                Err(e) => {
+                    let detail = format!("{e:#}");
+                    let text = if detail.contains("timed out") {
+                        format!("Couldn't reach {label}. Their device didn't answer in time.")
+                    } else {
+                        format!(
+                            "Couldn't reach {label}. They may be offline or have the app closed."
+                        )
+                    };
+                    self.finish(None);
+                    self.shared
+                        .notify_detail(NoticeKind::Error, text, Some(detail));
+                }
             }
         } else if is_redial {
             if let Session::Reconnecting { redial, .. } = &mut self.session {
@@ -941,10 +960,12 @@ impl Controller {
             }
             NetEvent::Closed { reason } => {
                 self.session = Session::None;
-                self.finish(Some((
+                self.finish(None);
+                self.shared.notify_detail(
                     NoticeKind::Error,
-                    format!("Call to {label} failed: {reason}"),
-                )));
+                    format!("Call to {label} didn't go through. The connection closed before they answered."),
+                    Some(reason.to_string()),
+                );
             }
             NetEvent::Control(_) => {}
         }

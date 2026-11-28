@@ -36,8 +36,10 @@ pub enum Phase {
     Idle,
     /// We dialed someone. `ringing` is false while connecting, true once the
     /// connection is up and we wait for them to answer.
+    /// `peer_id` is the dial target, used to seed the avatar color.
     Outgoing {
         peer_label: String,
+        peer_id: String,
         ringing: bool,
         since: Instant,
     },
@@ -69,6 +71,8 @@ pub enum NoticeKind {
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub text: String,
+    /// Technical detail (e.g. the raw network error), shown on demand.
+    pub detail: Option<String>,
     pub kind: NoticeKind,
     pub at: Instant,
 }
@@ -267,14 +271,24 @@ impl Shared {
     }
 
     pub fn notify(&self, kind: NoticeKind, text: impl Into<String>) {
+        self.notify_detail(kind, text, None);
+    }
+
+    /// Like [`Shared::notify`], with technical detail the user can reveal.
+    pub fn notify_detail(&self, kind: NoticeKind, text: impl Into<String>, detail: Option<String>) {
         let text = text.into();
+        let extra = detail
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
         match kind {
-            NoticeKind::Info => tracing::info!("{text}"),
-            NoticeKind::Error => tracing::warn!("{text}"),
+            NoticeKind::Info => tracing::info!("{text}{extra}"),
+            NoticeKind::Error => tracing::warn!("{text}{extra}"),
         }
         self.update(|s| {
             s.notice = Some(Notice {
                 text,
+                detail,
                 kind,
                 at: Instant::now(),
             })
@@ -289,7 +303,11 @@ impl Shared {
             cfg.clone()
         };
         if let Err(e) = self.store.save(&snapshot) {
-            self.notify(NoticeKind::Error, format!("Couldn't save settings: {e:#}"));
+            self.notify_detail(
+                NoticeKind::Error,
+                "Couldn't save your settings. Changes work for now but may be lost when you close the app.",
+                Some(format!("{e:#}")),
+            );
         }
     }
 }

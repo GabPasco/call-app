@@ -74,6 +74,8 @@ pub struct Config {
     pub only_contacts_can_call: bool,
     pub share_max_resolution: ShareResolution,
     pub share_fps: u32,
+    /// Use still visuals instead of ripples and transitions.
+    pub reduce_motion: bool,
 }
 
 impl Default for Config {
@@ -89,6 +91,7 @@ impl Default for Config {
             only_contacts_can_call: false,
             share_max_resolution: ShareResolution::default(),
             share_fps: 30,
+            reduce_motion: false,
         }
     }
 }
