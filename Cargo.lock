@@ -832,6 +832,7 @@ dependencies = [
  "crossbeam-channel",
  "iroh",
  "iroh-tickets",
+ "noq-proto",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -857,6 +858,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "tracing",
+ "windows",
  "windows-capture",
 ]
 
@@ -2033,6 +2035,18 @@ dependencies = [
  "document-features",
  "num-traits",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fastbloom"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
+dependencies = [
+ "foldhash 0.2.0",
+ "libm",
+ "portable-atomic",
+ "siphasher",
 ]
 
 [[package]]
@@ -3838,6 +3852,7 @@ dependencies = [
  "bytes",
  "derive_more",
  "enum-assoc",
+ "fastbloom",
  "getrandom 0.4.3",
  "identity-hash",
  "lru-slab",

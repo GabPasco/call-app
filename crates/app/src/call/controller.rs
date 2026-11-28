@@ -596,6 +596,8 @@ impl Controller {
 
     /// Enter (or resume) the in-call state on `call` and start media.
     fn activate(&mut self, key: u64, call: Call, peer: Peer, role: Role, target: Option<String>) {
+        // Lets the peer pick the best codec for its shares (hardware AV1/HEVC).
+        self.send(&call, Control::VideoDecoders(call_video::decodable_codecs()));
         if self.muted {
             self.send(&call, Control::Muted(true));
         }
@@ -1020,6 +1022,10 @@ impl Controller {
                     self.shared.update_call(|c| c.remote_share = None);
                 }
                 Control::RequestKeyframe => media.video(VideoCmd::RequestKeyframe),
+                Control::VideoDecoders(codecs) => {
+                    tracing::info!(?codecs, "{} can decode", peer.name);
+                    media.video(VideoCmd::PeerDecoders(codecs));
+                }
                 Control::Muted(m) => self.shared.update_call(|c| c.peer_muted = m),
                 Control::Ping(v) => {
                     let _ = call.send_control(Control::Pong(v));

@@ -55,8 +55,9 @@ impl ShareResolution {
     }
 }
 
-/// Frame rates offered in settings.
-pub const SHARE_FPS_CHOICES: [u32; 4] = [10, 15, 30, 60];
+/// Frame rates offered in settings. Above 60 needs a hardware encoder; without
+/// one the share runs at 60.
+pub const SHARE_FPS_CHOICES: [u32; 7] = [15, 30, 60, 90, 120, 144, 240];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,7 +126,7 @@ impl Config {
             self.share_volume = 1.0;
         }
         self.share_volume = self.share_volume.clamp(0.0, 2.0);
-        self.share_fps = self.share_fps.clamp(1, 60);
+        self.share_fps = self.share_fps.clamp(1, call_video::HARDWARE_MAX_FPS);
         self.display_name = self.display_name.trim().to_string();
         if self.display_name.is_empty() {
             self.display_name = default_display_name();

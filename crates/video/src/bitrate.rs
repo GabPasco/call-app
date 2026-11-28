@@ -25,6 +25,9 @@ const TO_15_UP: u32 = 500;
 #[derive(Debug, Clone)]
 pub(crate) struct Controller {
     bitrate_kbps: u32,
+    max_kbps: u32,
+    /// Clean samples needed before an increase, and the increase factor.
+    ramp: (u32, f64),
     /// Index into the fps ladder: 0 = full fps, 1 = 15, 2 = 10.
     level: usize,
     ladder: [u32; 3],
@@ -35,9 +38,20 @@ pub(crate) struct Controller {
 
 impl Controller {
     pub(crate) fn new(initial: ShareSettings) -> Self {
+        Self::with_max(initial, MAX_KBPS)
+    }
+
+    /// Like `new`, but up to `max_kbps`. Above the default ceiling the controller also
+    /// ramps faster (+15% every 2 clean seconds), or reaching tens of Mbps would take
+    /// minutes.
+    pub(crate) fn with_max(initial: ShareSettings, max_kbps: u32) -> Self {
         let full = initial.fps.max(1);
+        let max_kbps = max_kbps.max(MIN_KBPS);
+        let ramp = if max_kbps > MAX_KBPS { (2, 1.15) } else { (CLEAN_SAMPLES_TO_INCREASE, INCREASE) };
         let mut c = Self {
-            bitrate_kbps: initial.bitrate_kbps.clamp(MIN_KBPS, MAX_KBPS),
+            bitrate_kbps: initial.bitrate_kbps.clamp(MIN_KBPS, max_kbps),
+            max_kbps,
+            ramp,
             level: 0,
             ladder: [full, full.min(15), full.min(10)],
             clean_samples: 0,
@@ -60,12 +74,12 @@ impl Controller {
 
         if self.is_congested(&s) {
             self.clean_samples = 0;
-            self.bitrate_kbps = scale(self.bitrate_kbps, DECREASE);
+            self.bitrate_kbps = scale(self.bitrate_kbps, DECREASE, self.max_kbps);
         } else {
             self.clean_samples += 1;
-            if self.clean_samples >= CLEAN_SAMPLES_TO_INCREASE {
+            if self.clean_samples >= self.ramp.0 {
                 self.clean_samples = 0;
-                self.bitrate_kbps = scale(self.bitrate_kbps, INCREASE);
+                self.bitrate_kbps = scale(self.bitrate_kbps, self.ramp.1, self.max_kbps);
             }
         }
         self.level = self.next_level();
@@ -118,8 +132,8 @@ impl Controller {
     }
 }
 
-fn scale(kbps: u32, factor: f64) -> u32 {
-    ((kbps as f64 * factor).round() as u32).clamp(MIN_KBPS, MAX_KBPS)
+fn scale(kbps: u32, factor: f64, max_kbps: u32) -> u32 {
+    ((kbps as f64 * factor).round() as u32).clamp(MIN_KBPS, max_kbps)
 }
 
 #[cfg(test)]
@@ -131,6 +145,20 @@ mod tests {
     }
     fn lossy() -> LinkSample {
         LinkSample { lost_delta: 50, ..clean() }
+    }
+
+    #[test]
+    fn high_ceiling_ramps_faster() {
+        let mut c = Controller::with_max(ShareSettings { bitrate_kbps: 10_000, fps: 120, ..Default::default() }, 40_000);
+        assert_eq!(c.bitrate_kbps(), 10_000);
+        for _ in 0..20 {
+            c.update(clean());
+        }
+        // 10 increases of 15%: 10 Mbps → ~40 Mbps (capped).
+        assert_eq!(c.bitrate_kbps(), 40_000);
+        assert_eq!(c.fps(), 120);
+        c.update(lossy());
+        assert_eq!(c.bitrate_kbps(), 32_000);
     }
 
     fn ctl() -> Controller {

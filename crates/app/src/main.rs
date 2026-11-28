@@ -86,6 +86,16 @@ fn run(args: Args) -> Result<()> {
     if let Some(Cmd::Update { check }) = args.command {
         return update::run_cli(runtime.handle(), check);
     }
+    // Probing the hardware encoders/decoders opens each one (~100 ms): do it now,
+    // off the UI thread, rather than when the first call connects.
+    std::thread::Builder::new()
+        .name("codec-probe".into())
+        .spawn(|| {
+            let encoders = call_video::encodable_codecs();
+            let decoders = call_video::decodable_codecs();
+            tracing::info!(?encoders, ?decoders, "video codecs");
+        })
+        .context("starting the codec probe")?;
 
     let store = ConfigStore::for_profile(args.profile.as_deref())?;
     let mut config = store.load();

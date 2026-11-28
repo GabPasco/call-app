@@ -5,6 +5,8 @@
 //! * **Audio**: unreliable QUIC datagrams, one [`AudioPacket`] (one Opus frame) each.
 //!   The first byte tells the [`AudioStream`]: the microphone, or the audio of a screen share.
 //! * **Video**: one unidirectional QUIC stream per [`EncodedFrame`]; stale frames are reset.
+//!   Each frame says which [`VideoCodec`] it is in; each side announces the codecs it can
+//!   decode with [`Control::VideoDecoders`].
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// ALPN identifying this protocol on the iroh endpoint.
 pub const ALPN: &[u8] = b"call-app/1";
 /// Bumped on any incompatible wire change. Sent in [`Control::Hello`].
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// All audio runs at 48 kHz: voice is mono, shared audio is stereo.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -47,6 +49,57 @@ pub enum Control {
     Pong(u64),
     /// Polite hang-up before closing the connection.
     Bye,
+    /// The video codecs the sender of this message can decode, best first. Sent by both
+    /// sides once the call is established; until it arrives, assume only H.264.
+    VideoDecoders(Vec<VideoCodec>),
+}
+
+/// A video compression format. Every receiver can decode H.264.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    /// Best compression first: the order a sender prefers.
+    pub const PREFERENCE: [VideoCodec; 3] = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+
+    fn to_bits(self) -> u8 {
+        match self {
+            VideoCodec::H264 => 0,
+            VideoCodec::Hevc => 1,
+            VideoCodec::Av1 => 2,
+        }
+    }
+
+    fn from_bits(bits: u8) -> Result<Self> {
+        Ok(match bits {
+            0 => VideoCodec::H264,
+            1 => VideoCodec::Hevc,
+            2 => VideoCodec::Av1,
+            other => bail!("unknown video codec {other}"),
+        })
+    }
+
+    /// The best codec in `PREFERENCE` order that both `ours` (encoders) and `theirs`
+    /// (the peer's decoders) have. H.264 when they share nothing better.
+    pub fn best_common(ours: &[VideoCodec], theirs: &[VideoCodec]) -> VideoCodec {
+        Self::PREFERENCE
+            .into_iter()
+            .find(|c| ours.contains(c) && theirs.contains(c))
+            .unwrap_or(VideoCodec::H264)
+    }
 }
 
 impl Control {
@@ -150,9 +203,14 @@ impl AudioPacket {
 
 const VIDEO_HEADER_LEN: usize = 4 + 4 + 1;
 const FLAG_KEYFRAME: u8 = 0b1;
+/// Flags bits 1-3 hold the codec.
+const CODEC_SHIFT: u8 = 1;
+const CODEC_MASK: u8 = 0b111;
 
-/// One encoded H.264 access unit (Annex B), sent on its own unidirectional stream.
-/// Wire layout: `[frame_id: u32 BE][timestamp_ms: u32 BE][flags: u8][h264 bytes…]`.
+/// One encoded access unit (H.264/HEVC Annex B, or AV1 OBUs), sent on its own
+/// unidirectional stream.
+/// Wire layout: `[frame_id: u32 BE][timestamp_ms: u32 BE][flags: u8][bitstream…]`, where
+/// flags bit 0 is the keyframe flag and bits 1-3 the [`VideoCodec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedFrame {
     /// Increments by one per encoded frame; a gap means a frame was lost or dropped.
@@ -161,6 +219,7 @@ pub struct EncodedFrame {
     pub timestamp_ms: u32,
     /// True for IDR frames, which the decoder can start from.
     pub keyframe: bool,
+    pub codec: VideoCodec,
     pub data: Vec<u8>,
 }
 
@@ -169,7 +228,8 @@ impl EncodedFrame {
         let mut out = Vec::with_capacity(VIDEO_HEADER_LEN + self.data.len());
         out.extend_from_slice(&self.frame_id.to_be_bytes());
         out.extend_from_slice(&self.timestamp_ms.to_be_bytes());
-        out.push(if self.keyframe { FLAG_KEYFRAME } else { 0 });
+        let keyframe = if self.keyframe { FLAG_KEYFRAME } else { 0 };
+        out.push(keyframe | (self.codec.to_bits() << CODEC_SHIFT));
         out.extend_from_slice(&self.data);
         out
     }
@@ -181,6 +241,7 @@ impl EncodedFrame {
             frame_id: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
             timestamp_ms: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
             keyframe: b[8] & FLAG_KEYFRAME != 0,
+            codec: VideoCodec::from_bits((b[8] >> CODEC_SHIFT) & CODEC_MASK)?,
             data: b[VIDEO_HEADER_LEN..].to_vec(),
         })
     }
@@ -202,6 +263,7 @@ mod tests {
             Control::Ping(42),
             Control::Pong(42),
             Control::Bye,
+            Control::VideoDecoders(vec![VideoCodec::Av1, VideoCodec::H264]),
         ];
         for m in msgs {
             let enc = m.encode();
@@ -239,10 +301,24 @@ mod tests {
     #[test]
     fn video_roundtrip() {
         for keyframe in [true, false] {
-            let f = EncodedFrame { frame_id: 7, timestamp_ms: 99, keyframe, data: vec![0, 0, 0, 1, 0x65] };
-            assert_eq!(EncodedFrame::from_bytes(&f.to_bytes()).unwrap(), f);
+            for codec in VideoCodec::PREFERENCE {
+                let f = EncodedFrame { frame_id: 7, timestamp_ms: 99, keyframe, codec, data: vec![0, 0, 0, 1, 0x65] };
+                assert_eq!(EncodedFrame::from_bytes(&f.to_bytes()).unwrap(), f);
+            }
         }
+        // Frames from before codecs were signalled (flags 0 or 1) are H.264.
+        assert_eq!(EncodedFrame::from_bytes(&[0, 0, 0, 1, 0, 0, 0, 0, 1]).unwrap().codec, VideoCodec::H264);
+        assert!(EncodedFrame::from_bytes(&[0, 0, 0, 1, 0, 0, 0, 0, 0b1110]).is_err());
         assert!(EncodedFrame::from_bytes(&[0; 3]).is_err());
+    }
+
+    #[test]
+    fn codec_choice() {
+        use VideoCodec::*;
+        assert_eq!(VideoCodec::best_common(&[H264, Hevc, Av1], &[H264, Hevc]), Hevc);
+        assert_eq!(VideoCodec::best_common(&[H264, Av1], &[Av1, H264]), Av1);
+        assert_eq!(VideoCodec::best_common(&[H264], &[Av1]), H264);
+        assert_eq!(VideoCodec::best_common(&[], &[]), H264);
     }
 
     #[test]

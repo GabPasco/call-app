@@ -95,6 +95,8 @@ pub struct CallStats {
     /// Bitrate controller targets (while sharing).
     pub video_target_kbps: u32,
     pub video_target_fps: u32,
+    /// Codec and encoder of our share, e.g. "AV1 · NVIDIA AV1 Encoder MFT".
+    pub video_encoder: Option<String>,
     /// Incoming video.
     pub video_recv_kbps: u32,
     pub video_recv_fps: u32,

@@ -91,7 +91,7 @@ Communication between threads goes through `crossbeam-channel` / `tokio::sync::m
 
 ### Wire protocol (one QUIC connection per call)
 
-ALPN: `call-app/1`. Protocol version 2: `Hello` carries it, and peers with different versions decline each other's calls.
+ALPN: `call-app/1`. Protocol version 3: `Hello` carries it, and peers with different versions decline each other's calls.
 
 1. **Control: one bidirectional stream**, length-prefixed `postcard` messages:
    ```rust
@@ -103,6 +103,7 @@ ALPN: `call-app/1`. Protocol version 2: `Hello` carries it, and peers with diffe
        Muted(bool),
        Ping(u64), Pong(u64),
        Bye,
+       VideoDecoders(Vec<VideoCodec>), // what this side can decode; sent once per connection
    }
    ```
 2. **Audio: unreliable QUIC datagrams**, each holding one 20 ms Opus frame:
@@ -110,8 +111,19 @@ ALPN: `call-app/1`. Protocol version 2: `Hello` carries it, and peers with diffe
    `kind` 0x01 is voice (mono, 32 kbps). `kind` 0x02 is the sound of a screen share (stereo, 128 kbps, music mode), with its own sequence numbers and its own jitter buffer on the receiver, mixed with the voice. A lost audio packet should be skipped, never resent. Opus PLC hides the gaps.
    Shared audio is captured with WASAPI process loopback (Windows 11). A window share captures its app's process tree; a monitor share captures everything except call-app. Loopback delivers nothing while the app is silent, so the sender pads silence to keep the stream continuous. Each `ScreenShareStarted` (and `ScreenShareStopped`) makes the receiver drop the previous share's audio state.
 3. **Video: one unidirectional QUIC stream per encoded frame**:
-   `[frame_id: u32][timestamp: u32][is_keyframe: u8][h264 bytes…]`
+   `[frame_id: u32][timestamp: u32][flags: u8][bitstream…]`, flags bit 0 = keyframe, bits 1-3 = codec (0 H.264, 1 HEVC, 2 AV1).
+   The sender picks the best codec in AV1 → HEVC → H.264 order that it can encode in hardware and the peer announced in `VideoDecoders` (H.264 until that arrives). The receiver creates its decoder from the codec of each keyframe.
    Each frame is reliable on its own, but frames don't block each other. If frame N is still in flight when a newer frame is ready and N is late (unacknowledged for longer than an RTT plus ~50 ms) or the link is backlogged (more unacknowledged video than the congestion window), the sender **resets** N's stream, so a slow link drops frames instead of building lag. Being unacknowledged alone isn't enough: at 60 fps every frame is still unacknowledged when the next one is ready once the RTT exceeds 17 ms. When the receiver detects a gap it decodes until it errors, then sends `RequestKeyframe`. This is the same idea as Media-over-QUIC.
+
+### Video pipeline (Windows, hardware encoder present)
+Everything stays on the GPU until the encoded bitstream:
+1. **Capture**: Windows.Graphics.Capture, free-threaded frame pool, BGRA D3D11 textures.
+2. **Convert**: the D3D11 video processor (the GPU's video engine, not the 3D queue a game uses) scales, letterboxes and converts to NV12, limited-range BT.601.
+3. **Encode**: the vendor's async Media Foundation encoder (NVENC / AMF / Quick Sync) takes the NV12 texture directly: low-latency, CBR, no B-frames, keyframes on request. Up to 240 fps.
+
+The receiver decodes with the Media Foundation decoders (DXVA), copies the NV12 surface back through its own staging texture (MF's own copy stalls under GPU load), and the UI uploads the two planes as R8/RG8 textures and converts to RGB in a wgpu shader. Without a hardware encoder the old path is used (CPU capture copy, openh264, at most 60 fps); `CALL_VIDEO_SOFTWARE=1` forces it.
+
+Measured on an RTX 4070 Ti at 2560×1440 (release build): encoder throughput 276 fps (AV1), 256 (H.264), 208 (HEVC); submit → bitstream p50 about 2.5 ms; decode with readback p50 2.4 ms.
 
 ### Connecting
 1. On first launch, generate an iroh `SecretKey` and save it. Your public key is your identity.
@@ -123,6 +135,7 @@ ALPN: `call-app/1`. Protocol version 2: `Hello` carries it, and peers with diffe
 ### Bitrate adaptation (simple version)
 - Every second, read the connection stats: RTT, lost packets, congestion window.
 - Video target starts at 2.5 Mbps. On loss or rising RTT, multiply it by 0.8. When the link is clean for 5 s, raise it by 10%. Keep it between 300 kbps and 6 Mbps.
+- Hardware shares start at what the size, fps and codec need (about 0.05-0.08 bits per pixel, at most 10 Mbps to start), ramp up faster (×1.15 every 2 clean seconds) and may go up to 1.5× that need, at most 50 Mbps. The QUIC connection uses BBRv3, which keeps queues short at these rates.
 - Lower the fps (30 → 15 → 10) before lowering the resolution. For text on a screen, resolution matters more than fps.
 - Audio always has priority: it's tiny and sent as datagrams. When a share sends sound, the video gets the target minus ~150 kbps for it (but never less than half the target).
 

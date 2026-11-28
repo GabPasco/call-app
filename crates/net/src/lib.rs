@@ -101,9 +101,19 @@ pub enum NetEvent {
 /// (crash, network loss). QUIC's 30 s default is too long to leave a call hanging.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// QUIC settings for a call.
+///
+/// Congestion control is BBRv3 instead of the default Cubic. Cubic grows its window until
+/// packets are lost, so it fills router buffers first: with a 20-50 Mbps screen share that
+/// adds tens of milliseconds of queueing delay before it backs off, and the loss it causes
+/// lands on video frames. BBR paces at the measured bottleneck bandwidth and keeps queues
+/// short, which is what interactive video needs.
 fn call_transport_config() -> iroh::endpoint::QuicTransportConfig {
     let idle = iroh::endpoint::IdleTimeout::try_from(IDLE_TIMEOUT).expect("10 s fits in a VarInt");
-    iroh::endpoint::QuicTransportConfig::builder().max_idle_timeout(Some(idle)).build()
+    iroh::endpoint::QuicTransportConfig::builder()
+        .max_idle_timeout(Some(idle))
+        .congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .build()
 }
 
 /// The local P2P node. Cheap to clone.

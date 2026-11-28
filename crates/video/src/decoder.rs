@@ -1,5 +1,6 @@
 //! Decoder thread: frame-id tracking with a small reorder buffer, keyframe
-//! recovery, I420→RGBA.
+//! recovery, and the decoder backends (Media Foundation on Windows, with DXVA where
+//! available; openh264 for H.264 everywhere). Output is NV12.
 //!
 //! Frames travel on separate QUIC streams, so they can arrive out of order (a
 //! small delta N+1 overtaking a large keyframe N). The state machine therefore:
@@ -17,13 +18,105 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use call_proto::VideoCodec;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::formats::YUVSource;
 
 use crate::{DecodedFrame, EncodedFrame};
+
+/// One codec's decoder.
+pub(crate) trait FrameDecoder {
+    /// Decode one access unit; the picture it completes, if any.
+    fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>>;
+    /// Drop all reference state: the next frame is a keyframe that doesn't follow
+    /// the previous one.
+    fn reset(&mut self) -> Result<()>;
+    fn name(&self) -> &str;
+}
+
+/// Which decoders [`new_decoder`] may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecoderChoice {
+    /// The platform decoder when there is one (hardware where possible), else openh264.
+    Auto,
+    /// Only openh264 (H.264 only).
+    #[allow(dead_code)]
+    Software,
+}
+
+/// A decoder for `codec`.
+pub(crate) fn new_decoder(codec: VideoCodec, choice: DecoderChoice) -> Result<Box<dyn FrameDecoder>> {
+    #[cfg(windows)]
+    if choice == DecoderChoice::Auto {
+        match crate::win::decoder::MfDecoder::new(codec) {
+            Ok(d) => {
+                tracing::info!(decoder = %d.name, codec = codec.name(), "video decoder");
+                return Ok(Box::new(d));
+            }
+            Err(e) => tracing::info!("no Media Foundation {} decoder: {e:#}", codec.name()),
+        }
+    }
+    let _ = choice;
+    match codec {
+        VideoCodec::H264 => Ok(Box::new(OpenH264Decoder(new_openh264()?))),
+        other => bail!("no {} decoder on this system", other.name()),
+    }
+}
+
+#[cfg(windows)]
+impl FrameDecoder for crate::win::decoder::MfDecoder {
+    fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>> {
+        crate::win::decoder::MfDecoder::decode(self, data)
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.flush()
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+struct OpenH264Decoder(Decoder);
+
+impl FrameDecoder for OpenH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>> {
+        let Some(yuv) = self.0.decode(data).map_err(|e| anyhow!("{e}"))? else {
+            return Ok(None);
+        };
+        let (w, h) = yuv.dimensions();
+        let (ys, us, vs) = yuv.strides();
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut y = Vec::with_capacity(w * h);
+        for row in 0..h {
+            y.extend_from_slice(&yuv.y()[row * ys..][..w]);
+        }
+        let mut uv = vec![0; cw * 2 * ch];
+        for (r, out) in uv.chunks_exact_mut(cw * 2).enumerate() {
+            let (u, v) = (&yuv.u()[r * us..][..cw], &yuv.v()[r * vs..][..cw]);
+            for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                pair[0] = u[i];
+                pair[1] = v[i];
+            }
+        }
+        Ok(Some(DecodedFrame { width: w as u32, height: h as u32, y, uv }))
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.0 = new_openh264()?;
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        "openh264"
+    }
+}
+
+fn new_openh264() -> Result<Decoder> {
+    Decoder::with_api_config(OpenH264API::from_source(), DecoderConfig::new()).map_err(|e| anyhow!("create decoder: {e}"))
+}
 
 /// Minimum spacing between keyframe requests while waiting for one.
 pub(crate) const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
@@ -154,7 +247,9 @@ fn before(a: u32, b: u32) -> bool {
 /// Decoder plus recovery state machine. Separate from the thread so tests can
 /// drive it directly with a fake clock.
 pub(crate) struct DecodeState {
-    decoder: Decoder,
+    choice: DecoderChoice,
+    /// Created for the codec of the first keyframe; replaced when the codec changes.
+    decoder: Option<(VideoCodec, Box<dyn FrameDecoder>)>,
     /// Next frame id we can decode without a gap. `None` until the first keyframe.
     expected: Option<u32>,
     waiting_for_keyframe: bool,
@@ -167,8 +262,13 @@ pub(crate) struct DecodeState {
 
 impl DecodeState {
     pub(crate) fn new() -> Result<Self> {
+        Self::with_choice(DecoderChoice::Auto)
+    }
+
+    pub(crate) fn with_choice(choice: DecoderChoice) -> Result<Self> {
         Ok(Self {
-            decoder: new_decoder()?,
+            choice,
+            decoder: None,
             expected: None,
             waiting_for_keyframe: true,
             last_request: None,
@@ -177,9 +277,22 @@ impl DecodeState {
         })
     }
 
+    /// Forget the stream (a new share starts). Keeps the decoder itself, flushed.
     pub(crate) fn reset(&mut self) -> Result<()> {
-        *self = Self::new()?;
+        let decoder = self.decoder.take();
+        *self = Self::with_choice(self.choice)?;
+        if let Some((codec, mut d)) = decoder
+            && d.reset().is_ok()
+        {
+            self.decoder = Some((codec, d));
+        }
         Ok(())
+    }
+
+    /// The decoder in use, if one has been created.
+    #[allow(dead_code)]
+    pub(crate) fn decoder_name(&self) -> Option<&str> {
+        self.decoder.as_ref().map(|(_, d)| d.name())
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -196,10 +309,23 @@ impl DecodeState {
 
         if f.keyframe {
             let in_order = !self.waiting_for_keyframe && self.expected == Some(f.frame_id);
-            if !in_order {
-                match new_decoder() {
-                    Ok(d) => self.decoder = d,
-                    Err(e) => tracing::error!("video decoder reset failed: {e:#}"),
+            match &mut self.decoder {
+                Some((codec, d)) if *codec == f.codec => {
+                    if !in_order && let Err(e) = d.reset() {
+                        tracing::warn!("video decoder reset failed: {e:#}");
+                        self.decoder = None;
+                    }
+                }
+                _ => self.decoder = None,
+            }
+            if self.decoder.is_none() {
+                match new_decoder(f.codec, self.choice) {
+                    Ok(d) => self.decoder = Some((f.codec, d)),
+                    Err(e) => {
+                        tracing::error!("can't decode {}: {e:#}", f.codec.name());
+                        self.give_up(now, &mut out);
+                        return out;
+                    }
                 }
             }
             self.pending.retain(|p| before(f.frame_id, p.frame_id));
@@ -208,7 +334,10 @@ impl DecodeState {
             return out;
         }
 
-        if !self.waiting_for_keyframe && self.expected == Some(f.frame_id) {
+        if !self.waiting_for_keyframe
+            && self.expected == Some(f.frame_id)
+            && self.decoder.as_ref().is_some_and(|(c, _)| *c == f.codec)
+        {
             self.decode_one(f, now, &mut out);
             self.drain(now, &mut out);
             return out;
@@ -302,16 +431,9 @@ impl DecodeState {
     }
 
     fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>> {
-        let Some(yuv) = self.decoder.decode(data).map_err(|e| anyhow!("{e}"))? else {
-            return Ok(None);
-        };
-        let (w, h) = yuv.dimensions();
-        let mut rgba = vec![0; w * h * 4];
-        yuv.write_rgba8(&mut rgba);
-        Ok(Some(DecodedFrame { width: w as u32, height: h as u32, rgba }))
+        match &mut self.decoder {
+            Some((_, d)) => d.decode(data),
+            None => bail!("no decoder"),
+        }
     }
-}
-
-fn new_decoder() -> Result<Decoder> {
-    Decoder::with_api_config(OpenH264API::from_source(), DecoderConfig::new()).map_err(|e| anyhow!("create decoder: {e}"))
 }
