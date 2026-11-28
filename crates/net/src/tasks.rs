@@ -393,7 +393,7 @@ mod tests {
     use super::*;
 
     fn f(id: u32, keyframe: bool) -> EncodedFrame {
-        EncodedFrame { frame_id: id, timestamp_ms: 0, keyframe, data: vec![] }
+        EncodedFrame { frame_id: id, timestamp_ms: 0, keyframe, codec: Default::default(), data: vec![] }
     }
 
     fn ids(batch: &[EncodedFrame]) -> Vec<u32> {

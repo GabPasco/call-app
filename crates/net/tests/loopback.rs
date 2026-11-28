@@ -87,6 +87,7 @@ fn frame(id: u32, keyframe: bool, len: usize) -> EncodedFrame {
         frame_id: id,
         timestamp_ms: id * 33,
         keyframe,
+        codec: Default::default(),
         data: (0..len).map(|i| (i as u32).wrapping_mul(31).wrapping_add(id) as u8).collect(),
     }
 }

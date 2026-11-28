@@ -7,6 +7,7 @@ mod home;
 mod icon;
 mod theme;
 mod update_view;
+mod video;
 mod widgets;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -76,7 +77,7 @@ pub fn run(
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(ctl, updater, &cc.egui_ctx, base_title)))
+            Ok(Box::new(App::new(ctl, updater, &cc.egui_ctx, base_title, cc.wgpu_render_state.clone())))
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))
@@ -190,7 +191,7 @@ pub struct App {
     /// Where the full-screen controls were last drawn; hovering there keeps them up.
     fs_controls_rect: Option<egui::Rect>,
     show_stats: bool,
-    remote_tex: Option<TextureHandle>,
+    remote_video: video::RemoteVideo,
     // Notices
     dismissed_notice: Option<Instant>,
     /// (notice id, when it hides).
@@ -211,6 +212,7 @@ impl App {
         updater: Updater,
         ctx: &egui::Context,
         base_title: String,
+        render_state: Option<eframe::egui_wgpu::RenderState>,
     ) -> Self {
         let shared = ctl.shared.clone();
         let name_edit = shared.config().display_name.clone();
@@ -235,7 +237,7 @@ impl App {
             picker_selected: None,
             fs_controls_rect: None,
             show_stats: false,
-            remote_tex: None,
+            remote_video: video::RemoteVideo::new(render_state),
             dismissed_notice: None,
             notice_deadline: None,
             last_peer: None,
@@ -726,7 +728,7 @@ impl eframe::App for App {
 
         if !state.phase.is_in_call() {
             self.picker_open = false;
-            self.remote_tex = None;
+            self.remote_video.clear();
         }
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));

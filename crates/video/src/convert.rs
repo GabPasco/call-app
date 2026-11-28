@@ -90,9 +90,52 @@ pub(crate) fn bgra_to_i420(bgra: &[u8], width: u32, height: u32, yuv: &mut YUVBu
     yuv.read_bgra8(BgraSliceU8::new(bgra, (width as usize, height as usize)));
 }
 
+/// NV12 (limited-range BT.601, as every encoder here produces) → RGBA8. The same
+/// coefficients as openh264's I420→RGB, in 16.16 fixed point.
+pub(crate) fn nv12_to_rgba(f: &crate::DecodedFrame) -> Vec<u8> {
+    const ONE: f64 = 65536.0;
+    const Y_MUL: i32 = (255.0 / 219.0 * ONE) as i32;
+    const RV: i32 = (255.0 / 224.0 * 1.402 * ONE) as i32;
+    const GV: i32 = (-255.0 / 224.0 * 1.402 * 0.299 / 0.587 * ONE) as i32;
+    const GU: i32 = (-255.0 / 224.0 * 1.772 * 0.114 / 0.587 * ONE) as i32;
+    const BU: i32 = (255.0 / 224.0 * 1.772 * ONE) as i32;
+    let (w, h) = (f.width as usize, f.height as usize);
+    let cw = f.chroma_width() as usize;
+    let mut out = vec![255u8; w * h * 4];
+    if f.y.len() < w * h || f.uv.len() < cw * 2 * h.div_ceil(2) {
+        return out;
+    }
+    let clamp = |v: i32| ((v + ONE as i32 / 2) >> 16).clamp(0, 255) as u8;
+    for (row, out_row) in out.chunks_exact_mut(w * 4).enumerate() {
+        let y_row = &f.y[row * w..][..w];
+        let uv_row = &f.uv[(row / 2) * cw * 2..][..cw * 2];
+        for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let y = (i32::from(y_row[x]) - 16) * Y_MUL;
+            let u = i32::from(uv_row[(x / 2) * 2]) - 128;
+            let v = i32::from(uv_row[(x / 2) * 2 + 1]) - 128;
+            px[0] = clamp(y + RV * v);
+            px[1] = clamp(y + GV * v + GU * u);
+            px[2] = clamp(y + BU * u);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_primaries() {
+        // Limited-range BT.601 white, black and red.
+        let f = crate::DecodedFrame { width: 2, height: 2, y: vec![235, 235, 235, 235], uv: vec![128, 128] };
+        assert!(f.to_rgba().chunks(4).all(|p| p == [255, 255, 255, 255]));
+        let f = crate::DecodedFrame { width: 2, height: 2, y: vec![16; 4], uv: vec![128, 128] };
+        assert!(f.to_rgba().chunks(4).all(|p| p == [0, 0, 0, 255]));
+        let f = crate::DecodedFrame { width: 1, height: 1, y: vec![81], uv: vec![90, 240] };
+        let p = f.to_rgba();
+        assert!(p[0] > 250 && p[1] < 5 && p[2] < 5, "{p:?}");
+    }
 
     fn solid(w: u32, h: u32, bgra: [u8; 4]) -> Vec<u8> {
         bgra.iter().copied().cycle().take((w * h * 4) as usize).collect()

@@ -14,6 +14,7 @@ use windows_capture::settings::{
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 use windows_capture::window::Window;
+use windows::Graphics::Capture::GraphicsCaptureItem;
 
 use crate::sharer::FrameSink;
 use crate::{CaptureSource, SourceKind};
@@ -38,10 +39,10 @@ unsafe extern "system" {
 /// Raises this process's timer resolution to 1 ms while it lives. The encoder paces
 /// frames with condvar timeouts, which otherwise round up to the 15.6 ms system tick:
 /// at 60 fps (a 16.7 ms frame interval) that makes nearly every wait overshoot a frame.
-struct TimerResolution;
+pub(crate) struct TimerResolution;
 
 impl TimerResolution {
-    fn raise() -> Option<Self> {
+    pub(crate) fn raise() -> Option<Self> {
         // SAFETY: plain winmm call; 0 (TIMERR_NOERROR) means it must be paired with timeEndPeriod.
         (unsafe { timeBeginPeriod(1) } == 0).then_some(Self)
     }
@@ -144,20 +145,30 @@ fn resolve(source: &CaptureSource) -> Result<Target> {
     })
 }
 
-/// Size in physical pixels of what Windows.Graphics.Capture will deliver.
-fn item_size(target: &Target) -> Result<(u32, u32)> {
+/// The Windows.Graphics.Capture item for a target, with its size in physical pixels.
+fn graphics_item(target: &Target) -> Result<(GraphicsCaptureItem, u32, u32)> {
     let item: GraphicsCaptureItemType = match target {
         Target::Monitor(m) => (*m).try_into(),
         Target::Window(w) => (*w).try_into(),
     }
     .map_err(|e| anyhow!("create capture item: {e}"))?;
-    let item = match &item {
+    let item = match item {
         GraphicsCaptureItemType::Monitor((i, _)) | GraphicsCaptureItemType::Window((i, _)) => i,
         GraphicsCaptureItemType::Unknown((i, _)) => i,
     };
     let size = item.Size().map_err(|e| anyhow!("capture item size: {e}"))?;
     anyhow::ensure!(size.Width > 0 && size.Height > 0, "capture source has no area");
-    Ok((size.Width as u32, size.Height as u32))
+    Ok((item, size.Width as u32, size.Height as u32))
+}
+
+/// Size in physical pixels of what Windows.Graphics.Capture will deliver.
+fn item_size(target: &Target) -> Result<(u32, u32)> {
+    graphics_item(target).map(|(_, w, h)| (w, h))
+}
+
+/// The capture item for `source` (for the GPU capture path), with its size.
+pub(crate) fn capture_item(source: &CaptureSource) -> Result<(GraphicsCaptureItem, u32, u32)> {
+    graphics_item(&resolve(source)?)
 }
 
 struct Handler {

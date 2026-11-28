@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use openh264::formats::YUVBuffer;
 
 use crate::convert::bgra_to_i420;
-use crate::decoder::{DecodeState, KEYFRAME_REQUEST_INTERVAL, Outcome, REORDER_WAIT};
+use crate::decoder::{DecodeState, DecoderChoice, KEYFRAME_REQUEST_INTERVAL, Outcome, REORDER_WAIT};
 use crate::encoder::H264Encoder;
 use crate::sharer::{IDLE_REPEAT, Pipeline};
-use crate::{DecodedFrame, EncodedFrame, VideoReceiver};
+use crate::{DecodedFrame, EncodedFrame, VideoCodec, VideoReceiver};
 
 const W: u32 = 320;
 const H: u32 = 180;
@@ -41,6 +41,7 @@ fn encode_frames(n: u32) -> Vec<EncodedFrame> {
                 timestamp_ms: t * 33,
                 keyframe: e.keyframe,
                 data: e.data,
+                codec: VideoCodec::H264,
             });
         }
     }
@@ -87,30 +88,39 @@ fn encode_with_keyframes(n: u32, keyframes: &[u32]) -> Vec<EncodedFrame> {
             }
             bgra_to_i420(&gradient(W, H, t), W, H, &mut yuv);
             let e = enc.encode(&yuv, t as u64 * 33).unwrap().unwrap();
-            EncodedFrame { frame_id: t, timestamp_ms: t * 33, keyframe: e.keyframe, data: e.data }
+            EncodedFrame { frame_id: t, timestamp_ms: t * 33, keyframe: e.keyframe, data: e.data, codec: VideoCodec::H264 }
         })
         .collect()
 }
 
 #[test]
 fn encode_decode_roundtrip() {
+    roundtrip(DecoderChoice::Auto);
+}
+
+#[test]
+fn encode_decode_roundtrip_software() {
+    roundtrip(DecoderChoice::Software);
+}
+
+fn roundtrip(choice: DecoderChoice) {
     let frames = encode_frames(10);
     assert_eq!(frames.len(), 10);
     assert!(frames[0].keyframe, "first frame must be a keyframe");
     assert!(frames[1..].iter().all(|f| !f.keyframe), "no periodic keyframes");
 
-    let mut st = DecodeState::new().unwrap();
+    let mut st = DecodeState::with_choice(choice).unwrap();
     let decoded = decode_all(&mut st, &frames);
     assert_eq!(decoded.len(), 10);
     for (t, d) in decoded.iter().enumerate() {
         assert_eq!((d.width, d.height), (W, H));
-        assert_eq!(d.rgba.len(), (W * H * 4) as usize);
-        let err = mean_abs_diff(&d.rgba, &gradient(W, H, t as u32));
+        assert_eq!(d.to_rgba().len(), (W * H * 4) as usize);
+        let err = mean_abs_diff(&d.to_rgba(), &gradient(W, H, t as u32));
         assert!(err < 8.0, "frame {t}: mean abs error {err}");
-        assert!(d.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        assert!(d.to_rgba().as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     }
     // Spot check orientation/channels: top-left is dark blue/green, bottom-right bright.
-    let last = &decoded[9].rgba;
+    let last = &decoded[9].to_rgba();
     let px = |x: u32, y: u32| &last[((y * W + x) * 4) as usize..][..4];
     assert!(px(2, 2)[1] < 30 && px(2, 2)[2] < 30, "{:?}", px(2, 2));
     assert!(px(W - 3, H - 3)[1] > 220 && px(W - 3, H - 3)[2] > 220, "{:?}", px(W - 3, H - 3));
@@ -200,7 +210,7 @@ fn lasting_gap_requests_keyframe() {
     // The keyframe recovers.
     let out = st.handle(&frames[5], ms(1000));
     let d = out.into_iter().find_map(decoded).expect("keyframe should decode");
-    assert!(mean_abs_diff(&d.rgba, &gradient(W, H, 5)) < 8.0);
+    assert!(mean_abs_diff(&d.to_rgba(), &gradient(W, H, 5)) < 8.0);
     assert!(!st.has_pending());
 }
 
@@ -235,7 +245,7 @@ fn reordered_frames_decode_in_order_without_requests() {
     let got: Vec<DecodedFrame> = outs.into_iter().filter_map(decoded).collect();
     assert_eq!(got.len(), 9);
     for (t, d) in got.iter().enumerate() {
-        let err = mean_abs_diff(&d.rgba, &gradient(W, H, t as u32));
+        let err = mean_abs_diff(&d.to_rgba(), &gradient(W, H, t as u32));
         assert!(err < 8.0, "frame {t} out of order or corrupt: error {err}");
     }
     assert!(!st.has_pending());
@@ -252,7 +262,7 @@ fn newer_keyframe_resets_and_older_frames_are_stale() {
     let out = st.handle(&frames[5], t0);
     assert!(!asks_keyframe(&out));
     let d = out.into_iter().find_map(decoded).unwrap();
-    assert!(mean_abs_diff(&d.rgba, &gradient(W, H, 5)) < 8.0);
+    assert!(mean_abs_diff(&d.to_rgba(), &gradient(W, H, 5)) < 8.0);
     // Late older frames are discarded silently.
     assert!(st.handle(&frames[3], t0).is_empty());
     assert!(st.handle(&frames[0], t0).is_empty());
@@ -300,7 +310,7 @@ fn starts_waiting_for_keyframe_and_reset() {
 fn decode_error_requests_keyframe() {
     let mut st = DecodeState::new().unwrap();
     let garbage =
-        EncodedFrame { frame_id: 0, timestamp_ms: 0, keyframe: true, data: vec![0, 0, 0, 1, 0x65, 0xff, 0x00, 0x13, 0x37] };
+        EncodedFrame { frame_id: 0, timestamp_ms: 0, keyframe: true, data: vec![0, 0, 0, 1, 0x65, 0xff, 0x00, 0x13, 0x37], codec: VideoCodec::H264 };
     assert_eq!(n_decoded(&st.handle(&garbage, Instant::now())), 0, "garbage decoded");
     // Still recovers from a real keyframe.
     let mut kf = encode_frames(1).remove(0);
@@ -375,7 +385,7 @@ fn pipeline_ids_keyframes_scaling() {
     assert_eq!(decoded.len(), 6);
     assert!(decoded.iter().all(|d| (d.width, d.height) == (W, H)));
     // Downscaled 2x gradient ≈ gradient at output size.
-    assert!(mean_abs_diff(&decoded[4].rgba, &gradient(W, H, 4)) < 10.0);
+    assert!(mean_abs_diff(&decoded[4].to_rgba(), &gradient(W, H, 4)) < 10.0);
 
     let stats = p.stats();
     assert_eq!(stats.encoded_frames, 6);

@@ -282,7 +282,7 @@ impl App {
         };
         let reconnecting = matches!(state.phase, Phase::Reconnecting { .. });
         self.update_remote_texture(&ctx, &info);
-        let fullscreen = fullscreen && self.remote_tex.is_some();
+        let fullscreen = fullscreen && self.remote_video.texture().is_some();
 
         if fullscreen {
             egui::CentralPanel::default()
@@ -454,28 +454,11 @@ impl App {
 
     fn update_remote_texture(&mut self, ctx: &egui::Context, info: &CallInfo) {
         if info.remote_share.is_none() {
-            self.remote_tex = None;
+            self.remote_video.clear();
             return;
         }
-        let Some(frame) = self.shared.frame.take() else {
-            return;
-        };
-        let (w, h) = (frame.width as usize, frame.height as usize);
-        let max_side = ctx.input(|i| i.max_texture_side);
-        if w == 0 || h == 0 || w > max_side || h > max_side || frame.rgba.len() != w * h * 4 {
-            tracing::warn!(
-                "dropping malformed frame {w}x{h} ({} bytes)",
-                frame.rgba.len()
-            );
-            return;
-        }
-        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
-        match &mut self.remote_tex {
-            Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-            None => {
-                self.remote_tex =
-                    Some(ctx.load_texture("remote-screen", img, egui::TextureOptions::LINEAR))
-            }
+        if let Some(frame) = self.shared.frame.take() {
+            self.remote_video.update(ctx, &frame);
         }
     }
 
@@ -649,9 +632,9 @@ impl App {
         };
         ui.painter().rect_filled(rect, radius, theme::SURFACE);
 
-        if let (Some(tex), Some(_)) = (&self.remote_tex, info.remote_share) {
+        if let (Some((tex_id, tex_size)), Some(_)) = (self.remote_video.texture(), info.remote_share) {
             let size = fit_size(
-                tex.size_vec2(),
+                tex_size,
                 rect.size() - Vec2::splat(if fullscreen { 0.0 } else { 8.0 }),
             );
             let img_rect = Rect::from_center_size(rect.center(), size);
@@ -661,7 +644,7 @@ impl App {
                 radius,
                 Color32::BLACK,
             );
-            ui.painter().image(tex.id(), img_rect, uv, Color32::WHITE);
+            ui.painter().image(tex_id, img_rect, uv, Color32::WHITE);
             resp.widget_info(|| {
                 WidgetInfo::labeled(
                     Role::Image,
@@ -766,7 +749,7 @@ impl App {
             |what: &str, s: &egui::KeyboardShortcut| format!("{what} ({})", shortcut_text(&ctx, s));
         let gap = 8.0;
         let hang_gap = 20.0;
-        let has_video = self.remote_tex.is_some();
+        let has_video = self.remote_video.texture().is_some();
         let n = if has_video { 5.0 } else { 4.0 };
         let total = n * ROUND_SLOT + (n - 1.0) * gap + hang_gap + ROUND_SLOT;
 
@@ -1121,6 +1104,10 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
                 (
                     "Video target",
                     format!("{} kbps · {} fps", s.video_target_kbps, s.video_target_fps),
+                ),
+                (
+                    "Encoder",
+                    s.video_encoder.clone().unwrap_or_else(|| "–".into()),
                 ),
                 (
                     "Video in",

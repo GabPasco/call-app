@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use call_audio::{AudioConfig, AudioEngine, ShareAudioCapture, ShareAudioTarget};
 use call_net::{Call, ConnStats, Control};
 use call_video::{
-    BitrateController, CaptureSource, ScreenSharer, ShareSettings, SourceKind, VideoReceiver,
+    BitrateController, CaptureSource, ScreenSharer, ShareSettings, SourceKind, VideoCodec,
+    VideoReceiver,
 };
 use crossbeam_channel::{Receiver, Sender, never, select, tick, unbounded};
 
@@ -45,6 +46,8 @@ pub struct ShareRequest {
 
 pub enum VideoCmd {
     StartShare(ShareRequest),
+    /// The codecs the peer can decode (sent once per connection).
+    PeerDecoders(Vec<VideoCodec>),
     StopShare,
     RequestKeyframe,
     ResetReceiver,
@@ -314,13 +317,38 @@ fn start_share_audio(
     }
 }
 
+/// Ceiling of the bitrate controller for hardware-encoded shares. BBR keeps the
+/// queues short at these rates; the controller backs off on loss or RTT rise.
+const HARDWARE_MAX_KBPS: u32 = 50_000;
+/// Hardware shares start no higher than this and ramp up on a clean link.
+const HARDWARE_START_KBPS: u32 = 10_000;
+
 fn start_share(
     call: &Call,
     shared: &Shared,
     counters: &Arc<Counters>,
     req: &ShareRequest,
+    peer_decoders: &[VideoCodec],
 ) -> Option<ActiveShare> {
     let src = &req.source;
+    let codec = VideoCodec::best_common(&call_video::encodable_codecs(), peer_decoders);
+    let hardware = call_video::has_hardware_encoder();
+    // What a busy game scene needs at this size and rate, with headroom; the
+    // software encoder keeps the old, conservative settings.
+    let (start_kbps, max_kbps) = if hardware {
+        let (w, h) = (req.settings.max_width, req.settings.max_height);
+        let want = call_video::suggested_bitrate_kbps(w, h, req.settings.fps, codec);
+        let start = want.min(HARDWARE_START_KBPS).max(req.settings.bitrate_kbps);
+        let max = (want.saturating_mul(3) / 2).clamp(8_000, HARDWARE_MAX_KBPS).max(start);
+        (start, max)
+    } else {
+        (req.settings.bitrate_kbps, 0)
+    };
+    let settings = ShareSettings {
+        codec,
+        bitrate_kbps: start_kbps,
+        ..req.settings
+    };
     let net = call.clone();
     let c = counters.clone();
     let on_frame = Box::new(move |frame: call_net::EncodedFrame| {
@@ -336,8 +364,8 @@ fn start_share(
     };
     let with_audio = audio.is_some();
     let video_settings = ShareSettings {
-        bitrate_kbps: video_kbps(req.settings.bitrate_kbps, with_audio),
-        ..req.settings
+        bitrate_kbps: video_kbps(settings.bitrate_kbps, with_audio),
+        ..settings
     };
     match ScreenSharer::start(src, video_settings, on_frame) {
         Ok(sharer) => {
@@ -354,8 +382,10 @@ fn start_share(
             // by its receiver reset; a fresh keyframe gets it going immediately.
             sharer.request_keyframe();
             tracing::info!(
-                "sharing {} at {width}x{height} (audio: {with_audio})",
-                src.name
+                "sharing {} at {width}x{height}, {} via {} (audio: {with_audio})",
+                src.name,
+                sharer.codec().name(),
+                sharer.encoder_name(),
             );
             let name = src.name.clone();
             shared.update_call(|c| {
@@ -363,9 +393,17 @@ fn start_share(
                 c.sharing = Some(name);
                 c.sharing_audio = with_audio;
             });
+            let bitrate = if sharer.is_hardware() {
+                BitrateController::with_max_kbps(settings, max_kbps)
+            } else {
+                BitrateController::new(ShareSettings {
+                    fps: settings.fps.min(call_video::SOFTWARE_MAX_FPS),
+                    ..settings
+                })
+            };
             Some(ActiveShare {
                 sharer,
-                bitrate: BitrateController::new(req.settings),
+                bitrate,
                 audio,
             })
         }
@@ -406,6 +444,9 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
     };
 
     let mut share: Option<ActiveShare> = None;
+    // Until the peer says otherwise, assume only H.264 (every build decodes it).
+    let mut peer_decoders = vec![VideoCodec::H264];
+    let mut last_request: Option<ShareRequest> = None;
     let incoming = call.video_rx();
     let mut incoming_open = true;
     let closed: Receiver<call_net::EncodedFrame> = never();
@@ -431,9 +472,28 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
                     if let Some(old) = share.take() {
                         old.stop();
                     }
-                    share = start_share(&call, &shared, &counters, &req);
+                    share = start_share(&call, &shared, &counters, &req, &peer_decoders);
+                    last_request = Some(req);
+                }
+                Ok(VideoCmd::PeerDecoders(codecs)) => {
+                    peer_decoders = codecs;
+                    peer_decoders.push(VideoCodec::H264);
+                    // A share started before we knew (resumed after a reconnect) runs in
+                    // H.264: restart it in the better codec.
+                    let best = VideoCodec::best_common(&call_video::encodable_codecs(), &peer_decoders);
+                    if let (Some(s), Some(req)) = (&share, &last_request)
+                        && s.sharer.codec() != best
+                        && s.sharer.is_hardware()
+                    {
+                        tracing::info!("restarting the share in {}", best.name());
+                        if let Some(old) = share.take() {
+                            old.stop();
+                        }
+                        share = start_share(&call, &shared, &counters, req, &peer_decoders);
+                    }
                 }
                 Ok(VideoCmd::StopShare) => {
+                    last_request = None;
                     if let Some(old) = share.take() {
                         old.stop();
                         let _ = call.send_control(Control::ScreenShareStopped);
@@ -473,6 +533,9 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
                 (prev_sent_bytes, prev_sent_frames, prev_decoded, recv_bytes) = (sent_bytes, sent_frames, decoded, 0);
 
                 let mut targets = (0, 0);
+                let encoder = share
+                    .as_ref()
+                    .map(|s| format!("{} · {}", s.sharer.codec().name(), s.sharer.encoder_name()));
                 if let Some(s) = share.as_mut() {
                     let with_audio = s.audio.is_some();
                     if prev_stats.is_some()
@@ -498,6 +561,7 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
                     st.video_send_fps = video_send_fps;
                     st.video_target_kbps = targets.0;
                     st.video_target_fps = targets.1;
+                    st.video_encoder = encoder;
                     st.video_recv_kbps = video_recv_kbps;
                     st.video_recv_fps = video_recv_fps;
                 }

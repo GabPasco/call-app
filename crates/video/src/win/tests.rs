@@ -1,0 +1,236 @@
+//! GPU pipeline tests on the real hardware: BGRA texture → video processor → hardware
+//! encoder → Media Foundation decoder. They skip (pass) on machines without a
+//! hardware encoder, e.g. CI VMs.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use call_proto::VideoCodec;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+use super::d3d::Device;
+use super::decoder::MfDecoder;
+use super::encoder::{Encoded, HwEncoder};
+use super::vp::Converter;
+
+const W: u32 = 640;
+const H: u32 = 360;
+
+/// Smooth moving gradient, BGRA.
+fn gradient(w: u32, h: u32, t: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let b = (x * 255 / w) as u8;
+            let g = (y * 255 / h) as u8;
+            let r = (((x * 255 / w + y * 255 / h) / 2 + t * 3) % 256) as u8;
+            v.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    v
+}
+
+fn bgra_texture(dev: &Device, w: u32, h: u32, pixels: &[u8]) -> ID3D11Texture2D {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr().cast(), SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+    let mut tex = None;
+    // SAFETY: `desc`/`data` describe `pixels`, which outlives the call.
+    unsafe { dev.device.CreateTexture2D(&desc, Some(&data), Some(&mut tex)) }.unwrap();
+    tex.unwrap()
+}
+
+fn mean_abs_diff(rgba: &[u8], bgra: &[u8]) -> f64 {
+    let mut sum = 0u64;
+    for (d, s) in rgba.as_chunks::<4>().0.iter().zip(bgra.as_chunks::<4>().0) {
+        sum += u64::from(d[0].abs_diff(s[2])) + u64::from(d[1].abs_diff(s[1])) + u64::from(d[2].abs_diff(s[0]));
+    }
+    sum as f64 / (rgba.len() / 4 * 3) as f64
+}
+
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    f()
+}
+
+/// Encode `n` frames (the source scaled from `src_w × src_h` to W×H) with the
+/// hardware encoder for `codec`, then decode them.
+fn roundtrip(codec: VideoCodec, src_w: u32, src_h: u32, n: u32) {
+    let Ok(dev) = Device::new() else {
+        eprintln!("no D3D11 device: skipping");
+        return;
+    };
+    let mut enc = match HwEncoder::open(&dev, codec, W, H, 60, 6000) {
+        Ok(e) if e.codec == codec => e,
+        Ok(_) | Err(_) => {
+            eprintln!("no hardware {} encoder: skipping", codec.name());
+            return;
+        }
+    };
+    eprintln!("{} encoder: {} on {}", codec.name(), enc.name, dev.adapter_name);
+    let out: Arc<Mutex<Vec<Encoded>>> = Arc::default();
+    let sink = out.clone();
+    enc.start(Box::new(move |e| sink.lock().unwrap().push(e)), Box::new(|| {})).unwrap();
+    let mut conv = Converter::new(&dev, W, H).unwrap();
+
+    let sources: Vec<Vec<u8>> = (0..n).map(|t| gradient(src_w, src_h, t)).collect();
+    for (t, px) in sources.iter().enumerate() {
+        let tex = bgra_texture(&dev, src_w, src_h, px);
+        conv.convert(&tex, src_w, src_h).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || enc.ready()), "encoder never asked for input (frame {t})");
+        enc.load(conv.output());
+        enc.encode(t as u64 * 16, t == 0, 6000, 60).unwrap();
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || out.lock().unwrap().len() >= n as usize),
+        "only {} of {n} frames came out",
+        out.lock().unwrap().len()
+    );
+    assert!(!enc.failed());
+    drop(enc);
+
+    let frames = std::mem::take(&mut *out.lock().unwrap());
+    assert!(frames[0].keyframe, "first frame must be a keyframe");
+    assert!(frames[1..].iter().all(|f| !f.keyframe), "unexpected keyframes");
+    assert!(frames.windows(2).all(|p| p[0].timestamp_ms < p[1].timestamp_ms), "timestamps out of order");
+    let bytes: usize = frames.iter().map(|f| f.data.len()).sum();
+    eprintln!("{} frames, {bytes} bytes", frames.len());
+
+    let mut dec = MfDecoder::new(codec).unwrap();
+    eprintln!("{} decoder: {}", codec.name(), dec.name);
+    let mut decoded = vec![];
+    for f in &frames {
+        if let Some(d) = dec.decode(&f.data).unwrap() {
+            decoded.push(d);
+        }
+    }
+    // Low-latency decoders emit each frame as soon as it's decoded; allow one in flight.
+    assert!(decoded.len() + 1 >= frames.len(), "decoded {} of {}", decoded.len(), frames.len());
+    let expected_scaled = src_w == W && src_h == H;
+    for (t, d) in decoded.iter().enumerate() {
+        assert_eq!((d.width, d.height), (W, H), "frame {t}");
+        assert_eq!(d.y.len(), (W * H) as usize);
+        assert_eq!(d.uv.len(), (W * H / 2) as usize);
+        if expected_scaled {
+            let err = mean_abs_diff(&d.to_rgba(), &sources[t]);
+            assert!(err < 10.0, "frame {t}: mean abs error {err}");
+        }
+    }
+    // Orientation and channels on the last frame: top-left dark blue/green, bottom-right bright.
+    let last = decoded.last().unwrap().to_rgba();
+    let px = |x: u32, y: u32| &last[((y * W + x) * 4) as usize..][..4];
+    assert!(px(4, 4)[1] < 40 && px(4, 4)[2] < 40, "{:?}", px(4, 4));
+    assert!(px(W - 5, H - 5)[1] > 210 && px(W - 5, H - 5)[2] > 210, "{:?}", px(W - 5, H - 5));
+}
+
+#[test]
+fn gpu_h264_roundtrip() {
+    roundtrip(VideoCodec::H264, W, H, 30);
+}
+
+#[test]
+fn gpu_hevc_roundtrip() {
+    roundtrip(VideoCodec::Hevc, W, H, 30);
+}
+
+#[test]
+fn gpu_av1_roundtrip() {
+    roundtrip(VideoCodec::Av1, W, H, 30);
+}
+
+#[test]
+fn gpu_downscale() {
+    roundtrip(VideoCodec::H264, 1280, 720, 10);
+}
+
+#[test]
+fn probe() {
+    let found = super::share::probe_encoders();
+    eprintln!("hardware encoders: {found:?}");
+    eprintln!("decoders: {:?}", crate::decodable_codecs());
+}
+
+/// Throughput at a game-streaming size: how fast the hardware encoder takes frames,
+/// and how long each decode (including the copy back to system memory) takes.
+/// `cargo test -p call-video --release bench_1440p -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_1440p() {
+    const BW: u32 = 2560;
+    const BH: u32 = 1440;
+    const N: u32 = 240;
+    let dev = Device::new().unwrap();
+    // Two alternating sources: the encoder sees full-frame motion every frame.
+    let textures: Vec<_> = (0..2).map(|t| bgra_texture(&dev, BW, BH, &gradient(BW, BH, t * 40))).collect();
+    for codec in VideoCodec::PREFERENCE {
+        let Ok(mut enc) = HwEncoder::open(&dev, codec, BW, BH, 240, 40_000) else { continue };
+        if enc.codec != codec {
+            continue;
+        }
+        let out: Arc<Mutex<Vec<(Instant, Encoded)>>> = Arc::default();
+        let sink = out.clone();
+        enc.start(Box::new(move |e| sink.lock().unwrap().push((Instant::now(), e))), Box::new(|| {})).unwrap();
+        let mut conv = Converter::new(&dev, BW, BH).unwrap();
+        let mut submitted = Vec::new();
+        let start = Instant::now();
+        for t in 0..N {
+            conv.convert(&textures[t as usize % 2], BW, BH).unwrap();
+            assert!(wait_until(Duration::from_secs(2), || enc.ready()));
+            enc.load(conv.output());
+            submitted.push(Instant::now());
+            enc.encode(u64::from(t) * 4, t == 0, 40_000, 240).unwrap();
+        }
+        assert!(wait_until(Duration::from_secs(5), || out.lock().unwrap().len() >= N as usize));
+        let elapsed = start.elapsed().as_secs_f64();
+        drop(enc);
+        let frames = std::mem::take(&mut *out.lock().unwrap());
+        let mut latency: Vec<f64> =
+            frames.iter().zip(&submitted).map(|((done, _), sub)| (*done - *sub).as_secs_f64() * 1000.0).collect();
+        latency.sort_by(f64::total_cmp);
+        let bytes: usize = frames.iter().map(|(_, f)| f.data.len()).sum();
+
+        let mut dec = MfDecoder::new(codec).unwrap();
+        let mut times = Vec::new();
+        let mut decoded = 0;
+        for (_, f) in &frames {
+            let t0 = Instant::now();
+            if dec.decode(&f.data).unwrap().is_some() {
+                decoded += 1;
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{:>5} {BW}x{BH}: encode {:.0} fps max, submit→output p50 {:.2} ms p99 {:.2} ms, {:.1} Mbit/s at 240 fps | \
+             decode ({}) p50 {:.2} ms p99 {:.2} ms, {decoded}/{} out",
+            codec.name(),
+            f64::from(N) / elapsed,
+            latency[latency.len() / 2],
+            latency[latency.len() * 99 / 100],
+            bytes as f64 * 8.0 / (f64::from(N) / 240.0) / 1e6,
+            dec.name,
+            times[times.len() / 2],
+            times[times.len() * 99 / 100],
+            frames.len(),
+        );
+    }
+}

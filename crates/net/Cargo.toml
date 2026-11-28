@@ -12,6 +12,9 @@ tracing.workspace = true
 crossbeam-channel.workspace = true
 tokio.workspace = true
 iroh = "1.5"
+# Only for its BBRv3 congestion controller, which iroh does not re-export. Keep in step
+# with the version iroh uses so the `ControllerFactory` trait is the same.
+noq-proto = "1.5"
 iroh-tickets = "1"
 bytes = "1"
 
