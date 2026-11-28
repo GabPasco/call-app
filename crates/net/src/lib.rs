@@ -81,10 +81,9 @@ pub struct ConnStats {
     pub sent_bytes: u64,
     pub recv_bytes: u64,
     pub congestion_window: u64,
-    /// Video frames dropped locally because a newer frame replaced them before sending finished.
-    ///
-    /// "Finished" means the peer acknowledged the whole frame, so on links where the RTT
-    /// exceeds the frame interval this can include frames that still reached the peer.
+    /// Video frames dropped locally: replaced in the send queue by a newer frame, or reset
+    /// in flight because a newer frame came while they were late (unacknowledged for
+    /// longer than an RTT plus some slack) or the link was backlogged.
     pub video_frames_dropped: u64,
 }
 

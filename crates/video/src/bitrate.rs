@@ -94,10 +94,10 @@ impl Controller {
             }
         }
 
-        // The transport counts a frame as dropped when a newer one replaced it before
-        // the peer acked it, which is routine once RTT exceeds the frame interval. Only
-        // a large share (more than half the frames of the last second) means the link
-        // can't keep up.
+        // The transport drops a frame when a newer one replaced it while it was late or
+        // the link was backlogged. A few of those happen on a healthy link (around
+        // keyframes, short spikes); only a large share (more than half the frames of
+        // the last second) means the link can't keep up.
         let dropping = s.dropped_frames_delta > u64::from(self.fps()) / 2;
 
         loss || rtt_rising || dropping
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn backs_off_on_dropped_frames_and_rtt_rise() {
         let mut c = ctl();
-        // Some replaced-before-ack frames are normal and are ignored...
+        // A few dropped frames are normal and are ignored...
         assert_eq!(c.update(LinkSample { dropped_frames_delta: 15, ..clean() }), None);
         // ...but more than half the frame rate is congestion.
         assert_eq!(c.update(LinkSample { dropped_frames_delta: 16, ..clean() }), Some((2000, 30)));

@@ -1,4 +1,4 @@
-//! openh264 encoder wrapper: fixed resolution, screen-content mode, slice-based
+//! openh264 encoder wrapper: fixed resolution, real-time camera mode, slice-based
 //! multi-threading, live bitrate/fps changes through the raw API, reliable IDR
 //! detection.
 
@@ -57,7 +57,11 @@ impl H264Encoder {
     /// options can be applied right away.
     fn create(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
         let config = EncoderConfig::new()
-            .usage_type(UsageType::ScreenContentRealTime)
+            // Not `ScreenContentRealTime`: its adaptive feature-based motion search
+            // switches itself on after a few frames of moving content, and from then on
+            // each 1080p frame takes 300-700 ms instead of ~6 ms (measured on an
+            // i7-13700K), collapsing a 30 or 60 fps share to 1-2 fps.
+            .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(bitrate_kbps * 1000))
             .max_frame_rate(FrameRate::from_hz(fps as f32))

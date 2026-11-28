@@ -109,7 +109,7 @@ ALPN: `call-app/1`
    A lost audio packet should be skipped, never resent. Opus PLC hides the gaps.
 3. **Video: one unidirectional QUIC stream per encoded frame**:
    `[frame_id: u32][timestamp: u32][is_keyframe: u8][h264 bytes…]`
-   Each frame is reliable on its own, but frames don't block each other. If frame N is still in flight when a newer frame is ready, the sender **resets** N's stream, so a slow link drops frames instead of building lag. When the receiver detects a gap it decodes until it errors, then sends `RequestKeyframe`. This is the same idea as Media-over-QUIC.
+   Each frame is reliable on its own, but frames don't block each other. If frame N is still in flight when a newer frame is ready and N is late (unacknowledged for longer than an RTT plus ~50 ms) or the link is backlogged (more unacknowledged video than the congestion window), the sender **resets** N's stream, so a slow link drops frames instead of building lag. Being unacknowledged alone isn't enough: at 60 fps every frame is still unacknowledged when the next one is ready once the RTT exceeds 17 ms. When the receiver detects a gap it decodes until it errors, then sends `RequestKeyframe`. This is the same idea as Media-over-QUIC.
 
 ### Connecting
 1. On first launch, generate an iroh `SecretKey` and save it. Your public key is your identity.

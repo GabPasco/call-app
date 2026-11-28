@@ -1,11 +1,11 @@
 //! Manual end-to-end check: capture → encode → decode.
 //!
 //! ```text
-//! cargo run -p call-video --example capture_test -- [--source <index>] [--secs <n>]
+//! cargo run -p call-video --example capture_test -- [--source <index>] [--secs <n>] [--fps <n>]
 //! ```
 //!
 //! Lists the capture sources, shares the first monitor (or source `<index>` from
-//! the list) for a few seconds with the default settings, pipes every encoded
+//! the list) for a few seconds with the default settings (or `--fps`), pipes every encoded
 //! frame into a `VideoReceiver`, prints per-second stats and writes the last
 //! decoded frame to `target/capture_test.ppm`.
 
@@ -19,12 +19,14 @@ use call_video::{DecodedFrame, ScreenSharer, ShareSettings, SourceKind, VideoRec
 fn main() -> Result<()> {
     let mut source_index = None;
     let mut secs = 5u64;
+    let mut settings = ShareSettings::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--source" => source_index = Some(args.next().context("--source needs an index")?.parse::<usize>()?),
             "--secs" => secs = args.next().context("--secs needs a number")?.parse()?,
-            other => bail!("unknown argument {other:?} (expected --source <index> / --secs <n>)"),
+            "--fps" => settings.fps = args.next().context("--fps needs a number")?.parse()?,
+            other => bail!("unknown argument {other:?} (expected --source <index> / --secs <n> / --fps <n>)"),
         }
     }
 
@@ -54,7 +56,6 @@ fn main() -> Result<()> {
         ))
     };
 
-    let settings = ShareSettings::default();
     println!("\nsharing {:?} for {secs} s with {settings:?}", source.name);
     let rx = receiver.clone();
     let mut sharer = ScreenSharer::start(source, settings, Box::new(move |f| rx.push(f)))?;

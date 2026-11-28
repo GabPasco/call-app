@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use call_proto::{AudioPacket, Control, EncodedFrame, MAX_VIDEO_FRAME_LEN};
@@ -26,6 +26,13 @@ const VIDEO_RESET_CODE: u32 = 0x10;
 /// Send priorities: control data goes out before video data.
 pub(crate) const CONTROL_PRIORITY: i32 = 10;
 const VIDEO_PRIORITY: i32 = 0;
+
+/// A delta frame replaced by a newer one is reset only once it has been in flight this
+/// much longer than one round trip (or when the link is backlogged, see [`supersedes`]).
+/// Until then it is on track to arrive, and resetting it would break the decode chain.
+const SUPERSEDE_SLACK: Duration = Duration::from_millis(50);
+/// Round-trip time assumed while the path has no measurement yet.
+const DEFAULT_RTT: Duration = Duration::from_millis(100);
 
 /// How long a graceful close waits for queued control messages to be acknowledged.
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
@@ -214,6 +221,8 @@ pub(crate) async fn video_receiver(conn: Connection, tx: Sender<EncodedFrame>) {
 struct InFlight {
     keyframe: bool,
     frame_id: u32,
+    bytes: u64,
+    sent_at: Instant,
     cancel: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -235,7 +244,46 @@ pub(crate) fn select_from_batch(mut batch: Vec<EncodedFrame>) -> (Vec<EncodedFra
     (keep, dropped)
 }
 
-/// Sends each frame on its own uni stream, resetting superseded in-flight frames.
+/// Round-trip time and congestion window of the selected path, if there is one.
+fn path_rtt_cwnd(conn: &Connection) -> (Duration, Option<u64>) {
+    let paths = conn.paths();
+    match paths.iter().find(|p| p.is_selected()) {
+        Some(p) => {
+            let s = p.stats();
+            (s.rtt, Some(s.cwnd))
+        }
+        None => (DEFAULT_RTT, None),
+    }
+}
+
+/// Whether an in-flight frame (keyframe or not, sent at `sent_at`) should be reset now that
+/// a newer frame is being sent.
+///
+/// A new keyframe supersedes everything, and a delta never resets an in-flight keyframe.
+/// Otherwise the older delta is reset only if it is late (in flight longer than
+/// `stale_after`) or the link is backlogged (more unacknowledged video than the congestion
+/// window, so data is queuing locally). Being unacknowledged alone is normal: once the RTT
+/// exceeds the frame interval (17 ms at 60 fps), every frame is still unacknowledged when
+/// the next one is ready.
+fn supersedes(
+    new_keyframe: bool,
+    old_keyframe: bool,
+    sent_at: Instant,
+    now: Instant,
+    stale_after: Duration,
+    backlogged: bool,
+) -> bool {
+    if new_keyframe {
+        return true;
+    }
+    if old_keyframe {
+        return false;
+    }
+    backlogged || now.saturating_duration_since(sent_at) > stale_after
+}
+
+/// Sends each frame on its own uni stream, resetting superseded in-flight frames that are
+/// late or backing up the link.
 pub(crate) async fn video_sender(
     conn: Connection,
     mut rx: mpsc::UnboundedReceiver<EncodedFrame>,
@@ -261,9 +309,14 @@ pub(crate) async fn video_sender(
         }
         for frame in frames {
             in_flight.retain(|f| !f.task.is_finished());
+            let (rtt, cwnd) = path_rtt_cwnd(&conn);
+            let unacked: u64 = in_flight.iter().map(|f| f.bytes).sum();
+            let backlogged = cwnd.is_some_and(|c| unacked > c);
+            let stale_after = rtt + SUPERSEDE_SLACK;
+            let now = Instant::now();
             for old in in_flight.iter_mut() {
-                if old.keyframe && !frame.keyframe {
-                    continue; // let keyframes finish
+                if !supersedes(frame.keyframe, old.keyframe, old.sent_at, now, stale_after, backlogged) {
+                    continue;
                 }
                 if let Some(cancel) = old.cancel.take()
                     && cancel.send(()).is_ok()
@@ -276,8 +329,16 @@ pub(crate) async fn video_sender(
             let (cancel_tx, cancel_rx) = oneshot::channel();
             let keyframe = frame.keyframe;
             let frame_id = frame.frame_id;
+            let bytes = frame.data.len() as u64;
             let task = tokio::spawn(send_frame(conn.clone(), frame, cancel_rx));
-            in_flight.push(InFlight { keyframe, frame_id, cancel: Some(cancel_tx), task });
+            in_flight.push(InFlight {
+                keyframe,
+                frame_id,
+                bytes,
+                sent_at: now,
+                cancel: Some(cancel_tx),
+                task,
+            });
         }
     }
     trace!("video sender done");
@@ -329,6 +390,24 @@ mod tests {
 
     fn ids(batch: &[EncodedFrame]) -> Vec<u32> {
         batch.iter().map(|f| f.frame_id).collect()
+    }
+
+    #[test]
+    fn superseding_needs_a_late_frame_or_a_backlog() {
+        let t0 = Instant::now();
+        let stale = Duration::from_millis(80);
+        let fresh = t0 + Duration::from_millis(17);
+        let late = t0 + Duration::from_millis(81);
+        // An unacknowledged delta that is still on time survives the next delta
+        // (60 fps over a 30 ms RTT link)...
+        assert!(!supersedes(false, false, t0, fresh, stale, false));
+        // ...unless it is late or the link is backlogged.
+        assert!(supersedes(false, false, t0, late, stale, false));
+        assert!(supersedes(false, false, t0, fresh, stale, true));
+        // A delta never resets an in-flight keyframe; a keyframe resets anything.
+        assert!(!supersedes(false, true, t0, late, stale, true));
+        assert!(supersedes(true, true, t0, fresh, stale, false));
+        assert!(supersedes(true, false, t0, fresh, stale, false));
     }
 
     #[test]

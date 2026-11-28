@@ -28,6 +28,30 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn IsIconic(hwnd: *mut c_void) -> i32;
 }
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period_ms: u32) -> u32;
+    fn timeEndPeriod(period_ms: u32) -> u32;
+}
+
+/// Raises this process's timer resolution to 1 ms while it lives. The encoder paces
+/// frames with condvar timeouts, which otherwise round up to the 15.6 ms system tick:
+/// at 60 fps (a 16.7 ms frame interval) that makes nearly every wait overshoot a frame.
+struct TimerResolution;
+
+impl TimerResolution {
+    fn raise() -> Option<Self> {
+        // SAFETY: plain winmm call; 0 (TIMERR_NOERROR) means it must be paired with timeEndPeriod.
+        (unsafe { timeBeginPeriod(1) } == 0).then_some(Self)
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        // SAFETY: pairs the successful timeBeginPeriod(1) in `raise`.
+        unsafe { timeEndPeriod(1) };
+    }
+}
 
 /// Minimized windows produce no capture frames until restored.
 fn is_minimized(hwnd: *mut c_void) -> bool {
@@ -156,6 +180,7 @@ impl GraphicsCaptureApiHandler for Handler {
 /// A running capture thread.
 pub(crate) struct Capture {
     control: Option<CaptureControl<Handler, HandlerError>>,
+    _timer: Option<TimerResolution>,
 }
 
 impl Capture {
@@ -193,10 +218,14 @@ impl PreparedCapture {
         } else {
             CursorCaptureSettings::Default // the OS default also draws the cursor
         };
-        // Let the OS coalesce updates at the target rate (it then delivers the latest
+        // Let the OS coalesce updates near the target rate (it then delivers the latest
         // content, so a final change before the screen goes static is never lost).
+        // Ask for 2/3 of the frame interval: compositor frames land on vsync, so
+        // exactly 1/fps skips every frame that arrives a hair early (60 fps on a 60 Hz
+        // display becomes 30) and rounds up to whole vsyncs elsewhere (60 fps on
+        // 144 Hz becomes 48). The encoder's pacing grid then keeps the target rate.
         let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-            MinimumUpdateIntervalSettings::Custom(Duration::from_secs(1) / fps.max(1))
+            MinimumUpdateIntervalSettings::Custom(Duration::from_secs(1) * 2 / (fps.max(1) * 3))
         } else {
             MinimumUpdateIntervalSettings::Default
         };
@@ -205,7 +234,7 @@ impl PreparedCapture {
             Target::Window(w) => Handler::start_free_threaded(settings(w, cursor, interval, sink)),
         }
         .map_err(|e| anyhow!("start screen capture: {e}"))?;
-        Ok(Capture { control: Some(control) })
+        Ok(Capture { control: Some(control), _timer: TimerResolution::raise() })
     }
 }
 

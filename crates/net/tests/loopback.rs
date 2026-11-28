@@ -145,7 +145,7 @@ async fn video_frame_roundtrip() {
     let (_g, _h, a, b) = pair().await;
     let rx = b.video_rx();
     // Pause between frames so each one is acknowledged before the next is sent
-    // (an unacknowledged frame would be reset by the newer one).
+    // (a large unacknowledged frame can be reset by the next one if it backs up the link).
     let ack_pause = Duration::from_millis(100);
     let small = frame(0, true, 1_000);
     a.send_video(small.clone());
