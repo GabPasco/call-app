@@ -27,9 +27,17 @@ pub fn rgba(size: u32) -> Vec<u8> {
             let (bg, fg) = (bg as f32 / n, fg as f32 / n);
             // Diagonal gradient, blue to violet.
             let t = ((px + py) as f32 / (2 * size) as f32).clamp(0.0, 1.0);
-            let base = [lerp(0x4f, 0x7b, t), lerp(0x86, 0x5c, t), lerp(0xff, 0xf0, t)];
+            let base = [
+                lerp(0x4f, 0x7b, t),
+                lerp(0x86, 0x5c, t),
+                lerp(0xff, 0xf0, t),
+            ];
             // Handset coverage blends to white within the background.
-            let f = if bg > 0.0 { (fg / bg).clamp(0.0, 1.0) } else { 0.0 };
+            let f = if bg > 0.0 {
+                (fg / bg).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             for c in base {
                 out.push((c * (1.0 - f) + 255.0 * f).round() as u8);
             }
@@ -40,7 +48,11 @@ pub fn rgba(size: u32) -> Vec<u8> {
 }
 
 pub fn icon_data() -> IconData {
-    IconData { rgba: rgba(SIZE), width: SIZE, height: SIZE }
+    IconData {
+        rgba: rgba(SIZE),
+        width: SIZE,
+        height: SIZE,
+    }
 }
 
 fn lerp(a: u8, b: u8, t: f32) -> f32 {
@@ -86,6 +98,9 @@ mod tests {
         assert_eq!(at(SIZE / 2, SIZE - 8)[3], 255, "inside is opaque");
         // The handset's arch passes above the center.
         let top = at(SIZE / 2, (SIZE as f32 * 0.44) as u32);
-        assert!(top[0] > 230 && top[1] > 230 && top[2] > 230, "handset is white: {top:?}");
+        assert!(
+            top[0] > 230 && top[1] > 230 && top[2] > 230,
+            "handset is white: {top:?}"
+        );
     }
 }

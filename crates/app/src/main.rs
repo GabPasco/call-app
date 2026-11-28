@@ -18,7 +18,11 @@ use crate::call::{ControllerHandle, Shared};
 use crate::config::ConfigStore;
 
 #[derive(Parser, Debug)]
-#[command(name = "call-app", version, about = "Peer-to-peer voice calls and screen sharing")]
+#[command(
+    name = "call-app",
+    version,
+    about = "Peer-to-peer voice calls and screen sharing"
+)]
 struct Args {
     /// Use a separate config file and identity (lets two instances run on one PC).
     #[arg(long, global = true)]
@@ -72,15 +76,26 @@ fn run(args: Args) -> Result<()> {
     let store = ConfigStore::for_profile(args.profile.as_deref())?;
     let mut config = store.load();
     tracing::info!("config: {}", store.path().display());
-    if let Some(name) = args.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    if let Some(name) = args
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
         config.display_name = name.to_string();
     }
 
     match args.command {
-        Some(Cmd::Host { share }) => cli::run(runtime.handle(), config, store, cli::Mode::Host, share),
-        Some(Cmd::Join { ticket, share }) => {
-            cli::run(runtime.handle(), config, store, cli::Mode::Join(ticket), share)
+        Some(Cmd::Host { share }) => {
+            cli::run(runtime.handle(), config, store, cli::Mode::Host, share)
         }
+        Some(Cmd::Join { ticket, share }) => cli::run(
+            runtime.handle(),
+            config,
+            store,
+            cli::Mode::Join(ticket),
+            share,
+        ),
         Some(Cmd::Sources) => {
             for (i, s) in call_video::list_sources()?.iter().enumerate() {
                 println!("{i:>3}  {:?}  {}", s.kind, s.name);
@@ -114,7 +129,10 @@ fn run(args: Args) -> Result<()> {
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
 }
 
 /// Release builds use the Windows GUI subsystem (no console window). For terminal

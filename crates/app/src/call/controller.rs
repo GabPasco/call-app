@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::logic::{
-    Activity, CloseAction, HELLO_TIMEOUT, IncomingCtx, IncomingDecision, RECONNECT_WINDOW, RING_TIMEOUT,
-    decide_incoming, on_close, short_id,
+    Activity, CloseAction, HELLO_TIMEOUT, IncomingCtx, IncomingDecision, RECONNECT_WINDOW,
+    RING_TIMEOUT, decide_incoming, on_close, short_id,
 };
 use super::media::{AudioCmd, Media, MediaParams, VideoCmd};
 use super::{CallInfo, Command, NoticeKind, Phase, Shared};
@@ -52,12 +52,37 @@ enum Role {
 enum Session {
     None,
     /// `dial` in progress.
-    Dialing { attempt: u64, task: JoinHandle<()>, target: String, label: String, since: Instant },
+    Dialing {
+        attempt: u64,
+        task: JoinHandle<()>,
+        target: String,
+        label: String,
+        since: Instant,
+    },
     /// Connected and sent our Hello; waiting for theirs (or a Decline).
-    Ringing { key: u64, call: Call, target: String, label: String, since: Instant },
+    Ringing {
+        key: u64,
+        call: Call,
+        target: String,
+        label: String,
+        since: Instant,
+    },
     /// They called; waiting for the user to accept.
-    Incoming { key: u64, call: Call, peer: Peer, since: Instant },
-    Active { key: u64, call: Call, peer: Peer, role: Role, media: Media, got_bye: bool, target: Option<String> },
+    Incoming {
+        key: u64,
+        call: Call,
+        peer: Peer,
+        since: Instant,
+    },
+    Active {
+        key: u64,
+        call: Call,
+        peer: Peer,
+        role: Role,
+        media: Media,
+        got_bye: bool,
+        target: Option<String>,
+    },
     Reconnecting {
         peer: Peer,
         role: Role,
@@ -149,7 +174,10 @@ impl Controller {
     }
 
     fn hello(&self) -> Control {
-        Control::Hello { version: PROTOCOL_VERSION, display_name: self.display_name() }
+        Control::Hello {
+            version: PROTOCOL_VERSION,
+            display_name: self.display_name(),
+        }
     }
 
     /// A contact's saved name wins over the name the peer announces.
@@ -158,7 +186,11 @@ impl Controller {
             return c.name.clone();
         }
         let announced = announced.trim();
-        if announced.is_empty() { short_id(id) } else { announced.chars().take(64).collect() }
+        if announced.is_empty() {
+            short_id(id)
+        } else {
+            announced.chars().take(64).collect()
+        }
     }
 
     fn new_key(&mut self) -> u64 {
@@ -173,36 +205,48 @@ impl Controller {
         let events = call.events();
         let tx = self.tx.clone();
         let watched = call.clone();
-        let spawned = thread::Builder::new().name(format!("call-events-{key}")).spawn(move || {
-            let mut closed_since: Option<Instant> = None;
-            loop {
-                match events.recv_timeout(Duration::from_millis(500)) {
-                    Ok(ev) => {
-                        let last = matches!(ev, NetEvent::Closed { .. });
-                        if tx.send(Internal::Net { key, ev }).is_err() || last {
-                            return;
-                        }
-                    }
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                        let _ = tx.send(Internal::Net { key, ev: NetEvent::Closed { reason: "connection lost".into() } });
-                        return;
-                    }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                        if tx.is_closed() {
-                            return;
-                        }
-                        // Safety net in case the Closed event never comes.
-                        if watched.is_closed() {
-                            let since = *closed_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() > Duration::from_secs(3) {
-                                let _ = tx.send(Internal::Net { key, ev: NetEvent::Closed { reason: "connection closed".into() } });
+        let spawned = thread::Builder::new()
+            .name(format!("call-events-{key}"))
+            .spawn(move || {
+                let mut closed_since: Option<Instant> = None;
+                loop {
+                    match events.recv_timeout(Duration::from_millis(500)) {
+                        Ok(ev) => {
+                            let last = matches!(ev, NetEvent::Closed { .. });
+                            if tx.send(Internal::Net { key, ev }).is_err() || last {
                                 return;
+                            }
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            let _ = tx.send(Internal::Net {
+                                key,
+                                ev: NetEvent::Closed {
+                                    reason: "connection lost".into(),
+                                },
+                            });
+                            return;
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            if tx.is_closed() {
+                                return;
+                            }
+                            // Safety net in case the Closed event never comes.
+                            if watched.is_closed() {
+                                let since = *closed_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() > Duration::from_secs(3) {
+                                    let _ = tx.send(Internal::Net {
+                                        key,
+                                        ev: NetEvent::Closed {
+                                            reason: "connection closed".into(),
+                                        },
+                                    });
+                                    return;
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            });
         if let Err(e) = spawned {
             tracing::error!("could not spawn event thread: {e}");
         }
@@ -235,7 +279,9 @@ impl Controller {
             Session::Dialing { .. } | Session::Ringing { .. } | Session::Incoming { .. } => {
                 Activity::Busy { peer_id: None }
             }
-            Session::Active { peer, .. } => Activity::Busy { peer_id: Some(&peer.id) },
+            Session::Active { peer, .. } => Activity::Busy {
+                peer_id: Some(&peer.id),
+            },
             Session::Reconnecting { peer, .. } => Activity::AwaitingReconnect { peer_id: &peer.id },
         }
     }
@@ -278,7 +324,12 @@ impl Controller {
                 if tx.send(Internal::Ticket(res)).is_err() {
                     return;
                 }
-                tokio::time::sleep(if ok { TICKET_REFRESH } else { Duration::from_secs(5) }).await;
+                tokio::time::sleep(if ok {
+                    TICKET_REFRESH
+                } else {
+                    Duration::from_secs(5)
+                })
+                .await;
             }
         }));
 
@@ -311,7 +362,12 @@ impl Controller {
                 call.close("hung up");
             }
             Session::Incoming { call, .. } => {
-                self.send(&call, Control::Decline { reason: "app closed".into() });
+                self.send(
+                    &call,
+                    Control::Decline {
+                        reason: "app closed".into(),
+                    },
+                );
                 tokio::time::sleep(FLUSH_DELAY).await;
                 call.close("declined");
             }
@@ -334,7 +390,9 @@ impl Controller {
             t.abort();
         }
         if let Some(node) = self.node.take()
-            && tokio::time::timeout(Duration::from_secs(2), node.shutdown()).await.is_err()
+            && tokio::time::timeout(Duration::from_secs(2), node.shutdown())
+                .await
+                .is_err()
         {
             tracing::warn!("node shutdown timed out");
         }
@@ -351,9 +409,16 @@ impl Controller {
             Command::Accept => self.accept(),
             Command::Decline => {
                 if let Session::Incoming { .. } = self.session
-                    && let Session::Incoming { call, .. } = std::mem::replace(&mut self.session, Session::None)
+                    && let Session::Incoming { call, .. } =
+                        std::mem::replace(&mut self.session, Session::None)
                 {
-                    self.send_and_close(call, Some(Control::Decline { reason: "declined".into() }), "declined");
+                    self.send_and_close(
+                        call,
+                        Some(Control::Decline {
+                            reason: "declined".into(),
+                        }),
+                        "declined",
+                    );
                     self.set_phase(Phase::Idle);
                 }
             }
@@ -402,11 +467,15 @@ impl Controller {
 
     fn dial(&mut self, target: String, label: String) {
         let Some(node) = self.node.clone() else {
-            self.shared.notify(NoticeKind::Error, "Still connecting to the network, try again in a moment.");
+            self.shared.notify(
+                NoticeKind::Error,
+                "Still connecting to the network, try again in a moment.",
+            );
             return;
         };
         if !matches!(self.session, Session::None) {
-            self.shared.notify(NoticeKind::Error, "Finish the current call first.");
+            self.shared
+                .notify(NoticeKind::Error, "Finish the current call first.");
             return;
         }
         let attempt = self.next_attempt;
@@ -422,8 +491,18 @@ impl Controller {
         });
         let since = Instant::now();
         tracing::info!("dialing {label}");
-        self.set_phase(Phase::Outgoing { peer_label: label.clone(), ringing: false, since });
-        self.session = Session::Dialing { attempt, task, target, label, since };
+        self.set_phase(Phase::Outgoing {
+            peer_label: label.clone(),
+            ringing: false,
+            since,
+        });
+        self.session = Session::Dialing {
+            attempt,
+            task,
+            target,
+            label,
+            since,
+        };
     }
 
     fn cancel(&mut self) {
@@ -445,7 +524,10 @@ impl Controller {
         if !matches!(self.session, Session::Incoming { .. }) {
             return;
         }
-        let Session::Incoming { key, call, peer, .. } = std::mem::replace(&mut self.session, Session::None) else {
+        let Session::Incoming {
+            key, call, peer, ..
+        } = std::mem::replace(&mut self.session, Session::None)
+        else {
             return;
         };
         self.send(&call, self.hello());
@@ -472,7 +554,13 @@ impl Controller {
                 }
             }
             Session::Incoming { call, .. } => {
-                self.send_and_close(call, Some(Control::Decline { reason: "declined".into() }), "declined");
+                self.send_and_close(
+                    call,
+                    Some(Control::Decline {
+                        reason: "declined".into(),
+                    }),
+                    "declined",
+                );
             }
             Session::Dialing { task, .. } => task.abort(),
             Session::Ringing { call, .. } => call.close("cancelled"),
@@ -526,7 +614,15 @@ impl Controller {
             s.phase = Phase::InCall;
         });
         self.last_ping = Instant::now() - Duration::from_secs(1);
-        self.session = Session::Active { key, call, peer, role, media, got_bye: false, target };
+        self.session = Session::Active {
+            key,
+            call,
+            peer,
+            role,
+            media,
+            got_bye: false,
+            target,
+        };
     }
 
     // ------------------------------------------------------------ internal events
@@ -537,7 +633,9 @@ impl Controller {
             Internal::Bound(Err(e)) => {
                 self.binding = false;
                 tracing::error!("could not start node: {e:#}");
-                self.set_phase(Phase::Failed { error: format!("{e:#}") });
+                self.set_phase(Phase::Failed {
+                    error: format!("{e:#}"),
+                });
             }
             Internal::Ticket(Ok(t)) => self.shared.update(|s| {
                 s.ticket = Some(t);
@@ -545,12 +643,19 @@ impl Controller {
             }),
             Internal::Ticket(Err(e)) => {
                 tracing::warn!("could not create ticket: {e:#}");
-                self.shared.update(|s| s.ticket_error = Some(format!("{e:#}")));
+                self.shared
+                    .update(|s| s.ticket_error = Some(format!("{e:#}")));
             }
             Internal::Incoming(call) => {
                 let key = self.pump(&call);
                 tracing::info!("incoming connection from {}", call.remote_id());
-                self.pending.insert(key, Pending { call, deadline: Instant::now() + HELLO_TIMEOUT });
+                self.pending.insert(
+                    key,
+                    Pending {
+                        call,
+                        deadline: Instant::now() + HELLO_TIMEOUT,
+                    },
+                );
             }
             Internal::Net { key, ev } => self.on_net(key, ev),
             Internal::Dialed { attempt, result } => self.on_dialed(attempt, result),
@@ -559,11 +664,15 @@ impl Controller {
 
     fn on_dialed(&mut self, attempt: u64, result: Result<Call>) {
         let is_dial = matches!(self.session, Session::Dialing { attempt: a, .. } if a == attempt);
-        let is_redial =
-            matches!(&self.session, Session::Reconnecting { redial: Some((a, _)), .. } if *a == attempt);
+        let is_redial = matches!(&self.session, Session::Reconnecting { redial: Some((a, _)), .. } if *a == attempt);
 
         if is_dial {
-            let Session::Dialing { target, label, since, .. } = std::mem::replace(&mut self.session, Session::None)
+            let Session::Dialing {
+                target,
+                label,
+                since,
+                ..
+            } = std::mem::replace(&mut self.session, Session::None)
             else {
                 return;
             };
@@ -572,10 +681,23 @@ impl Controller {
                     let key = self.pump(&call);
                     self.send(&call, self.hello());
                     tracing::info!("connected to {label}, ringing");
-                    self.set_phase(Phase::Outgoing { peer_label: label.clone(), ringing: true, since });
-                    self.session = Session::Ringing { key, call, target, label, since };
+                    self.set_phase(Phase::Outgoing {
+                        peer_label: label.clone(),
+                        ringing: true,
+                        since,
+                    });
+                    self.session = Session::Ringing {
+                        key,
+                        call,
+                        target,
+                        label,
+                        since,
+                    };
                 }
-                Err(e) => self.finish(Some((NoticeKind::Error, format!("Couldn't reach {label}: {e:#}")))),
+                Err(e) => self.finish(Some((
+                    NoticeKind::Error,
+                    format!("Couldn't reach {label}: {e:#}"),
+                ))),
             }
         } else if is_redial {
             if let Session::Reconnecting { redial, .. } = &mut self.session {
@@ -602,10 +724,20 @@ impl Controller {
     }
 
     fn schedule_redial(&mut self, delay: Duration) {
-        let Some(node) = self.node.clone() else { return };
+        let Some(node) = self.node.clone() else {
+            return;
+        };
         let attempt = self.next_attempt;
         self.next_attempt += 1;
-        let Session::Reconnecting { peer, target, redial, attempts, deadline, .. } = &mut self.session else {
+        let Session::Reconnecting {
+            peer,
+            target,
+            redial,
+            attempts,
+            deadline,
+            ..
+        } = &mut self.session
+        else {
             return;
         };
         if Instant::now() + delay >= *deadline {
@@ -632,7 +764,10 @@ impl Controller {
     fn on_net(&mut self, key: u64, ev: NetEvent) {
         if self.pending.contains_key(&key) {
             match ev {
-                NetEvent::Control(Control::Hello { version, display_name }) => {
+                NetEvent::Control(Control::Hello {
+                    version,
+                    display_name,
+                }) => {
                     if let Some(p) = self.pending.remove(&key) {
                         self.on_incoming_hello(key, p.call, version, &display_name);
                     }
@@ -650,14 +785,20 @@ impl Controller {
             Session::Ringing { key: k, .. } if k == key => self.on_ringing_event(ev),
             Session::Incoming { key: k, .. } if k == key => {
                 if let NetEvent::Closed { .. } | NetEvent::Control(Control::Bye) = ev
-                    && let Session::Incoming { call, peer, .. } = std::mem::replace(&mut self.session, Session::None)
+                    && let Session::Incoming { call, peer, .. } =
+                        std::mem::replace(&mut self.session, Session::None)
                 {
                     call.close("cancelled");
-                    self.finish(Some((NoticeKind::Info, format!("Missed call from {}", peer.name))));
+                    self.finish(Some((
+                        NoticeKind::Info,
+                        format!("Missed call from {}", peer.name),
+                    )));
                 }
             }
             Session::Active { key: k, .. } if k == key => self.on_active_event(ev),
-            Session::Reconnecting { call: Some((k, _)), .. } if k == key => self.on_redialed_event(ev),
+            Session::Reconnecting {
+                call: Some((k, _)), ..
+            } if k == key => self.on_redialed_event(ev),
             _ => {} // stale connection
         }
     }
@@ -680,17 +821,37 @@ impl Controller {
         tracing::info!("incoming call from {name} ({peer_id}): {decision:?}");
         match decision {
             IncomingDecision::Ring => {
-                self.shared.update(|s| s.phase = Phase::Incoming { peer_name: name.clone(), peer_id: peer_id.clone() });
-                self.session = Session::Incoming { key, call, peer: Peer { id: peer_id, name }, since: Instant::now() };
+                self.shared.update(|s| {
+                    s.phase = Phase::Incoming {
+                        peer_name: name.clone(),
+                        peer_id: peer_id.clone(),
+                    }
+                });
+                self.session = Session::Incoming {
+                    key,
+                    call,
+                    peer: Peer { id: peer_id, name },
+                    since: Instant::now(),
+                };
             }
             IncomingDecision::Resume => {
                 let target = match std::mem::replace(&mut self.session, Session::None) {
-                    Session::Active { call: old, media, target, .. } => {
+                    Session::Active {
+                        call: old,
+                        media,
+                        target,
+                        ..
+                    } => {
                         drop(media);
                         old.close("replaced by a new connection");
                         target
                     }
-                    Session::Reconnecting { redial, call: redialed, target, .. } => {
+                    Session::Reconnecting {
+                        redial,
+                        call: redialed,
+                        target,
+                        ..
+                    } => {
                         if let Some((_, t)) = redial {
                             t.abort();
                         }
@@ -735,11 +896,18 @@ impl Controller {
     }
 
     fn on_ringing_event(&mut self, ev: NetEvent) {
-        let Session::Ringing { label, .. } = &self.session else { return };
+        let Session::Ringing { label, .. } = &self.session else {
+            return;
+        };
         let label = label.clone();
         match ev {
-            NetEvent::Control(Control::Hello { version, display_name }) => {
-                let Session::Ringing { key, call, target, .. } = std::mem::replace(&mut self.session, Session::None)
+            NetEvent::Control(Control::Hello {
+                version,
+                display_name,
+            }) => {
+                let Session::Ringing {
+                    key, call, target, ..
+                } = std::mem::replace(&mut self.session, Session::None)
                 else {
                     return;
                 };
@@ -761,28 +929,46 @@ impl Controller {
                 self.activate(key, call, Peer { id, name }, Role::Caller, Some(target));
             }
             NetEvent::Control(Control::Decline { reason }) => {
-                if let Session::Ringing { call, .. } = std::mem::replace(&mut self.session, Session::None) {
+                if let Session::Ringing { call, .. } =
+                    std::mem::replace(&mut self.session, Session::None)
+                {
                     call.close("declined");
                 }
-                self.finish(Some((NoticeKind::Info, format!("{label} declined the call: {reason}"))));
+                self.finish(Some((
+                    NoticeKind::Info,
+                    format!("{label} declined the call: {reason}"),
+                )));
             }
             NetEvent::Closed { reason } => {
                 self.session = Session::None;
-                self.finish(Some((NoticeKind::Error, format!("Call to {label} failed: {reason}"))));
+                self.finish(Some((
+                    NoticeKind::Error,
+                    format!("Call to {label} failed: {reason}"),
+                )));
             }
             NetEvent::Control(_) => {}
         }
     }
 
     fn on_active_event(&mut self, ev: NetEvent) {
-        let Session::Active { call, media, peer, got_bye, .. } = &mut self.session else { return };
+        let Session::Active {
+            call,
+            media,
+            peer,
+            got_bye,
+            ..
+        } = &mut self.session
+        else {
+            return;
+        };
         match ev {
             NetEvent::Control(msg) => match msg {
                 Control::ScreenShareStarted { width, height, .. } => {
                     tracing::info!("{} started sharing ({width}x{height})", peer.name);
                     media.video(VideoCmd::ResetReceiver);
                     self.shared.frame.clear();
-                    self.shared.update_call(|c| c.remote_share = Some((width, height)));
+                    self.shared
+                        .update_call(|c| c.remote_share = Some((width, height)));
                 }
                 Control::ScreenShareStopped => {
                     self.shared.frame.clear();
@@ -806,15 +992,23 @@ impl Controller {
                 Control::Hello { .. } | Control::Decline { .. } => {}
             },
             NetEvent::Closed { reason } => {
-                let Session::Active { media, peer, role, got_bye, target, .. } =
-                    std::mem::replace(&mut self.session, Session::None)
+                let Session::Active {
+                    media,
+                    peer,
+                    role,
+                    got_bye,
+                    target,
+                    ..
+                } = std::mem::replace(&mut self.session, Session::None)
                 else {
                     return;
                 };
                 drop(media);
                 tracing::info!("connection to {} closed: {reason}", peer.name);
                 match on_close(got_bye, role == Role::Caller) {
-                    CloseAction::End => self.finish(Some((NoticeKind::Info, format!("{} hung up", peer.name)))),
+                    CloseAction::End => {
+                        self.finish(Some((NoticeKind::Info, format!("{} hung up", peer.name))))
+                    }
                     action => {
                         let deadline = Instant::now() + RECONNECT_WINDOW;
                         self.prepare_resume();
@@ -841,14 +1035,22 @@ impl Controller {
     fn on_redialed_event(&mut self, ev: NetEvent) {
         match ev {
             NetEvent::Control(Control::Hello { version, .. }) => {
-                let Session::Reconnecting { peer, role, target, call: Some((key, call)), .. } =
-                    std::mem::replace(&mut self.session, Session::None)
+                let Session::Reconnecting {
+                    peer,
+                    role,
+                    target,
+                    call: Some((key, call)),
+                    ..
+                } = std::mem::replace(&mut self.session, Session::None)
                 else {
                     return;
                 };
                 if version != PROTOCOL_VERSION {
                     call.close("incompatible version");
-                    self.finish(Some((NoticeKind::Error, "The peer's app version changed; call ended".into())));
+                    self.finish(Some((
+                        NoticeKind::Error,
+                        "The peer's app version changed; call ended".into(),
+                    )));
                     return;
                 }
                 self.activate(key, call, peer, role, target);
@@ -856,13 +1058,20 @@ impl Controller {
             }
             NetEvent::Control(Control::Decline { reason }) => {
                 let name = match std::mem::replace(&mut self.session, Session::None) {
-                    Session::Reconnecting { peer, call: Some((_, c)), .. } => {
+                    Session::Reconnecting {
+                        peer,
+                        call: Some((_, c)),
+                        ..
+                    } => {
                         c.close("declined");
                         peer.name
                     }
                     _ => "The peer".into(),
                 };
-                self.finish(Some((NoticeKind::Info, format!("{name} ended the call ({reason})"))));
+                self.finish(Some((
+                    NoticeKind::Info,
+                    format!("{name} ended the call ({reason})"),
+                )));
             }
             NetEvent::Closed { reason } => {
                 tracing::info!("redialed connection closed: {reason}");
@@ -880,10 +1089,18 @@ impl Controller {
     fn on_tick(&mut self) {
         let now = Instant::now();
 
-        let expired: Vec<u64> = self.pending.iter().filter(|(_, p)| now >= p.deadline).map(|(k, _)| *k).collect();
+        let expired: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now >= p.deadline)
+            .map(|(k, _)| *k)
+            .collect();
         for k in expired {
             if let Some(p) = self.pending.remove(&k) {
-                tracing::info!("incoming connection from {} sent no hello; closing", p.call.remote_id());
+                tracing::info!(
+                    "incoming connection from {} sent no hello; closing",
+                    p.call.remote_id()
+                );
                 p.call.close("no hello");
             }
         }
@@ -901,9 +1118,20 @@ impl Controller {
                 self.finish(Some((NoticeKind::Info, format!("No answer from {label}"))));
             }
             Session::Incoming { since, .. } if now - *since >= RING_TIMEOUT => {
-                if let Session::Incoming { call, peer, .. } = std::mem::replace(&mut self.session, Session::None) {
-                    self.send_and_close(call, Some(Control::Decline { reason: "no answer".into() }), "no answer");
-                    self.finish(Some((NoticeKind::Info, format!("Missed call from {}", peer.name))));
+                if let Session::Incoming { call, peer, .. } =
+                    std::mem::replace(&mut self.session, Session::None)
+                {
+                    self.send_and_close(
+                        call,
+                        Some(Control::Decline {
+                            reason: "no answer".into(),
+                        }),
+                        "no answer",
+                    );
+                    self.finish(Some((
+                        NoticeKind::Info,
+                        format!("Missed call from {}", peer.name),
+                    )));
                 }
             }
             Session::Active { call, .. } if now - self.last_ping >= Duration::from_secs(1) => {
@@ -912,8 +1140,9 @@ impl Controller {
                 let _ = call.send_control(Control::Ping(stamp));
             }
             Session::Reconnecting { deadline, .. } if now >= *deadline => {
-                if let Session::Reconnecting { redial, call, peer, .. } =
-                    std::mem::replace(&mut self.session, Session::None)
+                if let Session::Reconnecting {
+                    redial, call, peer, ..
+                } = std::mem::replace(&mut self.session, Session::None)
                 {
                     if let Some((_, t)) = redial {
                         t.abort();
@@ -921,10 +1150,18 @@ impl Controller {
                     if let Some((_, c)) = call {
                         c.close("gave up");
                     }
-                    self.finish(Some((NoticeKind::Error, format!("Lost the connection to {}", peer.name))));
+                    self.finish(Some((
+                        NoticeKind::Error,
+                        format!("Lost the connection to {}", peer.name),
+                    )));
                 }
             }
-            Session::Reconnecting { role: Role::Caller, redial: None, call: None, .. } => {
+            Session::Reconnecting {
+                role: Role::Caller,
+                redial: None,
+                call: None,
+                ..
+            } => {
                 // A redial attempt failed to get scheduled (e.g. right after a failure); keep trying.
                 self.schedule_redial(REDIAL_BACKOFF);
             }

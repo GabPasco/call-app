@@ -1,6 +1,8 @@
 //! Dark theme and shared colors.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, Theme, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, Theme, Vec2,
+};
 
 pub const BG: Color32 = Color32::from_rgb(0x0f, 0x11, 0x16);
 pub const SURFACE: Color32 = Color32::from_rgb(0x17, 0x1a, 0x22);
@@ -46,8 +48,18 @@ pub fn apply(ctx: &egui::Context) {
         v.window_fill = SURFACE;
         v.window_stroke = Stroke::new(1.0, BORDER);
         v.window_corner_radius = CornerRadius::same(14);
-        v.window_shadow = Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(140) };
-        v.popup_shadow = Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(120) };
+        v.window_shadow = Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(140),
+        };
+        v.popup_shadow = Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        };
         v.menu_corner_radius = CornerRadius::same(8);
         v.extreme_bg_color = Color32::from_rgb(0x0b, 0x0d, 0x11);
         v.faint_bg_color = SURFACE;

@@ -39,14 +39,21 @@ pub fn run(
         Some(i) => {
             let sources = call_video::list_sources()?;
             let Some(src) = sources.get(i).cloned() else {
-                bail!("--share {i}: no such source ({} available, see `call-app sources`)", sources.len());
+                bail!(
+                    "--share {i}: no such source ({} available, see `call-app sources`)",
+                    sources.len()
+                );
             };
             Some(src)
         }
         None => None,
     };
 
-    println!("call-app {} as \"{}\"", env!("CARGO_PKG_VERSION"), config.display_name);
+    println!(
+        "call-app {} as \"{}\"",
+        env!("CARGO_PKG_VERSION"),
+        config.display_name
+    );
     let shared = Shared::new(config, store, Arc::new(|| {}));
     let ctl = ControllerHandle::spawn(rt, shared.clone());
 
@@ -125,7 +132,10 @@ fn drive(
                     Some(target) if !dialed => {
                         dialed = true;
                         call_started = true; // returning to Idle ends the program
-                        ctl.send(Command::Dial { target: target.clone(), label: "peer".into() });
+                        ctl.send(Command::Dial {
+                            target: target.clone(),
+                            label: "peer".into(),
+                        });
                     }
                     Some(_) => {}
                     None => {
@@ -152,7 +162,10 @@ fn drive(
             }
             Phase::Incoming { peer_name, peer_id } => {
                 if phase_changed {
-                    println!("Incoming call from {peer_name} ({}), accepting", short_id(peer_id));
+                    println!(
+                        "Incoming call from {peer_name} ({}), accepting",
+                        short_id(peer_id)
+                    );
                     call_started = true;
                     ctl.send(Command::Accept);
                 }
@@ -179,7 +192,9 @@ fn drive(
                             "{} | {path} | rtt {} ms | ping {} | loss {:.1}% | jitter buf {} ms | lost {} late {} | mic {} {}{}",
                             format_duration(c.started.elapsed()),
                             st.rtt_ms,
-                            st.ping_ms.map(|p| format!("{p} ms")).unwrap_or_else(|| "-".into()),
+                            st.ping_ms
+                                .map(|p| format!("{p} ms"))
+                                .unwrap_or_else(|| "-".into()),
                             st.loss_pct,
                             st.jitter_buffer_ms,
                             st.packets_lost,

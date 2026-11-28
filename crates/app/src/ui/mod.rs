@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use eframe::egui::{
-    self, Align2, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, RichText, Stroke, TextureHandle, Vec2,
+    self, Align2, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, RichText, Stroke,
+    TextureHandle, Vec2,
 };
 
 use crate::call::{Command, ControllerHandle, NoticeKind, Phase, Shared, UiState, lock};
@@ -22,7 +23,11 @@ use crate::call::{Command, ControllerHandle, NoticeKind, Phase, Shared, UiState,
 /// How long a notice stays on screen.
 const NOTICE_TTL: Duration = Duration::from_secs(8);
 
-pub fn run(ctl: ControllerHandle, ctx_slot: Arc<OnceLock<egui::Context>>, title: &str) -> anyhow::Result<()> {
+pub fn run(
+    ctl: ControllerHandle,
+    ctx_slot: Arc<OnceLock<egui::Context>>,
+    title: &str,
+) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
@@ -53,12 +58,20 @@ pub struct Loader<T> {
 
 impl<T> Default for Loader<T> {
     fn default() -> Self {
-        Self { slot: Arc::default(), value: None, loading: false }
+        Self {
+            slot: Arc::default(),
+            value: None,
+            loading: false,
+        }
     }
 }
 
 impl<T: Send + 'static> Loader<T> {
-    pub fn start(&mut self, ctx: &egui::Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) {
+    pub fn start(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) {
         if self.loading {
             return;
         }
@@ -66,7 +79,8 @@ impl<T: Send + 'static> Loader<T> {
         let slot = self.slot.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("lookup crashed".to_string()));
+            let res = catch_unwind(AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("lookup crashed".to_string()));
             *lock(&slot) = Some(res);
             ctx.request_repaint();
         });
@@ -143,7 +157,10 @@ impl App {
 
     pub fn refresh_devices(&mut self, ctx: &egui::Context) {
         self.devices.start(ctx, || {
-            Ok(Devices { inputs: call_audio::input_devices(), outputs: call_audio::output_devices() })
+            Ok(Devices {
+                inputs: call_audio::input_devices(),
+                outputs: call_audio::output_devices(),
+            })
         });
     }
 
@@ -162,15 +179,29 @@ impl App {
             let tex = self.icon_texture(ui.ctx()).id();
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter().image(tex, r, uv, egui::Color32::WHITE);
-            ui.label(RichText::new("call-app").size(17.0).strong().color(theme::TEXT));
+            ui.label(
+                RichText::new("call-app")
+                    .size(17.0)
+                    .strong()
+                    .color(theme::TEXT),
+            );
             ui.add_space(12.0);
 
             let in_call = state.phase.is_in_call() || matches!(state.phase, Phase::Outgoing { .. });
             if !in_call {
                 for (tab, label) in [(Tab::Home, "Home"), (Tab::Settings, "Settings")] {
                     let selected = self.tab == tab;
-                    let text = RichText::new(label).color(if selected { theme::TEXT } else { theme::TEXT_WEAK });
-                    if ui.add(egui::Button::selectable(selected, text).min_size(Vec2::new(0.0, 28.0))).clicked() {
+                    let text = RichText::new(label).color(if selected {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_WEAK
+                    });
+                    if ui
+                        .add(
+                            egui::Button::selectable(selected, text).min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
                         self.tab = tab;
                     }
                 }
@@ -190,7 +221,10 @@ impl App {
 
     fn icon_texture(&mut self, ctx: &egui::Context) -> &TextureHandle {
         self.icon_tex.get_or_insert_with(|| {
-            let img = egui::ColorImage::from_rgba_unmultiplied([icon::SIZE as usize; 2], &icon::rgba(icon::SIZE));
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [icon::SIZE as usize; 2],
+                &icon::rgba(icon::SIZE),
+            );
             ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
         })
     }
@@ -220,7 +254,13 @@ impl App {
                         ui.set_max_width(520.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&n.text).color(theme::TEXT));
-                            if ui.add(egui::Button::new(RichText::new("✕").color(theme::TEXT_WEAK)).frame(false)).clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("✕").color(theme::TEXT_WEAK))
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
                                 self.dismissed_notice = Some(n.at);
                             }
                         });
@@ -253,21 +293,37 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("top_bar")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(16, 10)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(16, 10)),
+            )
             .show_separator_line(false)
             .show(ui, |ui| self.top_bar(ui, &state));
 
         match &state.phase {
             Phase::InCall | Phase::Reconnecting { .. } => self.in_call(ui, &state),
-            Phase::Outgoing { peer_label, ringing, since } => {
+            Phase::Outgoing {
+                peer_label,
+                ringing,
+                since,
+            } => {
                 let (label, ringing, since) = (peer_label.clone(), *ringing, *since);
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(24)))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::BG)
+                            .inner_margin(Margin::same(24)),
+                    )
                     .show(ui, |ui| self.outgoing(ui, &label, ringing, since));
             }
             _ => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(24, 8)))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::BG)
+                            .inner_margin(Margin::symmetric(24, 8)),
+                    )
                     .show(ui, |ui| match self.tab {
                         Tab::Home => self.home(ui, &state),
                         Tab::Settings => self.settings(ui, &state),

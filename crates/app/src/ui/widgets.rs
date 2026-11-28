@@ -1,7 +1,8 @@
 //! Small reusable pieces: cards, colored buttons, avatar, badges, level meter.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Margin, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Margin, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use super::theme;
@@ -28,7 +29,13 @@ pub fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(theme::TEXT_WEAK));
 }
 
-fn filled_button(ui: &mut Ui, text: &str, fill: Color32, hover: Color32, min_width: f32) -> Response {
+fn filled_button(
+    ui: &mut Ui,
+    text: &str,
+    fill: Color32,
+    hover: Color32,
+    min_width: f32,
+) -> Response {
     let id = ui.next_auto_id();
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
     let btn = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
@@ -65,7 +72,9 @@ pub fn avatar_color(id: &str) -> Color32 {
         Color32::from_rgb(0xe0, 0x5a, 0x9b),
         Color32::from_rgb(0x2a, 0xb3, 0xc8),
     ];
-    let h = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let h = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
     PALETTE[(h % PALETTE.len() as u64) as usize]
 }
 
@@ -74,8 +83,19 @@ pub fn avatar(ui: &mut Ui, name: &str, id: &str, diameter: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
     let p = ui.painter();
     p.circle_filled(rect.center(), diameter / 2.0, avatar_color(id));
-    let initial = name.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
-    p.text(rect.center(), Align2::CENTER_CENTER, initial, FontId::proportional(diameter * 0.45), Color32::WHITE);
+    let initial = name
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial,
+        FontId::proportional(diameter * 0.45),
+        Color32::WHITE,
+    );
     resp
 }
 
@@ -132,5 +152,10 @@ pub fn banner<R>(ui: &mut Ui, fill: Color32, add: impl FnOnce(&mut Ui) -> R) -> 
 
 /// Outline used for the remote video area.
 pub fn outline(ui: &Ui, rect: egui::Rect) {
-    ui.painter().rect_stroke(rect, CornerRadius::same(theme::RADIUS), Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
 }

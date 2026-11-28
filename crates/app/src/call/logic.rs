@@ -17,9 +17,13 @@ pub const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
 pub enum Activity<'a> {
     Idle,
     /// Ringing, dialing, or in a call with this peer (`None` while dialing before connect).
-    Busy { peer_id: Option<&'a str> },
+    Busy {
+        peer_id: Option<&'a str>,
+    },
     /// Waiting for `peer_id` to call back after a drop.
-    AwaitingReconnect { peer_id: &'a str },
+    AwaitingReconnect {
+        peer_id: &'a str,
+    },
     /// Not ready (still starting).
     Unavailable,
 }
@@ -52,7 +56,9 @@ pub fn decide_incoming(ctx: IncomingCtx<'_>) -> IncomingDecision {
         ));
     }
     match ctx.activity {
-        Activity::AwaitingReconnect { peer_id } if peer_id == ctx.peer_id => IncomingDecision::Resume,
+        Activity::AwaitingReconnect { peer_id } if peer_id == ctx.peer_id => {
+            IncomingDecision::Resume
+        }
         // The peer redialed before we noticed the old connection died.
         Activity::Busy { peer_id: Some(p) } if p == ctx.peer_id => IncomingDecision::Resume,
         Activity::Busy { .. } | Activity::AwaitingReconnect { .. } => {
@@ -92,11 +98,17 @@ pub fn link_sample(prev: Option<&ConnStats>, cur: &ConnStats) -> LinkSample {
         Some(p) => (
             cur.lost_packets.saturating_sub(p.lost_packets),
             cur.sent_packets.saturating_sub(p.sent_packets),
-            cur.video_frames_dropped.saturating_sub(p.video_frames_dropped),
+            cur.video_frames_dropped
+                .saturating_sub(p.video_frames_dropped),
         ),
         None => (0, 0, 0),
     };
-    LinkSample { rtt_ms: cur.rtt_ms, lost_delta: lost, sent_delta: sent, dropped_frames_delta: dropped }
+    LinkSample {
+        rtt_ms: cur.rtt_ms,
+        lost_delta: lost,
+        sent_delta: sent,
+        dropped_frames_delta: dropped,
+    }
 }
 
 pub fn loss_pct(sample: &LinkSample) -> f32 {
@@ -152,7 +164,11 @@ pub fn short_id(id: &str) -> String {
 pub fn format_duration(d: Duration) -> String {
     let s = d.as_secs();
     let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +195,9 @@ mod tests {
     fn incoming_version_mismatch_declines() {
         let mut c = ctx(Activity::Idle);
         c.peer_version = 2;
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("version")));
+        assert!(
+            matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("version"))
+        );
         // Even a reconnecting peer must match versions.
         let mut c = ctx(Activity::AwaitingReconnect { peer_id: "peer" });
         c.peer_version = 2;
@@ -188,11 +206,15 @@ mod tests {
 
     #[test]
     fn incoming_busy_declines_other_peers() {
-        let c = ctx(Activity::Busy { peer_id: Some("someone-else") });
+        let c = ctx(Activity::Busy {
+            peer_id: Some("someone-else"),
+        });
         assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("busy")));
         let c = ctx(Activity::Busy { peer_id: None });
         assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
-        let c = ctx(Activity::AwaitingReconnect { peer_id: "someone-else" });
+        let c = ctx(Activity::AwaitingReconnect {
+            peer_id: "someone-else",
+        });
         assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
         let c = ctx(Activity::Unavailable);
         assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
@@ -204,14 +226,21 @@ mod tests {
             decide_incoming(ctx(Activity::AwaitingReconnect { peer_id: "peer" })),
             IncomingDecision::Resume
         );
-        assert_eq!(decide_incoming(ctx(Activity::Busy { peer_id: Some("peer") })), IncomingDecision::Resume);
+        assert_eq!(
+            decide_incoming(ctx(Activity::Busy {
+                peer_id: Some("peer")
+            })),
+            IncomingDecision::Resume
+        );
     }
 
     #[test]
     fn incoming_contacts_only() {
         let mut c = ctx(Activity::Idle);
         c.only_contacts = true;
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("contacts")));
+        assert!(
+            matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("contacts"))
+        );
         c.is_contact = true;
         assert_eq!(decide_incoming(c), IncomingDecision::Ring);
     }
@@ -226,7 +255,12 @@ mod tests {
 
     #[test]
     fn link_sample_deltas() {
-        let a = ConnStats { lost_packets: 5, sent_packets: 100, video_frames_dropped: 1, ..Default::default() };
+        let a = ConnStats {
+            lost_packets: 5,
+            sent_packets: 100,
+            video_frames_dropped: 1,
+            ..Default::default()
+        };
         let b = ConnStats {
             rtt_ms: 40,
             lost_packets: 7,
@@ -235,7 +269,10 @@ mod tests {
             ..Default::default()
         };
         let s = link_sample(Some(&a), &b);
-        assert_eq!((s.rtt_ms, s.lost_delta, s.sent_delta, s.dropped_frames_delta), (40, 2, 50, 3));
+        assert_eq!(
+            (s.rtt_ms, s.lost_delta, s.sent_delta, s.dropped_frames_delta),
+            (40, 2, 50, 3)
+        );
         assert!((loss_pct(&s) - 4.0).abs() < 1e-4);
         // Counters reset (new connection): no underflow.
         let s = link_sample(Some(&b), &a);
@@ -260,7 +297,10 @@ mod tests {
         assert_eq!(normalize_target(&format!("`{t}`")).unwrap(), t);
         assert_eq!(normalize_target(&format!("“{t}”")).unwrap(), t);
         // Line-wrapped by a chat app.
-        assert_eq!(normalize_target(&format!("{}\n{}", &t[..20], &t[20..])).unwrap(), t);
+        assert_eq!(
+            normalize_target(&format!("{}\n{}", &t[..20], &t[20..])).unwrap(),
+            t
+        );
         assert_eq!(normalize_target(&format!("\u{200b}{t}")).unwrap(), t);
         assert!(normalize_target("   ").is_err());
         assert!(normalize_target("abc").is_err());

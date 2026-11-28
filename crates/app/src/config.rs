@@ -146,7 +146,10 @@ impl Config {
             }
             c.name = name.to_string();
         } else {
-            self.contacts.push(Contact { name: name.to_string(), id: id.to_string() });
+            self.contacts.push(Contact {
+                name: name.to_string(),
+                id: id.to_string(),
+            });
         }
         true
     }
@@ -202,7 +205,10 @@ impl ConfigStore {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
             Err(e) => {
-                tracing::warn!("could not read {}: {e}; using defaults", self.path.display());
+                tracing::warn!(
+                    "could not read {}: {e}; using defaults",
+                    self.path.display()
+                );
                 return Config::default();
             }
         };
@@ -234,7 +240,8 @@ impl ConfigStore {
         let text = toml::to_string_pretty(cfg).context("serializing config")?;
         let tmp = self.path.with_extension("toml.tmp");
         fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display()))?;
+        fs::rename(&tmp, &self.path)
+            .with_context(|| format!("replacing {}", self.path.display()))?;
         Ok(())
     }
 }
@@ -250,7 +257,13 @@ fn file_name(profile: Option<&str>) -> String {
 fn sanitize_profile(p: &str) -> String {
     p.trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -333,7 +346,10 @@ mod tests {
 
     #[test]
     fn secret_key_validation() {
-        let mut cfg = Config { secret_key: Some("zz".into()), ..Default::default() };
+        let mut cfg = Config {
+            secret_key: Some("zz".into()),
+            ..Default::default()
+        };
         assert_eq!(cfg.secret_key_bytes(), None);
         cfg.secret_key = Some("ab".repeat(31));
         assert_eq!(cfg.secret_key_bytes(), None);
@@ -363,7 +379,11 @@ mod tests {
 
     #[test]
     fn share_settings_from_config() {
-        let cfg = Config { share_max_resolution: ShareResolution::P720, share_fps: 15, ..Default::default() };
+        let cfg = Config {
+            share_max_resolution: ShareResolution::P720,
+            share_fps: 15,
+            ..Default::default()
+        };
         let s = cfg.share_settings();
         assert_eq!((s.max_width, s.max_height, s.fps), (1280, 720, 15));
     }

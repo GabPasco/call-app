@@ -63,17 +63,26 @@ impl Media {
         {
             let (call, shared) = (p.call.clone(), p.shared.clone());
             let (cfg, volume, muted) = (p.audio, p.volume, p.muted);
-            spawn_guarded("audio", shared.clone(), "The audio pipeline crashed", move || {
-                audio_thread(call, shared, cfg, volume, muted, audio_rx)
-            });
+            spawn_guarded(
+                "audio",
+                shared.clone(),
+                "The audio pipeline crashed",
+                move || audio_thread(call, shared, cfg, volume, muted, audio_rx),
+            );
         }
         {
             let (call, shared) = (p.call, p.shared.clone());
-            spawn_guarded("video", shared.clone(), "Screen sharing crashed", move || {
-                video_thread(call, shared, video_rx)
-            });
+            spawn_guarded(
+                "video",
+                shared.clone(),
+                "Screen sharing crashed",
+                move || video_thread(call, shared, video_rx),
+            );
         }
-        Media { audio: audio_tx, video: video_tx }
+        Media {
+            audio: audio_tx,
+            video: video_tx,
+        }
     }
 
     pub fn audio(&self, cmd: AudioCmd) {
@@ -93,17 +102,24 @@ impl Drop for Media {
 }
 
 /// Run `f` on a named thread; a panic is turned into a notice instead of vanishing.
-fn spawn_guarded(name: &str, shared: Shared, crash_msg: &'static str, f: impl FnOnce() + Send + 'static) {
-    let res = thread::Builder::new().name(format!("call-{name}")).spawn(move || {
-        if catch_unwind(AssertUnwindSafe(f)).is_err() {
-            tracing::error!("{crash_msg}");
-            shared.update_call(|c| {
-                c.share_starting = false;
-                c.sharing = None;
-            });
-            shared.notify(NoticeKind::Error, crash_msg);
-        }
-    });
+fn spawn_guarded(
+    name: &str,
+    shared: Shared,
+    crash_msg: &'static str,
+    f: impl FnOnce() + Send + 'static,
+) {
+    let res = thread::Builder::new()
+        .name(format!("call-{name}"))
+        .spawn(move || {
+            if catch_unwind(AssertUnwindSafe(f)).is_err() {
+                tracing::error!("{crash_msg}");
+                shared.update_call(|c| {
+                    c.share_starting = false;
+                    c.sharing = None;
+                });
+                shared.notify(NoticeKind::Error, crash_msg);
+            }
+        });
     if let Err(e) = res {
         tracing::error!("could not spawn {name} thread: {e}");
     }
@@ -111,7 +127,13 @@ fn spawn_guarded(name: &str, shared: Shared, crash_msg: &'static str, f: impl Fn
 
 // ---------------------------------------------------------------- audio
 
-fn start_engine(call: &Call, shared: &Shared, cfg: AudioConfig, volume: f32, muted: bool) -> Option<AudioEngine> {
+fn start_engine(
+    call: &Call,
+    shared: &Shared,
+    cfg: AudioConfig,
+    volume: f32,
+    muted: bool,
+) -> Option<AudioEngine> {
     let net = call.clone();
     let on_packet = Box::new(move |pkt| net.send_audio(&pkt));
     match AudioEngine::start(cfg, on_packet) {
@@ -130,7 +152,14 @@ fn start_engine(call: &Call, shared: &Shared, cfg: AudioConfig, volume: f32, mut
     }
 }
 
-fn audio_thread(call: Call, shared: Shared, cfg: AudioConfig, volume: f32, mut muted: bool, cmds: Receiver<AudioCmd>) {
+fn audio_thread(
+    call: Call,
+    shared: Shared,
+    cfg: AudioConfig,
+    volume: f32,
+    mut muted: bool,
+    cmds: Receiver<AudioCmd>,
+) {
     let mut engine = start_engine(&call, &shared, cfg, volume, muted);
     let mut volume = volume;
     let incoming = call.audio_rx();
@@ -205,14 +234,19 @@ fn start_share(
     let net = call.clone();
     let c = counters.clone();
     let on_frame = Box::new(move |frame: call_net::EncodedFrame| {
-        c.sent_bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+        c.sent_bytes
+            .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         c.sent_frames.fetch_add(1, Ordering::Relaxed);
         net.send_video(frame);
     });
     match ScreenSharer::start(src, settings, on_frame) {
         Ok(sharer) => {
             let (width, height) = sharer.resolution();
-            if let Err(e) = call.send_control(Control::ScreenShareStarted { width, height, fps: settings.fps }) {
+            if let Err(e) = call.send_control(Control::ScreenShareStarted {
+                width,
+                height,
+                fps: settings.fps,
+            }) {
                 tracing::warn!("could not announce screen share: {e:#}");
             }
             // Frames encoded before the peer saw the announcement may be discarded
@@ -224,14 +258,20 @@ fn start_share(
                 c.share_starting = false;
                 c.sharing = Some(name);
             });
-            Some(ActiveShare { sharer, bitrate: BitrateController::new(settings) })
+            Some(ActiveShare {
+                sharer,
+                bitrate: BitrateController::new(settings),
+            })
         }
         Err(e) => {
             shared.update_call(|c| {
                 c.share_starting = false;
                 c.sharing = None;
             });
-            shared.notify(NoticeKind::Error, format!("Couldn't share {}: {e:#}", src.name));
+            shared.notify(
+                NoticeKind::Error,
+                format!("Couldn't share {}: {e:#}", src.name),
+            );
             None
         }
     }
@@ -261,7 +301,8 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
 
     let mut prev_stats: Option<ConnStats> = None;
     let mut last_tick = Instant::now();
-    let (mut recv_bytes, mut prev_sent_bytes, mut prev_sent_frames, mut prev_decoded) = (0u64, 0u64, 0u64, 0u64);
+    let (mut recv_bytes, mut prev_sent_bytes, mut prev_sent_frames, mut prev_decoded) =
+        (0u64, 0u64, 0u64, 0u64);
 
     loop {
         let src = if incoming_open { &incoming } else { &closed };
@@ -358,5 +399,9 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
 
 fn per_sec(count: u64, interval: Duration) -> u32 {
     let secs = interval.as_secs_f64();
-    if secs <= 0.0 { 0 } else { (count as f64 / secs).round() as u32 }
+    if secs <= 0.0 {
+        0
+    } else {
+        (count as f64 / secs).round() as u32
+    }
 }

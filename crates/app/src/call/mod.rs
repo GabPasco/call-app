@@ -29,17 +29,28 @@ pub enum Phase {
     /// Binding the network node.
     Starting,
     /// The node could not start; the UI offers a retry.
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
     /// Online and ready; calls are accepted in the background.
     Idle,
     /// We dialed someone. `ringing` is false while connecting, true once the
     /// connection is up and we wait for them to answer.
-    Outgoing { peer_label: String, ringing: bool, since: Instant },
+    Outgoing {
+        peer_label: String,
+        ringing: bool,
+        since: Instant,
+    },
     /// Someone is calling us and waits for Accept / Decline.
-    Incoming { peer_name: String, peer_id: String },
+    Incoming {
+        peer_name: String,
+        peer_id: String,
+    },
     InCall,
     /// The connection dropped; trying to restore it until `deadline`.
-    Reconnecting { deadline: Instant },
+    Reconnecting {
+        deadline: Instant,
+    },
 }
 
 impl Phase {
@@ -146,7 +157,14 @@ pub struct UiState {
 
 impl Default for UiState {
     fn default() -> Self {
-        Self { phase: Phase::Starting, my_id: None, ticket: None, ticket_error: None, call: None, notice: None }
+        Self {
+            phase: Phase::Starting,
+            my_id: None,
+            ticket: None,
+            ticket_error: None,
+            call: None,
+            notice: None,
+        }
     }
 }
 
@@ -154,7 +172,10 @@ impl Default for UiState {
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Call a ticket or a public id. `label` is what to show while calling.
-    Dial { target: String, label: String },
+    Dial {
+        target: String,
+        label: String,
+    },
     /// Cancel an outgoing call.
     Cancel,
     Accept,
@@ -251,7 +272,13 @@ impl Shared {
             NoticeKind::Info => tracing::info!("{text}"),
             NoticeKind::Error => tracing::warn!("{text}"),
         }
-        self.update(|s| s.notice = Some(Notice { text, kind, at: Instant::now() }));
+        self.update(|s| {
+            s.notice = Some(Notice {
+                text,
+                kind,
+                at: Instant::now(),
+            })
+        });
     }
 
     /// Change the config and save it. Errors are reported as a notice.
@@ -290,7 +317,11 @@ impl ControllerHandle {
             ctl.run().await;
             let _ = done_tx.send(());
         });
-        Self { tx, shared, done: Arc::new(Mutex::new(Some(done_rx))) }
+        Self {
+            tx,
+            shared,
+            done: Arc::new(Mutex::new(Some(done_rx))),
+        }
     }
 
     pub fn send(&self, cmd: Command) {
