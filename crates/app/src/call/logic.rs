@@ -120,6 +120,17 @@ pub fn loss_pct(sample: &LinkSample) -> f32 {
 }
 
 /// Bytes over an interval → kilobits per second.
+/// The video's share of a `total_kbps` link budget when the share's audio (about
+/// [`call_audio::SHARE_AUDIO_KBPS`]) rides along: what is left, but never less than half.
+pub fn video_kbps(total_kbps: u32, with_audio: bool) -> u32 {
+    if !with_audio {
+        return total_kbps;
+    }
+    total_kbps
+        .saturating_sub(call_audio::SHARE_AUDIO_KBPS)
+        .max(total_kbps / 2)
+}
+
 pub fn kbps(bytes: u64, interval: Duration) -> u32 {
     let secs = interval.as_secs_f64();
     if secs <= 0.0 {
@@ -317,5 +328,14 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(0)), "0:00");
         assert_eq!(format_duration(Duration::from_secs(75)), "1:15");
         assert_eq!(format_duration(Duration::from_secs(3600 + 62)), "1:01:02");
+    }
+
+    #[test]
+    fn shared_audio_is_budgeted_out_of_video() {
+        let audio = call_audio::SHARE_AUDIO_KBPS;
+        assert_eq!(video_kbps(2500, false), 2500);
+        assert_eq!(video_kbps(2500, true), 2500 - audio);
+        // On a starved link video keeps half rather than vanishing.
+        assert_eq!(video_kbps(200, true), 100);
     }
 }

@@ -638,15 +638,16 @@ impl App {
         });
     }
 
-    /// Device pickers, noise suppression and volume. Also used from the in-call menu.
+    /// Device pickers, noise suppression and volumes. Also used from the in-call menu.
     pub(super) fn audio_settings(&mut self, ui: &mut egui::Ui) {
-        let (mut input, mut output, mut denoise, mut volume) = {
+        let (mut input, mut output, mut denoise, mut volume, mut share_volume) = {
             let c = self.shared.config();
             (
                 c.input_device.clone(),
                 c.output_device.clone(),
                 c.denoise,
                 c.output_volume,
+                c.share_volume,
             )
         };
 
@@ -670,27 +671,14 @@ impl App {
                     device_combo(ui, "speaker_combo", l.id, "Speaker", &mut output, &outputs);
                 ui.end_row();
                 let vol_label = ui.label(RichText::new("Volume").color(theme::TEXT_WEAK));
-                let resp = ui
-                    .add(
-                        egui::Slider::new(&mut volume, 0.0..=2.0)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .custom_parser(|s| {
-                                s.trim()
-                                    .trim_end_matches('%')
-                                    .trim()
-                                    .parse::<f64>()
-                                    .ok()
-                                    .map(|v| v / 100.0)
-                            }),
-                    )
-                    .labelled_by(vol_label.id);
-                if resp.changed() {
-                    self.shared.config().output_volume = volume;
-                    self.send(Command::ApplyAudioSettings);
-                }
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                    self.shared.edit_config(|c| c.output_volume = volume);
-                }
+                let resp = volume_slider(ui, &mut volume).labelled_by(vol_label.id);
+                self.apply_volume(&resp, |c| c.output_volume = volume);
+                ui.end_row();
+                let share_label = ui
+                    .label(RichText::new("Screen share sound").color(theme::TEXT_WEAK))
+                    .on_hover_text("Volume of the sound a friend shares along with their screen.");
+                let resp = volume_slider(ui, &mut share_volume).labelled_by(share_label.id);
+                self.apply_volume(&resp, |c| c.share_volume = share_volume);
                 ui.end_row();
                 ui.label("");
                 if ui
@@ -734,12 +722,23 @@ impl App {
         }
     }
 
+    /// Apply a volume slider's value live while it moves; save it once it settles.
+    fn apply_volume(&self, resp: &egui::Response, set: impl Fn(&mut crate::config::Config)) {
+        if resp.changed() {
+            set(&mut self.shared.config());
+            self.send(Command::ApplyAudioSettings);
+        }
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            self.shared.edit_config(set);
+        }
+    }
+
     fn share_settings(&mut self, ui: &mut egui::Ui) {
-        let (mut res, mut fps) = {
+        let (mut res, mut fps, mut audio) = {
             let c = self.shared.config();
-            (c.share_max_resolution, c.share_fps)
+            (c.share_max_resolution, c.share_fps, c.share_audio)
         };
-        let before = (res, fps);
+        let before = (res, fps, audio);
         egui::Grid::new("share_settings")
             .num_columns(2)
             .spacing([14.0, 10.0])
@@ -777,14 +776,42 @@ impl App {
                     )
                 });
                 ui.end_row();
+                ui.label("");
+                share_audio_checkbox(ui, &mut audio);
+                ui.end_row();
             });
-        if (res, fps) != before {
+        if (res, fps, audio) != before {
             self.shared.edit_config(|c| {
                 c.share_max_resolution = res;
                 c.share_fps = fps;
+                c.share_audio = audio;
             });
         }
     }
+}
+
+/// A 0–200% gain slider.
+fn volume_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
+    ui.add(
+        egui::Slider::new(value, 0.0..=2.0)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .custom_parser(|s| {
+                s.trim()
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| v / 100.0)
+            }),
+    )
+}
+
+/// The "Share audio" toggle, in settings and in the share picker.
+pub(super) fn share_audio_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    ui.checkbox(on, "Share audio").on_hover_text(
+        "Also send what you share plays: a window's app, or for a whole screen every \
+         sound except this call. Needs Windows 11.",
+    )
 }
 
 /// Our own id for the avatar color, so it matches what friends see.

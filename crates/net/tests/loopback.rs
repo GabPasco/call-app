@@ -141,6 +141,24 @@ async fn audio_datagram_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_audio_has_its_own_channel() {
+    let (_g, _h, a, b) = pair().await;
+    let (voice, share) = (b.audio_rx(), b.share_audio_rx());
+    // Datagrams are unreliable: send a few of each and check nothing crosses over.
+    for seq in 0..10u16 {
+        a.send_audio(&AudioPacket { seq, timestamp: 0, data: vec![1] });
+        a.send_share_audio(&AudioPacket { seq, timestamp: 0, data: vec![2; 300] });
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut got_share = vec![recv(&share).await];
+    got_share.extend(drain(&share, Duration::from_millis(200)).await);
+    let got_voice = drain(&voice, Duration::from_millis(50)).await;
+    assert!(got_share.len() >= 5, "only {} of 10 share datagrams arrived", got_share.len());
+    assert!(got_share.iter().all(|p| p.data == vec![2; 300]));
+    assert!(!got_voice.is_empty() && got_voice.iter().all(|p| p.data == vec![1]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn video_frame_roundtrip() {
     let (_g, _h, a, b) = pair().await;
     let rx = b.video_rx();

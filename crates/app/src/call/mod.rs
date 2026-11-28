@@ -114,6 +114,8 @@ pub struct CallInfo {
     pub peer_muted: bool,
     /// Name of the source we share, if sharing.
     pub sharing: Option<String>,
+    /// Our share includes the sound of what is shared.
+    pub sharing_audio: bool,
     /// A share is being started (picker closed, capture not running yet).
     pub share_starting: bool,
     /// The peer shares its screen at this resolution.
@@ -134,6 +136,7 @@ impl CallInfo {
             muted,
             peer_muted: false,
             sharing: None,
+            sharing_audio: false,
             share_starting: false,
             remote_share: None,
             input_level: 0.0,
@@ -188,7 +191,7 @@ pub enum Command {
     SetMuted(bool),
     StartShare(CaptureSource),
     StopShare,
-    /// Re-read audio settings (denoise, volume) from the config and apply them live.
+    /// Re-read audio settings (denoise, volumes) from the config and apply them live.
     ApplyAudioSettings,
     /// Restart the audio engine with the configured devices (device changed mid-call).
     RestartAudio,

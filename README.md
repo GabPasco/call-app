@@ -5,7 +5,7 @@ Peer-to-peer voice calls and screen sharing between two people, written in Rust.
 - **Direct P2P** over QUIC using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
 - **Voice**: Opus at 48 kHz, adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
-- **Screen share**: a monitor or a single window, H.264 (OpenH264), adaptive bitrate and fps
+- **Screen share**: a monitor or a single window, H.264 (OpenH264), adaptive bitrate and fps, optionally with its sound (stereo Opus, Windows 11)
 - **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
 
 See [PLAN.md](PLAN.md) for the design.
@@ -61,7 +61,7 @@ cargo run --release -p call-app -- --profile a --name Alice
 cargo run --release -p call-app -- --profile b --name Bob
 ```
 
-Terminal modes (no GUI). These are useful for checking the connection with your friend. `host` prints a ticket and auto-accepts; `join` dials it. In the call, type `m` + Enter to mute; Enter or Ctrl+C hangs up. `--share <n>` also shares screen source `n` and prints video stats on both sides:
+Terminal modes (no GUI). These are useful for checking the connection with your friend. `host` prints a ticket and auto-accepts; `join` dials it. In the call, type `m` + Enter to mute; Enter or Ctrl+C hangs up. `--share <n>` also shares screen source `n` (or the first source whose name contains `<n>`; window order can change between listings, so a name is more reliable for windows) and prints video stats on both sides:
 
 ```powershell
 cargo run --release -p call-app -- sources
@@ -90,6 +90,10 @@ cargo run --release -p call-audio --example loopback
 ```
 
 ```powershell
+cargo run --release -p call-audio --example share_audio -- --pid <process id> --play
+```
+
+```powershell
 cargo run --release -p call-video --example capture_test
 ```
 
@@ -107,7 +111,7 @@ Set `RUST_LOG=debug` for detailed logs.
 |---|---|
 | `crates/proto` | Wire protocol: control messages, audio and video packet formats |
 | `crates/net` | iroh endpoint, tickets, the per-call QUIC connection (control stream, audio datagrams, one stream per video frame) |
-| `crates/audio` | Mic/speaker (cpal), resampling, noise suppression, Opus, jitter buffer |
+| `crates/audio` | Mic/speaker (cpal), resampling, noise suppression, Opus, jitter buffer; shared-audio capture (WASAPI process loopback) and playback |
 | `crates/video` | Screen capture (Windows.Graphics.Capture), scaling, H.264 encode/decode, bitrate controller |
 | `crates/app` | The desktop app (egui), call state machine, config, CLI |
 
@@ -121,4 +125,5 @@ Set `RUST_LOG=debug` for detailed logs.
 - A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the caller retries for up to 30 s
 - If you both call each other at the same moment, both calls are declined as busy. One of you should call again.
 - Uses the public n0 relay servers for discovery and fallback. You can self-host [`iroh-relay`](https://github.com/n0-computer/iroh) instead.
-- System audio is not shared with the screen
+- Sharing a screen's or window's sound needs Windows 11 (WASAPI process loopback, build 20348+). Otherwise the share goes on without sound and a notice says so.
+- A window's sound is the sound of its app (its process and child processes). Sharing one browser window sends the sound of all of that browser's tabs. Sharing a whole screen sends every app's sound except call-app's own, so the call doesn't echo back.

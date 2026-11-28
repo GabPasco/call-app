@@ -3,8 +3,12 @@
 //! * **io thread**: opens the cpal devices, owns the (possibly `!Send`) streams
 //!   and keeps them alive until the engine is dropped.
 //! * **worker thread**: drains the capture ring, encodes, decodes, runs the
-//!   jitter buffer and keeps the playback ring topped up. It is woken by the
-//!   cpal callbacks and by `push_incoming`, with a timeout as a fallback.
+//!   jitter buffers and keeps the playback ring topped up. It is woken by the
+//!   cpal callbacks and by incoming packets, with a timeout as a fallback.
+//!
+//! Playback mixes two streams: the peer's voice (mono) and, while the peer shares
+//! its screen with sound, the shared audio (stereo). Each has its own jitter buffer
+//! and decoder; the voice stream paces playout and shared audio is pulled to match.
 
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +39,10 @@ const WORKER_TICK: Duration = Duration::from_millis(5);
 const MAX_CAPTURE_BACKLOG: usize = FRAME_SAMPLES * 10;
 /// Time-compressed frame length (5% faster) used to drain excess delay.
 const COMPRESSED_FRAME: usize = FRAME_SAMPLES * 95 / 100;
+/// The output ring carries interleaved stereo.
+const OUT_CHANNELS: usize = 2;
+/// Shared-audio playback is dropped after this long without a packet.
+const SHARE_IDLE: Duration = Duration::from_secs(3);
 
 /// State shared between the engine handle, the worker and the callbacks.
 #[derive(Default)]
@@ -43,6 +51,8 @@ pub struct Shared {
     pub muted: AtomicBool,
     pub denoise: AtomicBool,
     pub volume: AtomicF32,
+    /// Gain of the peer's shared audio, on top of `volume`.
+    pub share_volume: AtomicF32,
     pub input_level: AtomicF32,
     pub output_level: AtomicF32,
     pub jitter_ms: AtomicU32,
@@ -58,9 +68,17 @@ struct Setup {
     input: Option<(u32, HeapCons<f32>)>,
 }
 
+/// What the network hands the worker.
+pub enum Incoming {
+    Voice(AudioPacket, Instant),
+    Share(AudioPacket, Instant),
+    /// The peer's shared audio ended (or a new share starts): drop its playback state.
+    ShareEnd,
+}
+
 pub struct Running {
     pub shared: Arc<Shared>,
-    pub incoming: Sender<(AudioPacket, Instant)>,
+    pub incoming: Sender<Incoming>,
     pub waker: Waker,
     pub has_input: bool,
     worker: Option<JoinHandle<()>>,
@@ -76,6 +94,7 @@ pub fn start(
         running: AtomicBool::new(true),
         denoise: AtomicBool::new(config.denoise),
         volume: AtomicF32::new(1.0),
+        share_volume: AtomicF32::new(1.0),
         ..Default::default()
     });
     let waker: Waker = Arc::default();
@@ -138,7 +157,19 @@ pub fn start(
 
 impl Running {
     pub fn push_incoming(&self, pkt: AudioPacket) {
-        match self.incoming.try_send((pkt, Instant::now())) {
+        self.send(Incoming::Voice(pkt, Instant::now()));
+    }
+
+    pub fn push_share(&self, pkt: AudioPacket) {
+        self.send(Incoming::Share(pkt, Instant::now()));
+    }
+
+    pub fn end_share(&self) {
+        self.send(Incoming::ShareEnd);
+    }
+
+    fn send(&self, msg: Incoming) {
+        match self.incoming.try_send(msg) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 tracing::trace!("incoming audio queue full; dropping packet")
@@ -239,6 +270,7 @@ struct Capture {
 }
 
 struct Playback {
+    /// Interleaved stereo at the device rate.
     ring: HeapProd<f32>,
     rate: u32,
     resampler: StreamResampler,
@@ -246,21 +278,78 @@ struct Playback {
     decoder: OpusDecoder,
     pcm: Vec<f32>,
     compressed: Vec<f32>,
+    /// The current frame as stereo, voice plus shared audio.
+    mix: Vec<f32>,
     device_buf: Vec<f32>,
     callback_frames: usize,
+}
+
+/// Playout of the peer's shared audio, created when its first packet arrives.
+struct SharePlayback {
+    jitter: JitterBuffer,
+    decoder: OpusDecoder,
+    pcm: Vec<f32>,
+    compressed: Vec<f32>,
+    /// Decoded interleaved stereo not mixed yet.
+    queued: Vec<f32>,
+    last_packet: Instant,
+}
+
+impl SharePlayback {
+    fn new(now: Instant) -> Result<Self> {
+        Ok(Self {
+            jitter: JitterBuffer::default(),
+            decoder: OpusDecoder::with_channels(OUT_CHANNELS)?,
+            pcm: vec![0.0; MAX_DECODED * OUT_CHANNELS],
+            compressed: Vec::with_capacity(FRAME_SAMPLES * OUT_CHANNELS),
+            queued: Vec::with_capacity(FRAME_SAMPLES * OUT_CHANNELS * 2),
+            last_packet: now,
+        })
+    }
+
+    /// Decode until at least `frames` stereo frames are queued.
+    fn fill(&mut self, frames: usize) {
+        while self.queued.len() < frames * OUT_CHANNELS {
+            let compress = self.jitter.should_compress();
+            let decoded = match self.jitter.pop() {
+                Playout::Packet(data) => self.decoder.decode(&data, &mut self.pcm),
+                Playout::Fec(next) => self.decoder.decode_fec(&next, &mut self.pcm),
+                Playout::Conceal => self.decoder.conceal(&mut self.pcm),
+                Playout::Silence => Ok(0),
+            };
+            let n = match decoded {
+                Ok(n) if n > 0 => n.min(MAX_DECODED),
+                other => {
+                    if let Err(e) = other {
+                        tracing::debug!("shared audio: {e:#}");
+                    }
+                    self.pcm[..FRAME_SAMPLES * OUT_CHANNELS].fill(0.0);
+                    FRAME_SAMPLES
+                }
+            };
+            let frame = &self.pcm[..n * OUT_CHANNELS];
+            if compress && n == FRAME_SAMPLES {
+                time_compress(frame, OUT_CHANNELS, COMPRESSED_FRAME, &mut self.compressed);
+                self.queued.extend_from_slice(&self.compressed);
+            } else {
+                self.queued.extend_from_slice(frame);
+            }
+        }
+    }
 }
 
 struct Worker {
     shared: Arc<Shared>,
     on_packet: Box<dyn FnMut(AudioPacket) + Send>,
-    incoming: Receiver<(AudioPacket, Instant)>,
+    incoming: Receiver<Incoming>,
     epoch: Instant,
     capture: Option<Capture>,
     playback: Playback,
+    share: Option<SharePlayback>,
 }
 
 /// A random 16-bit start seq, so a restarted peer is unlikely to look like the old stream.
-fn random_u16() -> u16 {
+pub(crate) fn random_u16() -> u16 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(Instant::now().elapsed().as_nanos() as u64);
     h.finish() as u16
@@ -271,7 +360,7 @@ impl Worker {
         setup: Setup,
         shared: Arc<Shared>,
         on_packet: Box<dyn FnMut(AudioPacket) + Send>,
-        incoming: Receiver<(AudioPacket, Instant)>,
+        incoming: Receiver<Incoming>,
     ) -> Result<Self> {
         let capture = match setup.input {
             Some((rate, ring)) => Some(Capture {
@@ -290,12 +379,13 @@ impl Worker {
         let playback = Playback {
             ring,
             rate,
-            resampler: StreamResampler::new(SAMPLE_RATE, rate)?,
+            resampler: StreamResampler::with_channels(SAMPLE_RATE, rate, OUT_CHANNELS)?,
             jitter: JitterBuffer::default(),
             decoder: OpusDecoder::new()?,
             pcm: vec![0.0; MAX_DECODED],
             compressed: Vec::with_capacity(FRAME_SAMPLES),
-            device_buf: Vec::with_capacity(FRAME_SAMPLES * 4),
+            mix: Vec::with_capacity(MAX_DECODED * OUT_CHANNELS),
+            device_buf: Vec::with_capacity(FRAME_SAMPLES * OUT_CHANNELS * 4),
             callback_frames: 0,
         };
         Ok(Self {
@@ -305,6 +395,7 @@ impl Worker {
             epoch: Instant::now(),
             capture,
             playback,
+            share: None,
         })
     }
 
@@ -372,15 +463,48 @@ impl Worker {
     }
 
     fn receive(&mut self) {
-        while let Ok((pkt, at)) = self.incoming.try_recv() {
-            let arrival_ms = at.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0;
-            self.playback.jitter.push(pkt, arrival_ms);
+        while let Ok(msg) = self.incoming.try_recv() {
+            match msg {
+                Incoming::Voice(pkt, at) => {
+                    let arrival_ms = self.arrival_ms(at);
+                    self.playback.jitter.push(pkt, arrival_ms);
+                }
+                Incoming::Share(pkt, at) => {
+                    let arrival_ms = self.arrival_ms(at);
+                    if self.share.is_none() {
+                        match SharePlayback::new(at) {
+                            Ok(s) => self.share = Some(s),
+                            Err(e) => {
+                                tracing::warn!("shared audio playback: {e:#}");
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(share) = self.share.as_mut() {
+                        share.last_packet = at;
+                        share.jitter.push(pkt, arrival_ms);
+                    }
+                }
+                Incoming::ShareEnd => self.share = None,
+            }
         }
+        if self
+            .share
+            .as_ref()
+            .is_some_and(|s| s.last_packet.elapsed() > SHARE_IDLE)
+        {
+            self.share = None;
+        }
+    }
+
+    fn arrival_ms(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0
     }
 
     /// Keep the output ring holding a bit more than one device callback's worth.
     fn play(&mut self) {
         let pb = &mut self.playback;
+        let share = &mut self.share;
         let frame_dev = (pb.rate as usize / 50).max(1);
         // Slowly decaying max of recent callback sizes (the first WASAPI callback
         // fills the whole device buffer; later ones are one period).
@@ -394,7 +518,7 @@ impl Worker {
             cb + frame_dev / 4
         };
         for _ in 0..8 {
-            if pb.ring.occupied_len() >= want {
+            if pb.ring.occupied_len() / OUT_CHANNELS >= want {
                 break;
             }
             let compress = pb.jitter.should_compress();
@@ -417,25 +541,42 @@ impl Worker {
             };
             let mut frame: &mut [f32] = &mut pb.pcm[..n];
             if compress && n == FRAME_SAMPLES {
-                time_compress(frame, COMPRESSED_FRAME, &mut pb.compressed);
+                time_compress(frame, 1, COMPRESSED_FRAME, &mut pb.compressed);
                 frame = &mut pb.compressed[..];
             }
             let volume = self.shared.volume.load();
-            for s in frame.iter_mut() {
-                *s = (*s * volume).clamp(-1.0, 1.0);
+            pb.mix.clear();
+            for &s in frame.iter() {
+                let v = s * volume;
+                pb.mix.extend_from_slice(&[v, v]);
             }
-            update_level(&self.shared.output_level, peak(frame));
+            if let Some(sh) = share.as_mut() {
+                sh.fill(frame.len());
+                let gain = volume * self.shared.share_volume.load();
+                let take = frame.len() * OUT_CHANNELS;
+                for (m, s) in pb.mix.iter_mut().zip(sh.queued.drain(..take)) {
+                    *m += s * gain;
+                }
+            }
+            for s in pb.mix.iter_mut() {
+                *s = s.clamp(-1.0, 1.0);
+            }
+            update_level(&self.shared.output_level, peak(&pb.mix));
 
             pb.device_buf.clear();
-            pb.resampler.process(frame, &mut pb.device_buf);
-            pb.ring.push_slice(&pb.device_buf);
+            pb.resampler.process(&pb.mix, &mut pb.device_buf);
+            // Whole frames only, so a full ring can never swap left and right.
+            let room = pb.ring.vacant_len() / OUT_CHANNELS * OUT_CHANNELS;
+            let len = pb.device_buf.len().min(room);
+            pb.ring.push_slice(&pb.device_buf[..len]);
         }
     }
 
     fn publish_stats(&self) {
         let pb = &self.playback;
         let stats = pb.jitter.stats();
-        let ring_ms = (pb.ring.occupied_len() as u64 * 1000 / u64::from(pb.rate.max(1))) as u32;
+        let ring_frames = (pb.ring.occupied_len() / OUT_CHANNELS) as u64;
+        let ring_ms = (ring_frames * 1000 / u64::from(pb.rate.max(1))) as u32;
         self.shared
             .jitter_ms
             .store(pb.jitter.buffered_ms() + ring_ms, Ordering::Relaxed);

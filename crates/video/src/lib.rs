@@ -40,6 +40,21 @@ pub struct CaptureSource {
     pub kind: SourceKind,
 }
 
+impl CaptureSource {
+    /// The OS process that owns a window source (for capturing that window's sound),
+    /// or `None` for monitors and windows that are gone. For UWP apps this is the app
+    /// hosted in the frame, not `ApplicationFrameHost`.
+    pub fn process_id(&self) -> Option<u32> {
+        match self.kind {
+            SourceKind::Monitor => None,
+            #[cfg(windows)]
+            SourceKind::Window => capture::window_process_id(self.id),
+            #[cfg(not(windows))]
+            SourceKind::Window => None,
+        }
+    }
+}
+
 /// Monitors and visible top-level windows that can be shared.
 pub fn list_sources() -> Result<Vec<CaptureSource>> {
     #[cfg(windows)]

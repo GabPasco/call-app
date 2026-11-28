@@ -74,6 +74,10 @@ pub struct Config {
     pub only_contacts_can_call: bool,
     pub share_max_resolution: ShareResolution,
     pub share_fps: u32,
+    /// Send the sound of the shared window or screen along with it.
+    pub share_audio: bool,
+    /// Gain of the sound the peer shares, 0.0 to 2.0 (on top of `output_volume`).
+    pub share_volume: f32,
     /// Use still visuals instead of ripples and transitions.
     pub reduce_motion: bool,
     /// Download and install new versions in the background.
@@ -93,6 +97,8 @@ impl Default for Config {
             only_contacts_can_call: false,
             share_max_resolution: ShareResolution::default(),
             share_fps: 30,
+            share_audio: true,
+            share_volume: 1.0,
             reduce_motion: false,
             auto_update: true,
         }
@@ -115,6 +121,10 @@ impl Config {
             self.output_volume = 1.0;
         }
         self.output_volume = self.output_volume.clamp(0.0, 2.0);
+        if !self.share_volume.is_finite() {
+            self.share_volume = 1.0;
+        }
+        self.share_volume = self.share_volume.clamp(0.0, 2.0);
         self.share_fps = self.share_fps.clamp(1, 60);
         self.display_name = self.display_name.trim().to_string();
         if self.display_name.is_empty() {

@@ -1,6 +1,7 @@
 //! Media for one connected call: an audio thread (owns the `AudioEngine`, drains
-//! incoming audio) and a video thread (owns the `ScreenSharer`, `VideoReceiver`
-//! and `BitrateController`, drains incoming video, polls link stats).
+//! incoming voice and shared audio) and a video thread (owns the `ScreenSharer`, the
+//! share's `ShareAudioCapture`, `VideoReceiver` and `BitrateController`, drains
+//! incoming video, polls link stats).
 //!
 //! The pipeline objects are created *inside* their threads, so they never need to
 //! be `Send`/`Sync`, and a crash in one pipeline is caught and reported without
@@ -12,24 +13,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use call_audio::{AudioConfig, AudioEngine};
+use call_audio::{AudioConfig, AudioEngine, ShareAudioCapture, ShareAudioTarget};
 use call_net::{Call, ConnStats, Control};
-use call_video::{BitrateController, CaptureSource, ScreenSharer, ShareSettings, VideoReceiver};
+use call_video::{
+    BitrateController, CaptureSource, ScreenSharer, ShareSettings, SourceKind, VideoReceiver,
+};
 use crossbeam_channel::{Receiver, Sender, never, select, tick, unbounded};
 
-use super::logic::{kbps, link_sample, loss_pct};
+use super::logic::{kbps, link_sample, loss_pct, video_kbps};
 use super::{NoticeKind, Shared};
 
 pub enum AudioCmd {
     SetMuted(bool),
     SetDenoise(bool),
     SetVolume(f32),
+    SetShareVolume(f32),
+    /// The peer's share started or stopped: drop the playback state of its sound.
+    EndShareAudio,
     Restart(AudioConfig),
     Stop,
 }
 
+/// What to share and how.
+#[derive(Debug, Clone)]
+pub struct ShareRequest {
+    pub source: CaptureSource,
+    pub settings: ShareSettings,
+    /// Also send the sound of the window (its process) or screen (everything but us).
+    pub audio: bool,
+}
+
 pub enum VideoCmd {
-    StartShare(CaptureSource, ShareSettings),
+    StartShare(ShareRequest),
     StopShare,
     RequestKeyframe,
     ResetReceiver,
@@ -41,9 +56,10 @@ pub struct MediaParams {
     pub shared: Shared,
     pub audio: AudioConfig,
     pub volume: f32,
+    pub share_volume: f32,
     pub muted: bool,
     /// Start sharing right away (resuming a share after a reconnect).
-    pub share: Option<(CaptureSource, ShareSettings)>,
+    pub share: Option<ShareRequest>,
 }
 
 /// Handle to the media threads of one call.
@@ -56,18 +72,23 @@ impl Media {
     pub fn start(p: MediaParams) -> Media {
         let (audio_tx, audio_rx) = unbounded();
         let (video_tx, video_rx) = unbounded();
-        if let Some((src, settings)) = p.share {
-            let _ = video_tx.send(VideoCmd::StartShare(src, settings));
+        if let Some(req) = p.share {
+            let _ = video_tx.send(VideoCmd::StartShare(req));
         }
 
         {
             let (call, shared) = (p.call.clone(), p.shared.clone());
-            let (cfg, volume, muted) = (p.audio, p.volume, p.muted);
+            let levels = Levels {
+                volume: p.volume,
+                share_volume: p.share_volume,
+                muted: p.muted,
+            };
+            let cfg = p.audio;
             spawn_guarded(
                 "audio",
                 shared.clone(),
                 "The audio pipeline crashed",
-                move || audio_thread(call, shared, cfg, volume, muted, audio_rx),
+                move || audio_thread(call, shared, cfg, levels, audio_rx),
             );
         }
         {
@@ -116,6 +137,7 @@ fn spawn_guarded(
                 shared.update_call(|c| {
                     c.share_starting = false;
                     c.sharing = None;
+                    c.sharing_audio = false;
                 });
                 shared.notify(NoticeKind::Error, crash_msg);
             }
@@ -127,19 +149,22 @@ fn spawn_guarded(
 
 // ---------------------------------------------------------------- audio
 
-fn start_engine(
-    call: &Call,
-    shared: &Shared,
-    cfg: AudioConfig,
+/// Live playback and mute settings, re-applied when the engine restarts.
+#[derive(Debug, Clone, Copy)]
+struct Levels {
     volume: f32,
+    share_volume: f32,
     muted: bool,
-) -> Option<AudioEngine> {
+}
+
+fn start_engine(call: &Call, shared: &Shared, cfg: AudioConfig, l: Levels) -> Option<AudioEngine> {
     let net = call.clone();
     let on_packet = Box::new(move |pkt| net.send_audio(&pkt));
     match AudioEngine::start(cfg, on_packet) {
         Ok(engine) => {
-            engine.set_muted(muted);
-            engine.set_output_volume(volume);
+            engine.set_muted(l.muted);
+            engine.set_output_volume(l.volume);
+            engine.set_share_volume(l.share_volume);
             shared.update_call(|c| c.audio_error = None);
             Some(engine)
         }
@@ -160,37 +185,45 @@ fn audio_thread(
     call: Call,
     shared: Shared,
     cfg: AudioConfig,
-    volume: f32,
-    mut muted: bool,
+    mut levels: Levels,
     cmds: Receiver<AudioCmd>,
 ) {
-    let mut engine = start_engine(&call, &shared, cfg, volume, muted);
-    let mut volume = volume;
-    let incoming = call.audio_rx();
-    let mut incoming_open = true;
+    let mut engine = start_engine(&call, &shared, cfg, levels);
+    let (voice_in, share_in) = (call.audio_rx(), call.share_audio_rx());
+    let (mut voice_open, mut share_open) = (true, true);
     let closed: Receiver<call_net::AudioPacket> = never();
     let ticker = tick(Duration::from_millis(50));
 
     loop {
-        let src = if incoming_open { &incoming } else { &closed };
+        let voice = if voice_open { &voice_in } else { &closed };
+        let share = if share_open { &share_in } else { &closed };
         select! {
-            recv(src) -> pkt => match pkt {
+            recv(voice) -> pkt => match pkt {
                 Ok(pkt) => if let Some(e) = &engine { e.push_incoming(pkt) },
-                Err(_) => incoming_open = false,
+                Err(_) => voice_open = false,
+            },
+            recv(share) -> pkt => match pkt {
+                Ok(pkt) => if let Some(e) = &engine { e.push_share_audio(pkt) },
+                Err(_) => share_open = false,
             },
             recv(cmds) -> cmd => match cmd {
                 Ok(AudioCmd::SetMuted(m)) => {
-                    muted = m;
+                    levels.muted = m;
                     if let Some(e) = &engine { e.set_muted(m) }
                 }
                 Ok(AudioCmd::SetDenoise(on)) => if let Some(e) = &engine { e.set_denoise(on) },
                 Ok(AudioCmd::SetVolume(v)) => {
-                    volume = v;
+                    levels.volume = v;
                     if let Some(e) = &engine { e.set_output_volume(v) }
                 }
+                Ok(AudioCmd::SetShareVolume(v)) => {
+                    levels.share_volume = v;
+                    if let Some(e) = &engine { e.set_share_volume(v) }
+                }
+                Ok(AudioCmd::EndShareAudio) => if let Some(e) = &engine { e.end_share_audio() },
                 Ok(AudioCmd::Restart(cfg)) => {
                     drop(engine.take());
-                    engine = start_engine(&call, &shared, cfg, volume, muted);
+                    engine = start_engine(&call, &shared, cfg, levels);
                 }
                 Ok(AudioCmd::Stop) | Err(_) => break,
             },
@@ -225,16 +258,69 @@ struct Counters {
 
 struct ActiveShare {
     sharer: ScreenSharer,
+    /// Estimates the whole link budget; the video gets it minus the audio's part.
     bitrate: BitrateController,
+    /// Capture of the shared sound, if requested and available.
+    audio: Option<ShareAudioCapture>,
+}
+
+impl ActiveShare {
+    fn stop(mut self) {
+        self.sharer.stop();
+        if let Some(mut a) = self.audio.take() {
+            a.stop();
+        }
+    }
+}
+
+/// Start capturing the sound of `src`; on failure the share goes on without it.
+fn start_share_audio(
+    call: &Call,
+    shared: &Shared,
+    src: &CaptureSource,
+) -> Option<ShareAudioCapture> {
+    let target = match src.kind {
+        // A whole screen: everything that plays, except the call itself (the peer's
+        // voice would echo back to them).
+        SourceKind::Monitor => ShareAudioTarget::AllExcept(std::process::id()),
+        SourceKind::Window => match src.process_id() {
+            Some(pid) => ShareAudioTarget::Process(pid),
+            None => {
+                tracing::warn!("no process found for window {}", src.name);
+                shared.notify(
+                    NoticeKind::Info,
+                    format!(
+                        "Sharing {} without sound: its app couldn't be found.",
+                        src.name
+                    ),
+                );
+                return None;
+            }
+        },
+    };
+    let net = call.clone();
+    let on_packet = Box::new(move |pkt: call_net::AudioPacket| net.send_share_audio(&pkt));
+    match ShareAudioCapture::start(target, on_packet) {
+        Ok(capture) => Some(capture),
+        Err(e) => {
+            tracing::warn!("could not capture shared audio: {e:#}");
+            shared.notify_detail(
+                NoticeKind::Info,
+                "Sharing without sound: capturing an app's sound needs Windows 11.",
+                Some(format!("{e:#}")),
+            );
+            None
+        }
+    }
 }
 
 fn start_share(
     call: &Call,
     shared: &Shared,
     counters: &Arc<Counters>,
-    src: &CaptureSource,
-    settings: ShareSettings,
+    req: &ShareRequest,
 ) -> Option<ActiveShare> {
+    let src = &req.source;
     let net = call.clone();
     let c = counters.clone();
     let on_frame = Box::new(move |frame: call_net::EncodedFrame| {
@@ -243,34 +329,52 @@ fn start_share(
         c.sent_frames.fetch_add(1, Ordering::Relaxed);
         net.send_video(frame);
     });
-    match ScreenSharer::start(src, settings, on_frame) {
+    let audio = if req.audio {
+        start_share_audio(call, shared, src)
+    } else {
+        None
+    };
+    let with_audio = audio.is_some();
+    let video_settings = ShareSettings {
+        bitrate_kbps: video_kbps(req.settings.bitrate_kbps, with_audio),
+        ..req.settings
+    };
+    match ScreenSharer::start(src, video_settings, on_frame) {
         Ok(sharer) => {
             let (width, height) = sharer.resolution();
             if let Err(e) = call.send_control(Control::ScreenShareStarted {
                 width,
                 height,
-                fps: settings.fps,
+                fps: req.settings.fps,
+                audio: with_audio,
             }) {
                 tracing::warn!("could not announce screen share: {e:#}");
             }
             // Frames encoded before the peer saw the announcement may be discarded
             // by its receiver reset; a fresh keyframe gets it going immediately.
             sharer.request_keyframe();
-            tracing::info!("sharing {} at {width}x{height}", src.name);
+            tracing::info!(
+                "sharing {} at {width}x{height} (audio: {with_audio})",
+                src.name
+            );
             let name = src.name.clone();
             shared.update_call(|c| {
                 c.share_starting = false;
                 c.sharing = Some(name);
+                c.sharing_audio = with_audio;
             });
             Some(ActiveShare {
                 sharer,
-                bitrate: BitrateController::new(settings),
+                bitrate: BitrateController::new(req.settings),
+                audio,
             })
         }
         Err(e) => {
+            // `audio` (if any) stops as it drops.
             shared.update_call(|c| {
                 c.share_starting = false;
                 c.sharing = None;
+                c.sharing_audio = false;
             });
             shared.notify_detail(
                 NoticeKind::Error,
@@ -323,19 +427,20 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
                 Err(_) => incoming_open = false,
             },
             recv(cmds) -> cmd => match cmd {
-                Ok(VideoCmd::StartShare(src, settings)) => {
-                    if let Some(mut old) = share.take() {
-                        old.sharer.stop();
+                Ok(VideoCmd::StartShare(req)) => {
+                    if let Some(old) = share.take() {
+                        old.stop();
                     }
-                    share = start_share(&call, &shared, &counters, &src, settings);
+                    share = start_share(&call, &shared, &counters, &req);
                 }
                 Ok(VideoCmd::StopShare) => {
-                    if let Some(mut old) = share.take() {
-                        old.sharer.stop();
+                    if let Some(old) = share.take() {
+                        old.stop();
                         let _ = call.send_control(Control::ScreenShareStopped);
                     }
                     shared.update_call(|c| {
                         c.sharing = None;
+                        c.sharing_audio = false;
                         c.share_starting = false;
                     });
                 }
@@ -369,14 +474,16 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
 
                 let mut targets = (0, 0);
                 if let Some(s) = share.as_mut() {
+                    let with_audio = s.audio.is_some();
                     if prev_stats.is_some()
                         && let Some((kbps, fps)) = s.bitrate.update(sample)
                     {
-                        tracing::debug!("video target {kbps} kbps @ {fps} fps");
-                        s.sharer.set_bitrate_kbps(kbps);
+                        let video = video_kbps(kbps, with_audio);
+                        tracing::debug!("link target {kbps} kbps, video {video} kbps @ {fps} fps");
+                        s.sharer.set_bitrate_kbps(video);
                         s.sharer.set_fps(fps);
                     }
-                    targets = (s.bitrate.bitrate_kbps(), s.bitrate.fps());
+                    targets = (video_kbps(s.bitrate.bitrate_kbps(), with_audio), s.bitrate.fps());
                 }
 
                 if let Some(c) = shared.state().call.as_mut() {
@@ -398,8 +505,8 @@ fn video_thread(call: Call, shared: Shared, cmds: Receiver<VideoCmd>) {
             },
         }
     }
-    if let Some(mut s) = share.take() {
-        s.sharer.stop();
+    if let Some(s) = share.take() {
+        s.stop();
     }
     drop(receiver);
     tracing::debug!("video thread stopped");

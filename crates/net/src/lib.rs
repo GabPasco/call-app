@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-pub use call_proto::{AudioPacket, Control, EncodedFrame};
+pub use call_proto::{AudioPacket, AudioStream, Control, EncodedFrame};
 use crossbeam_channel::Receiver;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
@@ -316,6 +316,7 @@ struct CallInner {
     video_tx: mpsc::UnboundedSender<EncodedFrame>,
     events_rx: Receiver<NetEvent>,
     audio_rx: Receiver<AudioPacket>,
+    share_audio_rx: Receiver<AudioPacket>,
     video_rx: Receiver<EncodedFrame>,
 }
 
@@ -344,13 +345,14 @@ impl Call {
 
         let (events_tx, events_rx) = crossbeam_channel::unbounded();
         let (audio_tx, audio_rx) = crossbeam_channel::bounded(AUDIO_CHANNEL_CAP);
+        let (share_audio_tx, share_audio_rx) = crossbeam_channel::bounded(AUDIO_CHANNEL_CAP);
         let (video_in_tx, video_rx) = crossbeam_channel::bounded(VIDEO_CHANNEL_CAP);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (video_tx, video_out_rx) = mpsc::unbounded_channel();
 
         handle.spawn(tasks::control_reader(conn.clone(), control_recv, events_tx, shared.clone()));
         handle.spawn(tasks::control_writer(conn.clone(), control_send, control_rx, shared.clone()));
-        handle.spawn(tasks::audio_receiver(conn.clone(), audio_tx));
+        handle.spawn(tasks::audio_receiver(conn.clone(), audio_tx, share_audio_tx));
         handle.spawn(tasks::video_receiver(conn.clone(), video_in_tx));
         handle.spawn(tasks::video_sender(conn.clone(), video_out_rx, shared.clone()));
 
@@ -363,6 +365,7 @@ impl Call {
                 video_tx,
                 events_rx,
                 audio_rx,
+                share_audio_rx,
                 video_rx,
             }),
         }
@@ -420,8 +423,18 @@ impl Call {
     /// Send one audio packet as a QUIC datagram. Never blocks; if the datagram
     /// can't be sent it is dropped (audio must not be retransmitted).
     pub fn send_audio(&self, pkt: &AudioPacket) {
+        self.send_audio_datagram(pkt, AudioStream::Voice);
+    }
+
+    /// Send one packet of screen-share audio as a QUIC datagram. Same semantics as
+    /// [`Call::send_audio`]; the peer receives it on [`Call::share_audio_rx`].
+    pub fn send_share_audio(&self, pkt: &AudioPacket) {
+        self.send_audio_datagram(pkt, AudioStream::Share);
+    }
+
+    fn send_audio_datagram(&self, pkt: &AudioPacket, stream: AudioStream) {
         let conn = &self.inner.conn;
-        let bytes = pkt.to_bytes();
+        let bytes = pkt.to_datagram(stream);
         match conn.max_datagram_size() {
             Some(max) if bytes.len() <= max => {}
             Some(max) => {
@@ -438,6 +451,11 @@ impl Call {
     /// Incoming audio packets.
     pub fn audio_rx(&self) -> Receiver<AudioPacket> {
         self.inner.audio_rx.clone()
+    }
+
+    /// Incoming screen-share audio packets (see [`Call::send_share_audio`]).
+    pub fn share_audio_rx(&self) -> Receiver<AudioPacket> {
+        self.inner.share_audio_rx.clone()
     }
 
     /// Send one encoded video frame on its own unidirectional stream. Never blocks.

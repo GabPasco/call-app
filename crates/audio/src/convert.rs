@@ -21,20 +21,24 @@ where
     }
 }
 
-/// Fill interleaved `out` from a mono source. Mono and stereo devices get the
-/// sample on every channel; on surround layouts only front left/right are used.
-pub fn upmix<T>(out: &mut [T], channels: usize, mut source: impl FnMut() -> f32)
+/// Fill interleaved `out` from a stereo source. Mono devices get the average of
+/// both sides; on surround layouts only front left/right are used.
+pub fn upmix<T>(out: &mut [T], channels: usize, mut source: impl FnMut() -> (f32, f32))
 where
     T: Sample + FromSample<f32>,
 {
     let channels = channels.max(1);
     for frame in out.chunks_exact_mut(channels) {
-        let v = T::from_sample(source());
+        let (l, r) = source();
+        if channels == 1 {
+            frame[0] = T::from_sample((l + r) * 0.5);
+            continue;
+        }
         for (i, o) in frame.iter_mut().enumerate() {
-            *o = if channels <= 2 || i < 2 {
-                v
-            } else {
-                T::EQUILIBRIUM
+            *o = match i {
+                0 => T::from_sample(l),
+                1 => T::from_sample(r),
+                _ => T::EQUILIBRIUM,
             };
         }
     }
@@ -45,25 +49,32 @@ pub fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0f32, |m, s| m.max(s.abs())).min(1.0)
 }
 
-/// Shorten (time-compress) a block to `out_len` samples by linear interpolation.
-/// Used to drain excess playout delay a little at a time.
-pub fn time_compress(input: &[f32], out_len: usize, out: &mut Vec<f32>) {
+/// Shorten (time-compress) an interleaved block to `out_frames` frames by linear
+/// interpolation. Used to drain excess playout delay a little at a time.
+pub fn time_compress(input: &[f32], channels: usize, out_frames: usize, out: &mut Vec<f32>) {
     out.clear();
-    if input.is_empty() || out_len == 0 {
+    let ch = channels.max(1);
+    let in_frames = input.len() / ch;
+    if in_frames == 0 || out_frames == 0 {
         return;
     }
-    if out_len == 1 || input.len() == 1 {
-        out.resize(out_len, input[0]);
+    if out_frames == 1 || in_frames == 1 {
+        for _ in 0..out_frames {
+            out.extend_from_slice(&input[..ch]);
+        }
         return;
     }
-    let step = (input.len() - 1) as f64 / (out_len - 1) as f64;
-    for i in 0..out_len {
+    let step = (in_frames - 1) as f64 / (out_frames - 1) as f64;
+    for i in 0..out_frames {
         let pos = i as f64 * step;
         let idx = pos.floor() as usize;
         let frac = (pos - idx as f64) as f32;
-        let a = input[idx];
-        let b = input[(idx + 1).min(input.len() - 1)];
-        out.push(a + (b - a) * frac);
+        let next = (idx + 1).min(in_frames - 1);
+        for c in 0..ch {
+            let a = input[idx * ch + c];
+            let b = input[next * ch + c];
+            out.push(a + (b - a) * frac);
+        }
     }
 }
 
@@ -124,21 +135,22 @@ mod tests {
     #[test]
     fn upmix_channels_and_formats() {
         let mut out = [0.0f32; 6];
-        let mut src = [0.25f32, -0.5, 1.0].into_iter();
+        let mut src = [(0.25f32, 0.25), (-0.5, 0.5), (1.0, 0.0)].into_iter();
         upmix(&mut out, 2, || src.next().unwrap());
-        assert_eq!(out, [0.25, 0.25, -0.5, -0.5, 1.0, 1.0]);
+        assert_eq!(out, [0.25, 0.25, -0.5, 0.5, 1.0, 0.0]);
 
-        // 5.1: only front L/R carry the voice.
+        // 5.1: only front L/R carry sound.
         let mut out = [1.0f32; 6];
-        upmix(&mut out, 6, || 0.5);
-        assert_eq!(out, [0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        upmix(&mut out, 6, || (0.5, -0.5));
+        assert_eq!(out, [0.5, -0.5, 0.0, 0.0, 0.0, 0.0]);
 
+        // Mono devices get the average of both sides.
         let mut out = [0u16; 2];
-        upmix(&mut out, 1, || 0.0);
+        upmix(&mut out, 1, || (0.5, -0.5));
         assert_eq!(out, [32768, 32768]);
 
         let mut out = [0i16; 1];
-        upmix(&mut out, 1, || 1.0);
+        upmix(&mut out, 1, || (1.0, 1.0));
         assert_eq!(out[0], i16::MAX);
     }
 
@@ -146,11 +158,23 @@ mod tests {
     fn time_compress_keeps_shape() {
         let input: Vec<f32> = (0..960).map(|i| i as f32).collect();
         let mut out = Vec::new();
-        time_compress(&input, 912, &mut out);
+        time_compress(&input, 1, 912, &mut out);
         assert_eq!(out.len(), 912);
         assert_eq!(out[0], 0.0);
         assert!((out[911] - 959.0).abs() < 1e-3);
         assert!(out.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn time_compress_stereo_keeps_channels_apart() {
+        let input: Vec<f32> = (0..960).flat_map(|i| [i as f32, -1.0]).collect();
+        let mut out = Vec::new();
+        time_compress(&input, 2, 912, &mut out);
+        assert_eq!(out.len(), 912 * 2);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        assert!((left[911] - 959.0).abs() < 1e-3);
+        assert!(left.windows(2).all(|w| w[1] > w[0]));
+        assert!(out[1..].iter().step_by(2).all(|&r| r == -1.0));
     }
 
     #[test]

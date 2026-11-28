@@ -1,8 +1,9 @@
 //! cpal device discovery, config selection and stream construction.
 //!
-//! Streams move mono f32 samples at the device rate through lock-free SPSC
-//! ring buffers. Callbacks only convert samples, push/pop the ring and wake the
-//! worker thread: no allocation, locks or blocking.
+//! Streams move f32 samples at the device rate through lock-free SPSC ring
+//! buffers: mono from the microphone, interleaved stereo to the speaker. Callbacks
+//! only convert samples, push/pop the ring and wake the worker thread: no
+//! allocation, locks or blocking.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -20,8 +21,10 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::convert::{downmix, upmix};
 
-/// Ring capacity, in seconds of device-rate mono audio.
+/// Ring capacity, in seconds of device-rate audio.
 const RING_SECONDS: f32 = 0.5;
+/// Channels in the output ring (interleaved).
+const OUT_RING_CHANNELS: usize = 2;
 
 /// Handle to wake the worker from callbacks. Set once the worker is spawned.
 pub type Waker = Arc<OnceLock<Thread>>;
@@ -179,8 +182,8 @@ macro_rules! dispatch_format {
     };
 }
 
-fn ring_capacity(rate: u32) -> usize {
-    ((rate as f32 * RING_SECONDS) as usize).max(4096)
+fn ring_capacity(rate: u32, channels: usize) -> usize {
+    ((rate as f32 * RING_SECONDS) as usize).max(4096) * channels
 }
 
 /// Stream configs to try, most preferred first: a ~10 ms device buffer when the
@@ -210,7 +213,7 @@ pub fn open_input(
         choose_config(&device, true).with_context(|| format!("input device {name:?}"))?;
     let mut last_err = None;
     for config in candidate_configs(&supported) {
-        let (prod, cons) = HeapRb::<f32>::new(ring_capacity(config.sample_rate)).split();
+        let (prod, cons) = HeapRb::<f32>::new(ring_capacity(config.sample_rate, 1)).split();
         let built = (|| {
             dispatch_format!(
                 supported.sample_format(),
@@ -257,7 +260,8 @@ pub fn open_output(
         choose_config(&device, false).with_context(|| format!("output device {name:?}"))?;
     let mut last_err = None;
     for config in candidate_configs(&supported) {
-        let (prod, cons) = HeapRb::<f32>::new(ring_capacity(config.sample_rate)).split();
+        let capacity = ring_capacity(config.sample_rate, OUT_RING_CHANNELS);
+        let (prod, cons) = HeapRb::<f32>::new(capacity).split();
         let built = (|| {
             dispatch_format!(
                 supported.sample_format(),
@@ -334,8 +338,11 @@ where
         *config,
         move |data: &mut [T], _| {
             callback_frames.store(data.len() / channels.max(1), Ordering::Relaxed);
-            // Silence on underflow.
-            upmix(data, channels, || cons.try_pop().unwrap_or(0.0));
+            // Silence on underflow. The worker only pushes whole stereo frames.
+            upmix(data, channels, || {
+                let l = cons.try_pop().unwrap_or(0.0);
+                (l, cons.try_pop().unwrap_or(l))
+            });
             wake(&waker);
         },
         |e| tracing::warn!("audio output stream error: {e}"),

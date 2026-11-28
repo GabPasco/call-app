@@ -19,7 +19,7 @@ use super::logic::{
     Activity, CloseAction, HELLO_TIMEOUT, IncomingCtx, IncomingDecision, RECONNECT_WINDOW,
     RING_TIMEOUT, decide_incoming, on_close, short_id,
 };
-use super::media::{AudioCmd, Media, MediaParams, VideoCmd};
+use super::media::{AudioCmd, Media, MediaParams, ShareRequest, VideoCmd};
 use super::{CallInfo, Command, NoticeKind, Phase, Shared};
 
 /// Time given to a final control message (Bye / Decline) to reach the peer before closing.
@@ -433,10 +433,10 @@ impl Controller {
             }
             Command::StartShare(src) => {
                 if let Session::Active { media, .. } = &self.session {
-                    let settings = self.shared.config().share_settings();
-                    self.last_share = Some(src.clone());
+                    let req = self.share_request(src.clone());
+                    self.last_share = Some(src);
                     self.shared.update_call(|c| c.share_starting = true);
-                    media.video(VideoCmd::StartShare(src, settings));
+                    media.video(VideoCmd::StartShare(req));
                 }
             }
             Command::StopShare => {
@@ -447,12 +447,13 @@ impl Controller {
             }
             Command::ApplyAudioSettings => {
                 if let Session::Active { media, .. } = &self.session {
-                    let (denoise, volume) = {
+                    let (denoise, volume, share_volume) = {
                         let c = self.shared.config();
-                        (c.denoise, c.output_volume)
+                        (c.denoise, c.output_volume, c.share_volume)
                     };
                     media.audio(AudioCmd::SetDenoise(denoise));
                     media.audio(AudioCmd::SetVolume(volume));
+                    media.audio(AudioCmd::SetShareVolume(share_volume));
                 }
             }
             Command::RestartAudio => {
@@ -598,17 +599,18 @@ impl Controller {
         if self.muted {
             self.send(&call, Control::Muted(true));
         }
-        let (audio, volume, share_settings) = {
+        let (audio, volume, share_volume) = {
             let c = self.shared.config();
-            (c.audio_config(), c.output_volume, c.share_settings())
+            (c.audio_config(), c.output_volume, c.share_volume)
         };
-        let share = self.last_share.clone().map(|s| (s, share_settings));
+        let share = self.last_share.clone().map(|s| self.share_request(s));
         let resuming_share = share.is_some();
         let media = Media::start(MediaParams {
             call: call.clone(),
             shared: self.shared.clone(),
             audio,
             volume,
+            share_volume,
             muted: self.muted,
             share,
         });
@@ -903,6 +905,16 @@ impl Controller {
         }
     }
 
+    /// Sharing `source` with the configured settings.
+    fn share_request(&self, source: CaptureSource) -> ShareRequest {
+        let c = self.shared.config();
+        ShareRequest {
+            source,
+            settings: c.share_settings(),
+            audio: c.share_audio,
+        }
+    }
+
     /// Reset per-connection call info before resuming on a new connection.
     fn prepare_resume(&self) {
         self.shared.frame.clear();
@@ -910,6 +922,7 @@ impl Controller {
             c.peer_muted = false;
             c.remote_share = None;
             c.sharing = None;
+            c.sharing_audio = false;
             c.stats = Default::default();
         });
     }
@@ -984,14 +997,25 @@ impl Controller {
         };
         match ev {
             NetEvent::Control(msg) => match msg {
-                Control::ScreenShareStarted { width, height, .. } => {
-                    tracing::info!("{} started sharing ({width}x{height})", peer.name);
+                Control::ScreenShareStarted {
+                    width,
+                    height,
+                    audio,
+                    ..
+                } => {
+                    tracing::info!(
+                        "{} started sharing ({width}x{height}, audio: {audio})",
+                        peer.name
+                    );
                     media.video(VideoCmd::ResetReceiver);
+                    // A new share is a new audio stream: drop the old one's playback.
+                    media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
                     self.shared
                         .update_call(|c| c.remote_share = Some((width, height)));
                 }
                 Control::ScreenShareStopped => {
+                    media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
                     self.shared.update_call(|c| c.remote_share = None);
                 }

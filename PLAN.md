@@ -67,8 +67,8 @@ Getting two home computers to reach each other through routers (NAT traversal) i
 ┌──────────────────────────── Peer A ────────────────────────────┐
 │                                                                 │
 │  Mic ─cpal─▶ resample ─▶ denoise ─▶ Opus enc ─┐                 │
-│                                               ├─▶ QUIC datagrams ──┐
-│  Speaker ◀─cpal─ mix ◀─ Opus dec ◀─ jitter buf ◀─ (audio)          │
+│  App sound ─loopback─▶ stereo Opus enc ───────┼─▶ QUIC datagrams ──┐
+│  Speaker ◀─cpal─ mix ◀─ Opus dec ◀─ jitter buf ◀─ (voice + share)  │
 │                                                                 │  │
 │  Screen ─capture─▶ BGRA→I420 ─▶ H.264 enc ─▶ QUIC uni stream/frame ─┤  iroh
 │  egui texture ◀─ I420→RGBA ◀─ H.264 dec ◀─ (video)                │  (direct or
@@ -80,7 +80,8 @@ Getting two home computers to reach each other through routers (NAT traversal) i
 
 ### Threading model
 - **cpal callbacks** run on real-time audio threads. They only push and pull samples through lock-free ring buffers (`ringbuf` crate): no allocation, no locks, no async.
-- **Audio worker thread** handles encode/decode, the jitter buffer and denoising.
+- **Audio worker thread** handles encode/decode, the jitter buffers (voice and shared audio) and denoising.
+- **Shared-audio capture thread** (only while sharing with sound) drains the WASAPI process-loopback stream and encodes it.
 - **Video capture/encode thread**: encoding is CPU-heavy, so it stays off the tokio runtime.
 - **Video decode thread**
 - **tokio runtime** owns the iroh endpoint and all network I/O.
@@ -90,13 +91,13 @@ Communication between threads goes through `crossbeam-channel` / `tokio::sync::m
 
 ### Wire protocol (one QUIC connection per call)
 
-ALPN: `call-app/1`
+ALPN: `call-app/1`. Protocol version 2: `Hello` carries it, and peers with different versions decline each other's calls.
 
 1. **Control: one bidirectional stream**, length-prefixed `postcard` messages:
    ```rust
    enum Control {
        Hello { version: u16, display_name: String },
-       ScreenShareStarted { width: u32, height: u32, fps: u8 },
+       ScreenShareStarted { width: u32, height: u32, fps: u32, audio: bool },
        ScreenShareStopped,
        RequestKeyframe,
        Muted(bool),
@@ -104,9 +105,10 @@ ALPN: `call-app/1`
        Bye,
    }
    ```
-2. **Audio: unreliable QUIC datagrams**, each holding one Opus frame:
+2. **Audio: unreliable QUIC datagrams**, each holding one 20 ms Opus frame:
    `[kind: u8][seq: u16][timestamp: u32][opus bytes…]`
-   A lost audio packet should be skipped, never resent. Opus PLC hides the gaps.
+   `kind` 0x01 is voice (mono, 32 kbps). `kind` 0x02 is the sound of a screen share (stereo, 128 kbps, music mode), with its own sequence numbers and its own jitter buffer on the receiver, mixed with the voice. A lost audio packet should be skipped, never resent. Opus PLC hides the gaps.
+   Shared audio is captured with WASAPI process loopback (Windows 11). A window share captures its app's process tree; a monitor share captures everything except call-app. Loopback delivers nothing while the app is silent, so the sender pads silence to keep the stream continuous. Each `ScreenShareStarted` (and `ScreenShareStopped`) makes the receiver drop the previous share's audio state.
 3. **Video: one unidirectional QUIC stream per encoded frame**:
    `[frame_id: u32][timestamp: u32][is_keyframe: u8][h264 bytes…]`
    Each frame is reliable on its own, but frames don't block each other. If frame N is still in flight when a newer frame is ready and N is late (unacknowledged for longer than an RTT plus ~50 ms) or the link is backlogged (more unacknowledged video than the congestion window), the sender **resets** N's stream, so a slow link drops frames instead of building lag. Being unacknowledged alone isn't enough: at 60 fps every frame is still unacknowledged when the next one is ready once the RTT exceeds 17 ms. When the receiver detects a gap it decodes until it errors, then sends `RequestKeyframe`. This is the same idea as Media-over-QUIC.
@@ -122,7 +124,7 @@ ALPN: `call-app/1`
 - Every second, read the connection stats: RTT, lost packets, congestion window.
 - Video target starts at 2.5 Mbps. On loss or rising RTT, multiply it by 0.8. When the link is clean for 5 s, raise it by 10%. Keep it between 300 kbps and 6 Mbps.
 - Lower the fps (30 → 15 → 10) before lowering the resolution. For text on a screen, resolution matters more than fps.
-- Audio always has priority: it's tiny and sent as datagrams.
+- Audio always has priority: it's tiny and sent as datagrams. When a share sends sound, the video gets the target minus ~150 kbps for it (but never less than half the target).
 
 ---
 
@@ -197,7 +199,7 @@ Sizes: S = a weekend, M = 1–2 weeks of evenings, L = 2–4 weeks of evenings. 
 1. **What OS does your friend use?** If it's also Windows, we can use `windows-capture` and skip cross-platform work. If it's macOS or Linux, use `scap` and test there early.
 2. **Do you both use headphones?** If not, echo cancellation moves up in priority.
 3. **Is relying on n0's public relays OK**, or do you want to self-host from the start? (Self-hosting needs a small VPS.)
-4. **Should the shared screen include system audio** (for example, watching a video together)? It's possible with WASAPI loopback, but it adds work.
+4. ~~**Should the shared screen include system audio**?~~ Done: WASAPI process loopback, as a second datagram stream (see §4). "Share audio" is in the picker and in settings.
 5. **Is 1:1 enough**, or do you expect group calls soon? Group calls would push the decision toward WebRTC + SFU.
 
 ---

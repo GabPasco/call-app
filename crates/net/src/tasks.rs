@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use call_proto::{AudioPacket, Control, EncodedFrame, MAX_VIDEO_FRAME_LEN};
+use call_proto::{AudioPacket, AudioStream, Control, EncodedFrame, MAX_VIDEO_FRAME_LEN};
 use crossbeam_channel::Sender;
 use iroh::endpoint::{
     Connection, ConnectionError, ReadError, ReadExactError, ReadToEndError, RecvStream, SendStream,
@@ -165,8 +165,12 @@ pub(crate) async fn control_writer(
     trace!("control writer done");
 }
 
-/// Delivers incoming audio datagrams.
-pub(crate) async fn audio_receiver(conn: Connection, tx: Sender<AudioPacket>) {
+/// Delivers incoming audio datagrams, voice and shared audio to their own channels.
+pub(crate) async fn audio_receiver(
+    conn: Connection,
+    voice_tx: Sender<AudioPacket>,
+    share_tx: Sender<AudioPacket>,
+) {
     loop {
         let datagram = match conn.read_datagram().await {
             Ok(d) => d,
@@ -175,10 +179,14 @@ pub(crate) async fn audio_receiver(conn: Connection, tx: Sender<AudioPacket>) {
                 break;
             }
         };
-        match AudioPacket::from_bytes(&datagram) {
-            Ok(pkt) => {
+        match AudioPacket::parse_datagram(&datagram) {
+            Ok((stream, pkt)) => {
+                let tx = match stream {
+                    AudioStream::Voice => &voice_tx,
+                    AudioStream::Share => &share_tx,
+                };
                 if tx.try_send(pkt).is_err() {
-                    trace!("audio channel full, dropping packet");
+                    trace!("{stream:?} audio channel full, dropping packet");
                 }
             }
             Err(e) => debug!("bad audio datagram: {e}"),

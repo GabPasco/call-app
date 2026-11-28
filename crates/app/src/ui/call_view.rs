@@ -403,7 +403,12 @@ impl App {
                                 widgets::icon(ui, Icon::ShareScreen, 16.0, theme::RED_TEXT);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!("Sharing {src}")).color(theme::TEXT),
+                                        RichText::new(sharing_text(
+                                            "Sharing",
+                                            src,
+                                            info.sharing_audio,
+                                        ))
+                                        .color(theme::TEXT),
                                     )
                                     .truncate(),
                                 );
@@ -569,7 +574,7 @@ impl App {
                     widgets::icon(ui, Icon::ShareScreen, 18.0, Color32::WHITE);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("You're sharing {src}"))
+                            RichText::new(sharing_text("You're sharing", src, info.sharing_audio))
                                 .strong()
                                 .color(Color32::WHITE),
                         )
@@ -955,6 +960,10 @@ impl App {
                     let ctx = ui.ctx().clone();
                     self.refresh_sources(&ctx);
                 }
+                let mut audio = self.shared.config().share_audio;
+                if super::home::share_audio_checkbox(ui, &mut audio).changed() {
+                    self.shared.edit_config(|c| c.share_audio = audio);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let pick = self.picker_selected.clone();
                     let share = ui
@@ -989,6 +998,15 @@ impl App {
         if close {
             self.picker_open = false;
         }
+    }
+}
+
+/// "Sharing Firefox", or "Sharing Firefox with sound".
+fn sharing_text(prefix: &str, src: &str, audio: bool) -> String {
+    if audio {
+        format!("{prefix} {src} with sound")
+    } else {
+        format!("{prefix} {src}")
     }
 }
 

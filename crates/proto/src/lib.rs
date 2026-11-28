@@ -3,6 +3,7 @@
 //! One QUIC connection per call carries three kinds of traffic:
 //! * **Control**: one bidirectional stream of length-prefixed postcard [`Control`] messages.
 //! * **Audio**: unreliable QUIC datagrams, one [`AudioPacket`] (one Opus frame) each.
+//!   The first byte tells the [`AudioStream`]: the microphone, or the audio of a screen share.
 //! * **Video**: one unidirectional QUIC stream per [`EncodedFrame`]; stale frames are reset.
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,9 +12,9 @@ use serde::{Deserialize, Serialize};
 /// ALPN identifying this protocol on the iroh endpoint.
 pub const ALPN: &[u8] = b"call-app/1";
 /// Bumped on any incompatible wire change. Sent in [`Control::Hello`].
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Audio is always mono 48 kHz internally.
+/// All audio runs at 48 kHz: voice is mono, shared audio is stereo.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// 20 ms Opus frames.
 pub const FRAME_MS: u32 = 20;
@@ -33,8 +34,10 @@ pub enum Control {
     Hello { version: u16, display_name: String },
     /// The callee rejected the call (or the version is incompatible).
     Decline { reason: String },
-    /// The sender started sharing its screen at this encoded resolution.
-    ScreenShareStarted { width: u32, height: u32, fps: u32 },
+    /// The sender started sharing its screen at this encoded resolution. With `audio`,
+    /// the share's sound follows as [`AudioStream::Share`] datagrams (a new stream each
+    /// time, so the receiver should reset its shared-audio playback).
+    ScreenShareStarted { width: u32, height: u32, fps: u32, audio: bool },
     ScreenShareStopped,
     /// The receiver lost video frames and needs a keyframe to recover.
     RequestKeyframe,
@@ -70,10 +73,30 @@ impl Control {
 }
 
 const AUDIO_KIND: u8 = 0x01;
+const SHARE_AUDIO_KIND: u8 = 0x02;
 const AUDIO_HEADER_LEN: usize = 1 + 2 + 4;
 
+/// Which audio stream a datagram belongs to. Each has its own seq/timestamp space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioStream {
+    /// The microphone: mono Opus, kind byte 1.
+    Voice,
+    /// The sound of a screen share: stereo Opus, kind byte 2.
+    Share,
+}
+
+impl AudioStream {
+    fn kind(self) -> u8 {
+        match self {
+            AudioStream::Voice => AUDIO_KIND,
+            AudioStream::Share => SHARE_AUDIO_KIND,
+        }
+    }
+}
+
 /// One Opus frame sent as a datagram.
-/// Wire layout: `[kind: u8 = 1][seq: u16 BE][timestamp: u32 BE][opus bytes…]`.
+/// Wire layout: `[kind: u8][seq: u16 BE][timestamp: u32 BE][opus bytes…]`, where kind is
+/// 1 for voice and 2 for shared audio (see [`AudioStream`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPacket {
     /// Increments by one per frame; wraps.
@@ -85,25 +108,43 @@ pub struct AudioPacket {
 }
 
 impl AudioPacket {
+    /// Serialize as a voice datagram.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.to_datagram(AudioStream::Voice)
+    }
+
+    /// Serialize as a datagram of the given stream.
+    pub fn to_datagram(&self, stream: AudioStream) -> Vec<u8> {
         let mut out = Vec::with_capacity(AUDIO_HEADER_LEN + self.data.len());
-        out.push(AUDIO_KIND);
+        out.push(stream.kind());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.extend_from_slice(&self.data);
         out
     }
 
+    /// Parse a voice datagram; any other kind is an error.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        ensure!(b.len() >= AUDIO_HEADER_LEN, "audio datagram too short");
-        if b[0] != AUDIO_KIND {
-            bail!("unknown datagram kind {}", b[0]);
+        match Self::parse_datagram(b)? {
+            (AudioStream::Voice, pkt) => Ok(pkt),
+            (stream, _) => bail!("expected a voice datagram, got {stream:?}"),
         }
-        Ok(Self {
+    }
+
+    /// Parse a datagram of any audio stream.
+    pub fn parse_datagram(b: &[u8]) -> Result<(AudioStream, Self)> {
+        ensure!(b.len() >= AUDIO_HEADER_LEN, "audio datagram too short");
+        let stream = match b[0] {
+            AUDIO_KIND => AudioStream::Voice,
+            SHARE_AUDIO_KIND => AudioStream::Share,
+            other => bail!("unknown datagram kind {other}"),
+        };
+        let pkt = Self {
             seq: u16::from_be_bytes([b[1], b[2]]),
             timestamp: u32::from_be_bytes([b[3], b[4], b[5], b[6]]),
             data: b[AUDIO_HEADER_LEN..].to_vec(),
-        })
+        };
+        Ok((stream, pkt))
     }
 }
 
@@ -154,7 +195,7 @@ mod tests {
         let msgs = [
             Control::Hello { version: PROTOCOL_VERSION, display_name: "Gabriel".into() },
             Control::Decline { reason: "busy".into() },
-            Control::ScreenShareStarted { width: 1920, height: 1080, fps: 30 },
+            Control::ScreenShareStarted { width: 1920, height: 1080, fps: 30, audio: true },
             Control::ScreenShareStopped,
             Control::RequestKeyframe,
             Control::Muted(true),
@@ -181,6 +222,18 @@ mod tests {
         assert_eq!(AudioPacket::from_bytes(&p.to_bytes()).unwrap(), p);
         assert!(AudioPacket::from_bytes(&[1, 0]).is_err());
         assert!(AudioPacket::from_bytes(&[9, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn audio_streams_are_told_apart() {
+        let p = AudioPacket { seq: 7, timestamp: 960, data: vec![4, 5] };
+        for stream in [AudioStream::Voice, AudioStream::Share] {
+            assert_eq!(AudioPacket::parse_datagram(&p.to_datagram(stream)).unwrap(), (stream, p.clone()));
+        }
+        assert_eq!(p.to_bytes(), p.to_datagram(AudioStream::Voice));
+        // A voice-only parser never mistakes shared audio for the microphone.
+        assert!(AudioPacket::from_bytes(&p.to_datagram(AudioStream::Share)).is_err());
+        assert!(AudioPacket::parse_datagram(&[3, 0, 0, 0, 0, 0, 0]).is_err());
     }
 
     #[test]

@@ -1,23 +1,31 @@
-//! Streaming mono resampler built on rubato's synchronous FFT resampler.
+//! Streaming resampler for interleaved audio, built on rubato's synchronous FFT resampler.
 
 use anyhow::{Context, Result};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
-/// Converts a continuous mono stream from one fixed rate to another.
-/// Input of any length can be fed; output appears in chunks of about 10 ms.
-/// When both rates are equal it is a pass-through.
+/// Converts a continuous interleaved stream from one fixed rate to another.
+/// Input of any length (whole frames) can be fed; output appears in chunks of about
+/// 10 ms. When both rates are equal it is a pass-through.
 pub struct StreamResampler {
     inner: Option<Fft<f32>>,
+    channels: usize,
     pending: Vec<f32>,
     out_buf: Vec<f32>,
 }
 
 impl StreamResampler {
+    /// A mono resampler.
     pub fn new(rate_in: u32, rate_out: u32) -> Result<Self> {
+        Self::with_channels(rate_in, rate_out, 1)
+    }
+
+    pub fn with_channels(rate_in: u32, rate_out: u32, channels: usize) -> Result<Self> {
+        let channels = channels.max(1);
         if rate_in == rate_out {
             return Ok(Self {
                 inner: None,
+                channels,
                 pending: Vec::new(),
                 out_buf: Vec::new(),
             });
@@ -27,14 +35,15 @@ impl StreamResampler {
             rate_in as usize,
             rate_out as usize,
             chunk,
-            1,
+            channels,
             FixedSync::Input,
         )
         .with_context(|| format!("creating resampler {rate_in} Hz -> {rate_out} Hz"))?;
-        let out_buf = vec![0.0; fft.output_frames_max()];
-        let pending = Vec::with_capacity(fft.input_frames_max() * 4);
+        let out_buf = vec![0.0; fft.output_frames_max() * channels];
+        let pending = Vec::with_capacity(fft.input_frames_max() * channels * 4);
         Ok(Self {
             inner: Some(fft),
+            channels,
             pending,
             out_buf,
         })
@@ -52,28 +61,29 @@ impl StreamResampler {
             out.extend_from_slice(input);
             return;
         };
+        let ch = self.channels;
         self.pending.extend_from_slice(input);
         let mut pos = 0;
         loop {
             let need = fft.input_frames_next();
-            if self.pending.len() - pos < need {
+            if self.pending.len() - pos < need * ch {
                 break;
             }
-            let chunk = &self.pending[pos..pos + need];
-            let produced = InterleavedSlice::new(chunk, 1, need).ok().and_then(|inp| {
-                let frames = self.out_buf.len();
-                let mut outp = InterleavedSlice::new_mut(&mut self.out_buf[..], 1, frames).ok()?;
+            let chunk = &self.pending[pos..pos + need * ch];
+            let produced = InterleavedSlice::new(chunk, ch, need).ok().and_then(|inp| {
+                let frames = self.out_buf.len() / ch;
+                let mut outp = InterleavedSlice::new_mut(&mut self.out_buf[..], ch, frames).ok()?;
                 fft.process_into_buffer(&inp, &mut outp, None).ok()
             });
             match produced {
                 Some((used, written)) => {
-                    out.extend_from_slice(&self.out_buf[..written]);
-                    pos += used.max(1);
+                    out.extend_from_slice(&self.out_buf[..written * ch]);
+                    pos += used.max(1) * ch;
                 }
                 None => {
                     // Should not happen with correctly sized buffers; drop the chunk.
                     tracing::warn!("resampler failed to process a chunk");
-                    pos += need;
+                    pos += need * ch;
                 }
             }
         }
@@ -121,6 +131,31 @@ mod tests {
         let tail = &out[4800..];
         let pk = tail.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!((pk - 0.5).abs() < 0.05, "peak {pk}");
+    }
+
+    #[test]
+    fn stereo_keeps_channels_apart() {
+        let mut r = StreamResampler::with_channels(48_000, 44_100, 2).unwrap();
+        let left = sine(48_000, 440.0, 0.5);
+        let input: Vec<f32> = left.iter().flat_map(|&s| [s, 0.0]).collect();
+        let mut out = Vec::new();
+        for piece in input.chunks(2 * 317) {
+            r.process(piece, &mut out);
+        }
+        assert_eq!(out.len() % 2, 0);
+        assert!(
+            (out.len() as i64 / 2 - 22_050).abs() <= 441,
+            "got {}",
+            out.len() / 2
+        );
+        let tail = &out[8820..];
+        let pk_l = tail.iter().step_by(2).fold(0.0f32, |m, s| m.max(s.abs()));
+        let pk_r = tail[1..]
+            .iter()
+            .step_by(2)
+            .fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((pk_l - 0.5).abs() < 0.05, "left peak {pk_l}");
+        assert!(pk_r < 0.01, "right peak {pk_r}");
     }
 
     #[test]

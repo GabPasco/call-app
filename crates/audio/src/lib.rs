@@ -1,6 +1,10 @@
 //! Audio pipeline: mic → resample to 48 kHz mono → (denoise) → Opus → packets,
 //! and packets → jitter buffer → Opus decode (PLC on loss) → resample → speaker.
 //!
+//! Shared audio (the sound of a screen share) is a second, stereo stream:
+//! [`ShareAudioCapture`] records it with WASAPI process loopback and encodes it, and
+//! [`AudioEngine::push_share_audio`] plays the peer's, mixed with their voice.
+//!
 //! CONTRACT: the public API below is used by `call-app`. Keep every signature;
 //! adding new items is fine.
 //!
@@ -20,7 +24,14 @@ mod denoise;
 mod devices;
 mod engine;
 mod jitter;
+#[cfg(windows)]
+mod loopback;
 mod resample;
+mod share;
+
+/// Bandwidth a running [`ShareAudioCapture`] uses on the wire, kbps: the Opus target
+/// plus packet overhead (50 datagrams a second). Budget it out of the video bitrate.
+pub const SHARE_AUDIO_KBPS: u32 = codec::SHARE_BITRATE as u32 / 1000 + 20;
 
 /// Which devices to use. `None` means the system default.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -119,6 +130,67 @@ impl AudioEngine {
     pub fn has_input(&self) -> bool {
         self.inner.has_input
     }
+
+    /// Feed a packet of the peer's shared audio (from [`ShareAudioCapture`] on their
+    /// side). It is mixed into playback with its own jitter buffer. Non-blocking; any thread.
+    pub fn push_share_audio(&self, pkt: AudioPacket) {
+        self.inner.push_share(pkt);
+    }
+
+    /// The peer's shared audio stopped, or a new share starts: drop its playback state.
+    /// (Playback also winds down on its own a few seconds after the last packet.)
+    pub fn end_share_audio(&self) {
+        self.inner.end_share();
+    }
+
+    /// Gain of the peer's shared audio, 0.0 to 2.0, applied on top of the output volume.
+    pub fn set_share_volume(&self, volume: f32) {
+        let v = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.inner.shared.share_volume.store(v);
+    }
+}
+
+/// Whose sound a [`ShareAudioCapture`] records. Ids are OS process ids; the process's
+/// children are included too (browsers play sound from a child process).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareAudioTarget {
+    /// Only this process tree: for sharing one window.
+    Process(u32),
+    /// Everything except this process tree: for sharing a whole screen, excluding our
+    /// own process so the call's playback (the peer's voice) is not sent back.
+    AllExcept(u32),
+}
+
+/// Records what a process plays (WASAPI process loopback, Windows 10 build 20348+ or
+/// Windows 11) and encodes it as 20 ms, 48 kHz stereo Opus frames at about
+/// [`SHARE_AUDIO_KBPS`]. Silence keeps flowing as tiny packets so the stream stays
+/// continuous. Dropping it stops capture.
+pub struct ShareAudioCapture {
+    inner: share::Running,
+}
+
+impl ShareAudioCapture {
+    /// Start capturing. `on_packet` is called from a capture thread for every frame;
+    /// the app sends it with `Call::send_share_audio`. Seq starts at a random value.
+    ///
+    /// Fails on other platforms and on Windows versions without process loopback.
+    pub fn start(
+        target: ShareAudioTarget,
+        on_packet: Box<dyn FnMut(AudioPacket) + Send>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: share::start(target, on_packet)?,
+        })
+    }
+
+    /// Stop capture. Also happens on drop.
+    pub fn stop(&mut self) {
+        self.inner.stop();
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +201,6 @@ mod tests {
     fn engine_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<AudioEngine>();
+        assert_send::<ShareAudioCapture>();
     }
 }

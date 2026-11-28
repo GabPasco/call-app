@@ -39,16 +39,18 @@ struct Args {
 enum Cmd {
     /// Print an invite ticket and accept one voice call (terminal only).
     Host {
-        /// Share this screen source (index from `call-app sources`) once the call starts.
+        /// Share this screen source once the call starts: an index from `call-app sources`
+        /// or part of a window's title.
         #[arg(long)]
-        share: Option<usize>,
+        share: Option<String>,
     },
     /// Call the peer with this ticket or public id (terminal only).
     Join {
         ticket: String,
-        /// Share this screen source (index from `call-app sources`) once the call starts.
+        /// Share this screen source once the call starts: an index from `call-app sources`
+        /// or part of a window's title.
         #[arg(long)]
-        share: Option<usize>,
+        share: Option<String>,
     },
     /// List the monitors and windows that can be shared.
     Sources,

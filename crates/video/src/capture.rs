@@ -27,6 +27,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn IsIconic(hwnd: *mut c_void) -> i32;
+    fn FindWindowExW(parent: *mut c_void, after: *mut c_void, class: *const u16, title: *const u16) -> *mut c_void;
 }
 #[link(name = "winmm")]
 unsafe extern "system" {
@@ -67,6 +68,18 @@ fn is_cloaked(hwnd: *mut c_void) -> bool {
     // SAFETY: DWMWA_CLOAKED writes a DWORD into the provided buffer.
     let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
     hr == 0 && cloaked != 0
+}
+
+/// Process owning the window with handle `id`. UWP windows are frames owned by
+/// `ApplicationFrameHost`; the app itself owns the `CoreWindow` hosted inside, and
+/// that is the process that plays the sound.
+pub(crate) fn window_process_id(id: u64) -> Option<u32> {
+    let hwnd = id as usize as *mut c_void;
+    let class: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
+    // SAFETY: `class` is NUL-terminated and outlives the call; an invalid parent returns null.
+    let core = unsafe { FindWindowExW(hwnd, std::ptr::null_mut(), class.as_ptr(), std::ptr::null()) };
+    let owner = |h: *mut c_void| Window::from_raw_hwnd(h).process_id().ok().filter(|&p| p != 0);
+    (!core.is_null()).then(|| owner(core)).flatten().or_else(|| owner(hwnd))
 }
 
 pub(crate) fn list_sources() -> Result<Vec<CaptureSource>> {

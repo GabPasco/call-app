@@ -23,24 +23,35 @@ enum Input {
     ToggleMute,
 }
 
-/// `share`: index into [`call_video::list_sources`] to share automatically once the call starts.
+/// `share`: what to share automatically once the call starts, as an index into
+/// [`call_video::list_sources`] or part of a source's name. Window order can change
+/// between two listings, so a name is the reliable choice for windows.
 pub fn run(
     rt: &tokio::runtime::Handle,
     config: Config,
     store: ConfigStore,
     mode: Mode,
-    share: Option<usize>,
+    share: Option<String>,
 ) -> Result<()> {
     let join_target = match &mode {
         Mode::Join(t) => Some(normalize_target(t).map_err(anyhow::Error::msg)?),
         Mode::Host => None,
     };
     let share_source = match share {
-        Some(i) => {
+        Some(pick) => {
             let sources = call_video::list_sources()?;
-            let Some(src) = sources.get(i).cloned() else {
+            let found = match pick.trim().parse::<usize>() {
+                Ok(i) => sources.get(i),
+                Err(_) => {
+                    let needle = pick.to_lowercase();
+                    sources
+                        .iter()
+                        .find(|s| s.name.to_lowercase().contains(&needle))
+                }
+            };
+            let Some(src) = found.cloned() else {
                 bail!(
-                    "--share {i}: no such source ({} available, see `call-app sources`)",
+                    "--share {pick}: no such source ({} available, see `call-app sources`)",
                     sources.len()
                 );
             };
@@ -189,7 +200,7 @@ fn drive(
                             PathKind::Unknown => "?",
                         };
                         println!(
-                            "{} | {path} | rtt {} ms | ping {} | loss {:.1}% | jitter buf {} ms | lost {} late {} | mic {} {}{}",
+                            "{} | {path} | rtt {} ms | ping {} | loss {:.1}% | jitter buf {} ms | lost {} late {} | mic {} {}| spk {}{}",
                             format_duration(c.started.elapsed()),
                             st.rtt_ms,
                             st.ping_ms
@@ -200,17 +211,19 @@ fn drive(
                             st.packets_lost,
                             st.packets_late,
                             meter(c.input_level),
-                            if c.muted { "(muted)" } else { "" },
+                            if c.muted { "(muted) " } else { "" },
+                            meter(c.output_level),
                             if c.peer_muted { " | peer muted" } else { "" },
                         );
                         if c.sharing.is_some() {
                             println!(
-                                "    video out: {} fps, {} kbps (target {} kbps / {} fps), dropped {}",
+                                "    video out: {} fps, {} kbps (target {} kbps / {} fps), dropped {}{}",
                                 st.video_send_fps,
                                 st.video_send_kbps,
                                 st.video_target_kbps,
                                 st.video_target_fps,
-                                st.frames_dropped
+                                st.frames_dropped,
+                                if c.sharing_audio { ", with sound" } else { "" },
                             );
                         }
                         if let Some((w, h)) = c.remote_share {
