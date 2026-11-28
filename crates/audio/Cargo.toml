@@ -1,0 +1,17 @@
+[package]
+name = "call-audio"
+description = "Microphone capture, Opus coding, jitter buffer and playback for call-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+call-proto.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true
+cpal = "0.18"
+opus = "0.4"
+nnnoiseless = "0.5"
+rubato = "5"
+ringbuf = "0.6"

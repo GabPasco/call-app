@@ -1,0 +1,11 @@
+[package]
+name = "call-proto"
+description = "Wire protocol shared by all call-app crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,109 @@
+# call-app
+
+Peer-to-peer voice calls and screen sharing between two people, written in Rust.
+
+- **Direct P2P** over QUIC using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
+- **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
+- **Voice**: Opus at 48 kHz, adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
+- **Screen share**: a monitor or a single window, H.264 (OpenH264), adaptive bitrate and fps
+- **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
+
+See [PLAN.md](PLAN.md) for the design.
+
+## Building
+
+Requirements (Windows):
+- Rust (stable), MSVC toolchain
+- Visual Studio Build Tools / Community with the **C++ workload** (C compiler for OpenH264, CMake for libopus)
+
+libopus is built with CMake. `.cargo/config.toml` points to the CMake bundled with Visual Studio 2026 Community. If yours is elsewhere, or CMake is on your `PATH`, edit or delete that line.
+
+```powershell
+cargo build --release
+```
+
+The app is `target\release\call-app.exe`. It's a single file you can send to your friend.
+
+## Using it
+
+1. Start `call-app.exe` and set your name.
+2. **Invite**: click **Copy invite code** and send the code to your friend (Discord, WhatsApp…).
+3. Your friend pastes it under **Join** and clicks **Call**. You get an Accept / Decline prompt.
+4. In the call: mute (Ctrl+M), **Share screen** (pick a monitor or window), stats overlay, hang up.
+5. Click **Save contact** to call each other later without a new code.
+
+**Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
+
+## Testing on one PC
+
+`--profile` gives each instance its own identity and settings:
+
+```powershell
+cargo run --release -p call-app -- --profile a --name Alice
+```
+
+```powershell
+cargo run --release -p call-app -- --profile b --name Bob
+```
+
+Terminal modes (no GUI). These are useful for checking the connection with your friend. `host` prints a ticket and auto-accepts; `join` dials it. In the call, type `m` + Enter to mute; Enter or Ctrl+C hangs up. `--share <n>` also shares screen source `n` and prints video stats on both sides:
+
+```powershell
+cargo run --release -p call-app -- sources
+```
+
+```powershell
+cargo run --release -p call-app -- --profile a host --share 0
+```
+
+```powershell
+cargo run --release -p call-app -- --profile b join <ticket>
+```
+
+If both instances run on one PC without headphones they'll feed back through your speakers. Set `output_volume = 0.0` in that profile's config (`%APPDATA%\call-app\config\config-<profile>.toml`) for local tests.
+
+Connectivity-only test (no audio), milestone M0:
+
+```powershell
+cargo run -p call-net --example chat -- host
+```
+
+Other component checks:
+
+```powershell
+cargo run --release -p call-audio --example loopback
+```
+
+```powershell
+cargo run --release -p call-video --example capture_test
+```
+
+Run the tests:
+
+```powershell
+cargo test --workspace
+```
+
+Set `RUST_LOG=debug` for detailed logs.
+
+## Layout
+
+| Crate | What it does |
+|---|---|
+| `crates/proto` | Wire protocol: control messages, audio and video packet formats |
+| `crates/net` | iroh endpoint, tickets, the per-call QUIC connection (control stream, audio datagrams, one stream per video frame) |
+| `crates/audio` | Mic/speaker (cpal), resampling, noise suppression, Opus, jitter buffer |
+| `crates/video` | Screen capture (Windows.Graphics.Capture), scaling, H.264 encode/decode, bitrate controller |
+| `crates/app` | The desktop app (egui), call state machine, config, CLI |
+
+## Known limitations
+
+- 1:1 calls only
+- No echo cancellation (use headphones)
+- Screen capture is Windows-only. Receiving and viewing a share works on any OS the app builds on.
+- Software H.264 encoding. 1080p30 uses a noticeable amount of CPU. Installing [NASM](https://www.nasm.us) before building lets OpenH264 use its faster assembly paths.
+- Window sharing includes the title bar; minimized windows can't be shared
+- A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the caller retries for up to 30 s
+- If you both call each other at the same moment, both calls are declined as busy. One of you should call again.
+- Uses the public n0 relay servers for discovery and fallback. You can self-host [`iroh-relay`](https://github.com/n0-computer/iroh) instead.
+- System audio is not shared with the screen

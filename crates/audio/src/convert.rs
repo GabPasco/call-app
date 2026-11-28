@@ -1,0 +1,170 @@
+//! Channel conversion, levels and small sample utilities.
+//!
+//! The downmix/upmix helpers are generic over the cpal sample type and do not
+//! allocate, so they can run inside cpal callbacks.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use cpal::{FromSample, Sample};
+
+/// Average every interleaved frame of `channels` samples into one mono f32 sample.
+pub fn downmix<T>(interleaved: &[T], channels: usize, mut sink: impl FnMut(f32))
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    let channels = channels.max(1);
+    let scale = 1.0 / channels as f32;
+    for frame in interleaved.chunks_exact(channels) {
+        let sum: f32 = frame.iter().map(|&s| f32::from_sample(s)).sum();
+        sink(sum * scale);
+    }
+}
+
+/// Fill interleaved `out` from a mono source. Mono and stereo devices get the
+/// sample on every channel; on surround layouts only front left/right are used.
+pub fn upmix<T>(out: &mut [T], channels: usize, mut source: impl FnMut() -> f32)
+where
+    T: Sample + FromSample<f32>,
+{
+    let channels = channels.max(1);
+    for frame in out.chunks_exact_mut(channels) {
+        let v = T::from_sample(source());
+        for (i, o) in frame.iter_mut().enumerate() {
+            *o = if channels <= 2 || i < 2 {
+                v
+            } else {
+                T::EQUILIBRIUM
+            };
+        }
+    }
+}
+
+/// Absolute peak of a block, clamped to 0..=1.
+pub fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |m, s| m.max(s.abs())).min(1.0)
+}
+
+/// Shorten (time-compress) a block to `out_len` samples by linear interpolation.
+/// Used to drain excess playout delay a little at a time.
+pub fn time_compress(input: &[f32], out_len: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if input.is_empty() || out_len == 0 {
+        return;
+    }
+    if out_len == 1 || input.len() == 1 {
+        out.resize(out_len, input[0]);
+        return;
+    }
+    let step = (input.len() - 1) as f64 / (out_len - 1) as f64;
+    for i in 0..out_len {
+        let pos = i as f64 * step;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let a = input[idx];
+        let b = input[(idx + 1).min(input.len() - 1)];
+        out.push(a + (b - a) * frac);
+    }
+}
+
+/// An f32 stored as bits in an `AtomicU32`.
+#[derive(Debug, Default)]
+pub struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    pub fn new(v: f32) -> Self {
+        Self(AtomicU32::new(v.to_bits()))
+    }
+
+    pub fn load(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    pub fn store(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Per-20 ms-frame decay of the peak meters.
+pub const LEVEL_DECAY: f32 = 0.85;
+
+/// Peak-hold meter update: jump up to a new peak, decay otherwise.
+pub fn update_level(level: &AtomicF32, frame_peak: f32) {
+    let next = frame_peak.max(level.load() * LEVEL_DECAY);
+    level.store(if next < 1e-4 { 0.0 } else { next.min(1.0) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_stereo_f32() {
+        let data = [1.0f32, 0.0, 0.5, 0.5, -1.0, -0.5];
+        let mut out = Vec::new();
+        downmix(&data, 2, |s| out.push(s));
+        assert_eq!(out, vec![0.5, 0.5, -0.75]);
+    }
+
+    #[test]
+    fn downmix_i16_and_u16() {
+        let data = [i16::MAX, i16::MAX, 0, 0];
+        let mut out = Vec::new();
+        downmix(&data, 2, |s| out.push(s));
+        assert!((out[0] - 1.0).abs() < 1e-3);
+        assert_eq!(out[1], 0.0);
+
+        let data = [32768u16, 65535u16];
+        let mut out = Vec::new();
+        downmix(&data, 1, |s| out.push(s));
+        assert!(out[0].abs() < 1e-3);
+        assert!((out[1] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn upmix_channels_and_formats() {
+        let mut out = [0.0f32; 6];
+        let mut src = [0.25f32, -0.5, 1.0].into_iter();
+        upmix(&mut out, 2, || src.next().unwrap());
+        assert_eq!(out, [0.25, 0.25, -0.5, -0.5, 1.0, 1.0]);
+
+        // 5.1: only front L/R carry the voice.
+        let mut out = [1.0f32; 6];
+        upmix(&mut out, 6, || 0.5);
+        assert_eq!(out, [0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+
+        let mut out = [0u16; 2];
+        upmix(&mut out, 1, || 0.0);
+        assert_eq!(out, [32768, 32768]);
+
+        let mut out = [0i16; 1];
+        upmix(&mut out, 1, || 1.0);
+        assert_eq!(out[0], i16::MAX);
+    }
+
+    #[test]
+    fn time_compress_keeps_shape() {
+        let input: Vec<f32> = (0..960).map(|i| i as f32).collect();
+        let mut out = Vec::new();
+        time_compress(&input, 912, &mut out);
+        assert_eq!(out.len(), 912);
+        assert_eq!(out[0], 0.0);
+        assert!((out[911] - 959.0).abs() < 1e-3);
+        assert!(out.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn level_peak_and_decay() {
+        let level = AtomicF32::new(0.0);
+        update_level(&level, peak(&[0.1, -0.8, 0.3]));
+        assert!((level.load() - 0.8).abs() < 1e-6);
+        update_level(&level, 0.0);
+        assert!((level.load() - 0.8 * LEVEL_DECAY).abs() < 1e-6);
+        for _ in 0..200 {
+            update_level(&level, 0.0);
+        }
+        assert_eq!(level.load(), 0.0);
+        update_level(&level, 3.0);
+        assert_eq!(level.load(), 1.0);
+    }
+}

@@ -1,0 +1,370 @@
+//! Persistent settings: identity, contacts, device and share preferences.
+//!
+//! Stored as TOML in the platform config dir (`config.toml`, or
+//! `config-<profile>.toml` when `--profile` is given). A missing file gives
+//! defaults; a corrupt one is backed up and replaced by defaults.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// A saved friend: call them by id, no ticket needed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Contact {
+    pub name: String,
+    /// The peer's public id.
+    pub id: String,
+}
+
+/// Maximum resolution offered for screen sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ShareResolution {
+    #[serde(rename = "720p")]
+    P720,
+    #[default]
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "1440p")]
+    P1440,
+    #[serde(rename = "2160p")]
+    P2160,
+}
+
+impl ShareResolution {
+    pub const ALL: [ShareResolution; 4] = [Self::P720, Self::P1080, Self::P1440, Self::P2160];
+
+    /// Bounding box the capture is scaled to fit in.
+    pub fn max_size(self) -> (u32, u32) {
+        match self {
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
+            Self::P2160 => (3840, 2160),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::P2160 => "4K",
+        }
+    }
+}
+
+/// Frame rates offered in settings.
+pub const SHARE_FPS_CHOICES: [u32; 4] = [10, 15, 30, 60];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub display_name: String,
+    /// The 32-byte node secret key, hex encoded. Generated on first launch.
+    pub secret_key: Option<String>,
+    pub contacts: Vec<Contact>,
+    /// `None` = system default device.
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub denoise: bool,
+    /// Playback gain, 0.0 to 2.0.
+    pub output_volume: f32,
+    pub only_contacts_can_call: bool,
+    pub share_max_resolution: ShareResolution,
+    pub share_fps: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            display_name: default_display_name(),
+            secret_key: None,
+            contacts: Vec::new(),
+            input_device: None,
+            output_device: None,
+            denoise: true,
+            output_volume: 1.0,
+            only_contacts_can_call: false,
+            share_max_resolution: ShareResolution::default(),
+            share_fps: 30,
+        }
+    }
+}
+
+fn default_display_name() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Friend".to_string())
+}
+
+impl Config {
+    /// Clamp values a hand-edited file may have out of range.
+    pub fn sanitize(&mut self) {
+        if !self.output_volume.is_finite() {
+            self.output_volume = 1.0;
+        }
+        self.output_volume = self.output_volume.clamp(0.0, 2.0);
+        self.share_fps = self.share_fps.clamp(1, 60);
+        self.display_name = self.display_name.trim().to_string();
+        if self.display_name.is_empty() {
+            self.display_name = default_display_name();
+        }
+        self.contacts.retain(|c| !c.id.trim().is_empty());
+    }
+
+    /// The decoded secret key, if present and valid.
+    pub fn secret_key_bytes(&self) -> Option<[u8; 32]> {
+        let hex = self.secret_key.as_deref()?;
+        let bytes = hex_decode(hex.trim())?;
+        bytes.try_into().ok()
+    }
+
+    pub fn set_secret_key(&mut self, key: &[u8; 32]) {
+        self.secret_key = Some(hex_encode(key));
+    }
+
+    pub fn contact(&self, id: &str) -> Option<&Contact> {
+        self.contacts.iter().find(|c| c.id == id)
+    }
+
+    pub fn is_contact(&self, id: &str) -> bool {
+        self.contact(id).is_some()
+    }
+
+    /// Add or rename a contact. Returns true if something changed.
+    pub fn upsert_contact(&mut self, name: &str, id: &str) -> bool {
+        let name = name.trim();
+        let name = if name.is_empty() { "Friend" } else { name };
+        if let Some(c) = self.contacts.iter_mut().find(|c| c.id == id) {
+            if c.name == name {
+                return false;
+            }
+            c.name = name.to_string();
+        } else {
+            self.contacts.push(Contact { name: name.to_string(), id: id.to_string() });
+        }
+        true
+    }
+
+    pub fn remove_contact(&mut self, id: &str) {
+        self.contacts.retain(|c| c.id != id);
+    }
+
+    pub fn audio_config(&self) -> call_audio::AudioConfig {
+        call_audio::AudioConfig {
+            input_device: self.input_device.clone(),
+            output_device: self.output_device.clone(),
+            denoise: self.denoise,
+        }
+    }
+
+    pub fn share_settings(&self) -> call_video::ShareSettings {
+        let (max_width, max_height) = self.share_max_resolution.max_size();
+        call_video::ShareSettings {
+            max_width,
+            max_height,
+            fps: self.share_fps,
+            ..Default::default()
+        }
+    }
+}
+
+/// Loads and saves one config file.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    path: PathBuf,
+}
+
+impl ConfigStore {
+    /// The store for `profile` in the platform config dir.
+    pub fn for_profile(profile: Option<&str>) -> Result<Self> {
+        let dirs = directories::ProjectDirs::from("", "", "call-app")
+            .context("could not determine the config directory")?;
+        Ok(Self::at(dirs.config_dir().join(file_name(profile))))
+    }
+
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Load the config. Missing → defaults. Unparseable → backed up, defaults.
+    pub fn load(&self) -> Config {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(e) => {
+                tracing::warn!("could not read {}: {e}; using defaults", self.path.display());
+                return Config::default();
+            }
+        };
+        match toml::from_str::<Config>(&text) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg
+            }
+            Err(e) => {
+                let backup = self.path.with_extension("toml.corrupt");
+                tracing::warn!(
+                    "config {} is corrupt ({e}); backing it up to {} and using defaults",
+                    self.path.display(),
+                    backup.display()
+                );
+                if let Err(e) = fs::rename(&self.path, &backup) {
+                    tracing::warn!("could not back up corrupt config: {e}");
+                }
+                Config::default()
+            }
+        }
+    }
+
+    /// Write atomically (temp file + rename).
+    pub fn save(&self, cfg: &Config) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let text = toml::to_string_pretty(cfg).context("serializing config")?;
+        let tmp = self.path.with_extension("toml.tmp");
+        fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+fn file_name(profile: Option<&str>) -> String {
+    match profile.map(sanitize_profile).filter(|p| !p.is_empty()) {
+        Some(p) => format!("config-{p}.toml"),
+        None => "config.toml".to_string(),
+    }
+}
+
+/// Keep profile names safe to use in a file name.
+fn sanitize_profile(p: &str) -> String {
+    p.trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> ConfigStore {
+        let dir = std::env::temp_dir().join(format!("call-app-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ConfigStore::at(dir.join("config.toml"))
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let store = temp_store("missing");
+        let cfg = store.load();
+        assert_eq!(cfg, Config::default());
+        assert!(cfg.output_volume == 1.0 && cfg.share_fps == 30 && cfg.denoise);
+    }
+
+    #[test]
+    fn roundtrip() {
+        let store = temp_store("roundtrip");
+        let mut cfg = Config {
+            display_name: "Gabriel".into(),
+            input_device: Some("Mic (USB)".into()),
+            output_volume: 1.5,
+            only_contacts_can_call: true,
+            share_max_resolution: ShareResolution::P1440,
+            share_fps: 15,
+            ..Default::default()
+        };
+        cfg.set_secret_key(&[7u8; 32]);
+        cfg.upsert_contact("Bob", "abc123");
+        store.save(&cfg).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.secret_key_bytes(), Some([7u8; 32]));
+        let _ = fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up() {
+        let store = temp_store("corrupt");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), "display_name = [this is not toml").unwrap();
+        let cfg = store.load();
+        assert_eq!(cfg, Config::default());
+        assert!(store.path().with_extension("toml.corrupt").exists());
+        assert!(!store.path().exists());
+        let _ = fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn partial_file_fills_defaults_and_sanitizes() {
+        let store = temp_store("partial");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), "output_volume = 9.0\nshare_fps = 0\n").unwrap();
+        let cfg = store.load();
+        assert_eq!(cfg.output_volume, 2.0);
+        assert_eq!(cfg.share_fps, 1);
+        assert!(cfg.denoise);
+        let _ = fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn secret_key_validation() {
+        let mut cfg = Config { secret_key: Some("zz".into()), ..Default::default() };
+        assert_eq!(cfg.secret_key_bytes(), None);
+        cfg.secret_key = Some("ab".repeat(31));
+        assert_eq!(cfg.secret_key_bytes(), None);
+        cfg.secret_key = Some("AB".repeat(32));
+        assert_eq!(cfg.secret_key_bytes(), Some([0xab; 32]));
+    }
+
+    #[test]
+    fn contacts() {
+        let mut cfg = Config::default();
+        assert!(cfg.upsert_contact("Bob", "id1"));
+        assert!(!cfg.upsert_contact("Bob", "id1"));
+        assert!(cfg.upsert_contact("Robert", "id1"));
+        assert_eq!(cfg.contacts.len(), 1);
+        assert_eq!(cfg.contact("id1").unwrap().name, "Robert");
+        cfg.remove_contact("id1");
+        assert!(!cfg.is_contact("id1"));
+    }
+
+    #[test]
+    fn profile_file_names() {
+        assert_eq!(file_name(None), "config.toml");
+        assert_eq!(file_name(Some("alice")), "config-alice.toml");
+        assert_eq!(file_name(Some("../evil")), "config-___evil.toml");
+        assert_eq!(file_name(Some("  ")), "config.toml");
+    }
+
+    #[test]
+    fn share_settings_from_config() {
+        let cfg = Config { share_max_resolution: ShareResolution::P720, share_fps: 15, ..Default::default() };
+        let s = cfg.share_settings();
+        assert_eq!((s.max_width, s.max_height, s.fps), (1280, 720, 15));
+    }
+}

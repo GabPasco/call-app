@@ -1,0 +1,5 @@
+# libopus (via audiopus_sys) is built with CMake. CMake ships with Visual Studio
+# but is not on PATH on this machine, so point the `cmake` crate at it.
+# Change or remove this line if CMake is on your PATH.
+[env]
+CMAKE = 'C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'

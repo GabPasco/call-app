@@ -1,0 +1,29 @@
+[package]
+name = "call-app"
+description = "Peer-to-peer voice calls and screen sharing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "call-app"
+path = "src/main.rs"
+
+[dependencies]
+call-proto.workspace = true
+call-net.workspace = true
+call-audio.workspace = true
+call-video.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true
+tokio.workspace = true
+serde.workspace = true
+eframe = "0.37"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+toml = "0.9"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

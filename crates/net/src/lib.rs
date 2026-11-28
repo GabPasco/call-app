@@ -1,0 +1,500 @@
+//! P2P transport: an iroh endpoint that dials or accepts one QUIC connection
+//! per call and carries control messages, audio datagrams and video frames.
+//!
+//! CONTRACT: the public API below is used by `call-app`. Keep every signature;
+//! adding new items is fine.
+//!
+//! Threading: [`Node`] methods are async and need a tokio runtime. [`Call`]
+//! methods are **sync and non-blocking**. They are called from the audio thread,
+//! the video encode thread and the egui UI thread, so `Call` holds a tokio
+//! `Handle` internally and bridges to async tasks. `Call` is `Clone + Send + Sync`.
+//!
+//! Wire details beyond `call-proto`: the dialer opens the control stream and
+//! immediately writes the 4-byte [`CONTROL_PREAMBLE`] so the acceptor's `accept_bi`
+//! returns; after that both directions carry length-prefixed [`Control`] messages.
+
+mod tasks;
+
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+pub use call_proto::{AudioPacket, Control, EncodedFrame};
+use crossbeam_channel::Receiver;
+use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
+use iroh_tickets::endpoint::EndpointTicket;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use tasks::WriterCmd;
+
+/// Magic bytes the dialer writes first on the control stream.
+pub const CONTROL_PREAMBLE: &[u8; 4] = b"CALL";
+/// How long [`Node::dial`] waits for the connection and control stream.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an accepted connection may take to open the control stream and send the preamble.
+pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for [`Node::ticket`] waiting on address discovery.
+pub const TICKET_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Capacity of the incoming audio channel (packets). About 1.3 s of 20 ms frames.
+const AUDIO_CHANNEL_CAP: usize = 64;
+/// Capacity of the incoming video channel (frames).
+const VIDEO_CHANNEL_CAP: usize = 16;
+/// Force-close a connection this long after `close()` if the graceful path stalls.
+const CLOSE_FALLBACK: Duration = Duration::from_secs(1);
+
+/// How packets currently reach the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathKind {
+    #[default]
+    Unknown,
+    /// Direct UDP path (hole punched or same LAN).
+    Direct,
+    /// Forwarded through an iroh relay server (still end-to-end encrypted).
+    Relay,
+}
+
+impl std::fmt::Display for PathKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PathKind::Unknown => "unknown",
+            PathKind::Direct => "direct",
+            PathKind::Relay => "relay",
+        })
+    }
+}
+
+/// Snapshot of connection health, polled about once per second by the app.
+#[derive(Debug, Clone, Default)]
+pub struct ConnStats {
+    pub rtt_ms: u32,
+    pub path: PathKind,
+    /// Cumulative lost UDP packets reported by QUIC.
+    pub lost_packets: u64,
+    /// Cumulative sent UDP packets (to compute a loss ratio).
+    pub sent_packets: u64,
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
+    pub congestion_window: u64,
+    /// Video frames dropped locally because a newer frame replaced them before sending finished.
+    ///
+    /// "Finished" means the peer acknowledged the whole frame, so on links where the RTT
+    /// exceeds the frame interval this can include frames that still reached the peer.
+    pub video_frames_dropped: u64,
+}
+
+/// Events from the connection, other than media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetEvent {
+    Control(Control),
+    /// The connection closed (peer hung up, timed out, or `close` was called).
+    /// Sent exactly once; no events follow it.
+    Closed { reason: String },
+}
+
+/// How long a connection may go silent before it is considered dead. iroh sends
+/// keepalives every few seconds, so this only fires when the peer is really gone
+/// (crash, network loss). QUIC's 30 s default is too long to leave a call hanging.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn call_transport_config() -> iroh::endpoint::QuicTransportConfig {
+    let idle = iroh::endpoint::IdleTimeout::try_from(IDLE_TIMEOUT).expect("10 s fits in a VarInt");
+    iroh::endpoint::QuicTransportConfig::builder().max_idle_timeout(Some(idle)).build()
+}
+
+/// The local P2P node. Cheap to clone.
+#[derive(Clone)]
+pub struct Node {
+    endpoint: Endpoint,
+    /// Whether relays are configured (so `ticket` should wait to be online).
+    relays: bool,
+}
+
+impl Node {
+    /// Bind an iroh endpoint with our ALPN ([`call_proto::ALPN`]), using the public
+    /// n0 relays. `secret_key` is the saved 32-byte identity; `None` generates a new one.
+    pub async fn bind(secret_key: Option<[u8; 32]>) -> Result<Node> {
+        let endpoint = Endpoint::builder(presets::N0)
+            .alpns(vec![call_proto::ALPN.to_vec()])
+            .secret_key(make_key(secret_key))
+            .transport_config(call_transport_config())
+            .bind()
+            .await
+            .context("binding iroh endpoint")?;
+        info!(id = %endpoint.id(), "node bound");
+        Ok(Node { endpoint, relays: true })
+    }
+
+    /// Like [`Node::bind`] but fully offline: no relays, no address lookup, bound to
+    /// `127.0.0.1` only. Peers must dial it with a [`Node::ticket`] (which then holds
+    /// the loopback address). Meant for tests and local experiments.
+    pub async fn bind_local(secret_key: Option<[u8; 32]>) -> Result<Node> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .alpns(vec![call_proto::ALPN.to_vec()])
+            .secret_key(make_key(secret_key))
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .map_err(|e| anyhow!("invalid bind address: {e}"))?
+            .bind()
+            .await
+            .context("binding local iroh endpoint")?;
+        debug!(id = %endpoint.id(), "local node bound");
+        Ok(Node { endpoint, relays: false })
+    }
+
+    /// Wrap an endpoint configured elsewhere (advanced use and tests). It must accept
+    /// [`call_proto::ALPN`]. `has_relays` makes [`Node::ticket`] wait for a relay connection.
+    pub fn from_endpoint(endpoint: Endpoint, has_relays: bool) -> Node {
+        Node { endpoint, relays: has_relays }
+    }
+
+    /// The 32-byte secret key, so the app can save it and keep the same identity.
+    pub fn secret_key(&self) -> [u8; 32] {
+        self.endpoint.secret_key().to_bytes()
+    }
+
+    /// Our public id (the endpoint's public key in its standard string form).
+    pub fn id(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    /// A ticket string a peer can paste to dial us. Waits (bounded, ~10 s) until the
+    /// endpoint knows its relay URL and/or direct addresses so the ticket is useful.
+    pub async fn ticket(&self) -> Result<String> {
+        let deadline = tokio::time::Instant::now() + TICKET_TIMEOUT;
+        if self.relays && tokio::time::timeout_at(deadline, self.endpoint.online()).await.is_err() {
+            warn!("no relay connection after {TICKET_TIMEOUT:?}; ticket may only work on the local network");
+        }
+        let mut watcher = self.endpoint.watch_addr();
+        let wait_addrs = async {
+            loop {
+                let addr = watcher.get();
+                if !addr.is_empty() {
+                    return addr;
+                }
+                if watcher.updated().await.is_err() {
+                    return watcher.get();
+                }
+            }
+        };
+        let addr = match tokio::time::timeout_at(deadline, wait_addrs).await {
+            Ok(addr) => addr,
+            Err(_) => self.endpoint.addr(),
+        };
+        if addr.is_empty() {
+            bail!("endpoint has no relay or direct addresses yet; check the network connection");
+        }
+        debug!(?addr, "ticket address");
+        Ok(EndpointTicket::new(addr).to_string())
+    }
+
+    /// Wait for the next incoming call. Returns `Ok(None)` once the node is shut down.
+    /// The returned `Call` already has its control stream open.
+    ///
+    /// Incoming connections that fail the handshake or don't send the control
+    /// preamble within [`PREAMBLE_TIMEOUT`] are logged and skipped.
+    pub async fn accept(&self) -> Result<Option<Call>> {
+        loop {
+            let Some(incoming) = self.endpoint.accept().await else {
+                return Ok(None);
+            };
+            match accept_incoming(incoming).await {
+                Ok(call) => return Ok(Some(call)),
+                Err(e) => warn!("rejected incoming connection: {e:#}"),
+            }
+        }
+    }
+
+    /// Dial a peer. `target` is a ticket from [`Node::ticket`] or a bare public id
+    /// (resolved through iroh discovery). Returns once the control stream is open.
+    pub async fn dial(&self, target: &str) -> Result<Call> {
+        let addr = parse_target(target)?;
+        if addr.id == self.endpoint.id() {
+            bail!("cannot call yourself");
+        }
+        info!(remote = %addr.id.fmt_short(), "dialing");
+        let fut = async {
+            let conn = self
+                .endpoint
+                .connect(addr, call_proto::ALPN)
+                .await
+                .context("connecting to peer")?;
+            let (mut send, recv) = conn.open_bi().await.context("opening control stream")?;
+            send.write_all(CONTROL_PREAMBLE).await.context("writing control preamble")?;
+            anyhow::Ok((conn, send, recv))
+        };
+        let (conn, send, recv) = tokio::time::timeout(DIAL_TIMEOUT, fut)
+            .await
+            .map_err(|_| anyhow!("timed out after {DIAL_TIMEOUT:?} connecting to peer"))??;
+        info!(remote = %conn.remote_id().fmt_short(), "call connected (outgoing)");
+        Ok(Call::start(conn, send, recv))
+    }
+
+    /// Close the endpoint gracefully.
+    pub async fn shutdown(&self) {
+        self.endpoint.close().await;
+    }
+
+    /// The underlying iroh endpoint, for advanced use.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+}
+
+fn make_key(bytes: Option<[u8; 32]>) -> SecretKey {
+    match bytes {
+        Some(b) => SecretKey::from_bytes(&b),
+        None => SecretKey::generate(),
+    }
+}
+
+/// Parse a ticket or a bare endpoint id.
+fn parse_target(target: &str) -> Result<EndpointAddr> {
+    let target = target.trim();
+    if let Ok(ticket) = EndpointTicket::from_str(target) {
+        return Ok(ticket.into());
+    }
+    match EndpointId::from_str(target) {
+        Ok(id) => Ok(EndpointAddr::from(id)),
+        Err(_) => bail!("not a valid ticket or peer id"),
+    }
+}
+
+async fn accept_incoming(incoming: iroh::endpoint::Incoming) -> Result<Call> {
+    let conn = incoming
+        .accept()
+        .context("accepting connection")?
+        .await
+        .context("handshake failed")?;
+    let remote = conn.remote_id();
+    let fut = async {
+        let (send, mut recv) = conn.accept_bi().await.context("accepting control stream")?;
+        let mut preamble = [0u8; 4];
+        recv.read_exact(&mut preamble).await.context("reading control preamble")?;
+        if &preamble != CONTROL_PREAMBLE {
+            bail!("bad control preamble {preamble:?}");
+        }
+        anyhow::Ok((send, recv))
+    };
+    let res = match tokio::time::timeout(PREAMBLE_TIMEOUT, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow!("peer did not open the control stream within {PREAMBLE_TIMEOUT:?}")),
+    };
+    match res {
+        Ok((send, recv)) => {
+            info!(remote = %remote.fmt_short(), "call connected (incoming)");
+            Ok(Call::start(conn, send, recv))
+        }
+        Err(e) => {
+            conn.close(iroh::endpoint::VarInt::from_u32(tasks::CLOSE_PROTOCOL_ERROR), b"protocol error");
+            Err(e)
+        }
+    }
+}
+
+/// State shared between a call's handle and its background tasks.
+#[derive(Default)]
+pub(crate) struct Shared {
+    /// Reason given to `close()` (or a local protocol error), reported in `Closed`.
+    pub(crate) local_reason: Mutex<Option<String>>,
+    pub(crate) video_dropped: AtomicU64,
+    /// Set once the connection has fully closed.
+    pub(crate) closed: AtomicBool,
+    /// Set as soon as `close()` was called.
+    pub(crate) closing: AtomicBool,
+}
+
+struct CallInner {
+    conn: Connection,
+    handle: Handle,
+    shared: Arc<Shared>,
+    control_tx: mpsc::UnboundedSender<WriterCmd>,
+    video_tx: mpsc::UnboundedSender<EncodedFrame>,
+    events_rx: Receiver<NetEvent>,
+    audio_rx: Receiver<AudioPacket>,
+    video_rx: Receiver<EncodedFrame>,
+}
+
+impl Drop for CallInner {
+    fn drop(&mut self) {
+        // The last handle is gone: nobody can use the call any more.
+        if self.conn.close_reason().is_none() {
+            tasks::close_conn(&self.conn, &self.shared, tasks::CLOSE_NORMAL, "call dropped");
+        }
+    }
+}
+
+/// One established connection to a peer. Clone-able handle; all methods are
+/// sync, non-blocking and safe to call from any thread.
+#[derive(Clone)]
+pub struct Call {
+    inner: Arc<CallInner>,
+}
+
+impl Call {
+    /// Spawn the background tasks on the current runtime. Must be called inside tokio.
+    fn start(conn: Connection, control_send: SendStream, control_recv: RecvStream) -> Call {
+        let handle = Handle::current();
+        let shared = Arc::new(Shared::default());
+        let _ = control_send.set_priority(tasks::CONTROL_PRIORITY);
+
+        let (events_tx, events_rx) = crossbeam_channel::unbounded();
+        let (audio_tx, audio_rx) = crossbeam_channel::bounded(AUDIO_CHANNEL_CAP);
+        let (video_in_tx, video_rx) = crossbeam_channel::bounded(VIDEO_CHANNEL_CAP);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_out_rx) = mpsc::unbounded_channel();
+
+        handle.spawn(tasks::control_reader(conn.clone(), control_recv, events_tx, shared.clone()));
+        handle.spawn(tasks::control_writer(conn.clone(), control_send, control_rx, shared.clone()));
+        handle.spawn(tasks::audio_receiver(conn.clone(), audio_tx));
+        handle.spawn(tasks::video_receiver(conn.clone(), video_in_tx));
+        handle.spawn(tasks::video_sender(conn.clone(), video_out_rx, shared.clone()));
+
+        Call {
+            inner: Arc::new(CallInner {
+                conn,
+                handle,
+                shared,
+                control_tx,
+                video_tx,
+                events_rx,
+                audio_rx,
+                video_rx,
+            }),
+        }
+    }
+
+    /// The peer's public id.
+    pub fn remote_id(&self) -> String {
+        self.inner.conn.remote_id().to_string()
+    }
+
+    /// Current connection stats.
+    pub fn stats(&self) -> ConnStats {
+        let conn = &self.inner.conn;
+        let s = conn.stats();
+        let mut out = ConnStats {
+            lost_packets: s.lost_packets,
+            sent_packets: s.sent_packets,
+            sent_bytes: s.udp_tx.bytes,
+            recv_bytes: s.udp_rx.bytes,
+            video_frames_dropped: self.inner.shared.video_dropped.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        let paths = conn.paths();
+        if let Some(path) = paths.iter().find(|p| p.is_selected()) {
+            let ps = path.stats();
+            out.rtt_ms = ps.rtt.as_millis().min(u32::MAX as u128) as u32;
+            out.congestion_window = ps.cwnd;
+            out.path = if path.is_relay() {
+                PathKind::Relay
+            } else if path.is_ip() {
+                PathKind::Direct
+            } else {
+                PathKind::Unknown
+            };
+        }
+        out
+    }
+
+    /// Queue a control message for the control stream. Errors only if the call is closed.
+    pub fn send_control(&self, msg: Control) -> Result<()> {
+        if self.is_closed() {
+            bail!("call is closed");
+        }
+        self.inner
+            .control_tx
+            .send(WriterCmd::Send(msg))
+            .map_err(|_| anyhow!("call is closed"))
+    }
+
+    /// Control messages and the final `Closed` event. Every clone returns the same receiver.
+    pub fn events(&self) -> Receiver<NetEvent> {
+        self.inner.events_rx.clone()
+    }
+
+    /// Send one audio packet as a QUIC datagram. Never blocks; if the datagram
+    /// can't be sent it is dropped (audio must not be retransmitted).
+    pub fn send_audio(&self, pkt: &AudioPacket) {
+        let conn = &self.inner.conn;
+        let bytes = pkt.to_bytes();
+        match conn.max_datagram_size() {
+            Some(max) if bytes.len() <= max => {}
+            Some(max) => {
+                tracing::trace!(len = bytes.len(), max, "audio packet too large, dropping");
+                return;
+            }
+            None => return, // datagrams unsupported or connection closed
+        }
+        if let Err(e) = conn.send_datagram(bytes::Bytes::from(bytes)) {
+            tracing::trace!("audio datagram dropped: {e}");
+        }
+    }
+
+    /// Incoming audio packets.
+    pub fn audio_rx(&self) -> Receiver<AudioPacket> {
+        self.inner.audio_rx.clone()
+    }
+
+    /// Send one encoded video frame on its own unidirectional stream. Never blocks.
+    /// Drop-old semantics: if earlier frames are still being sent when a newer one
+    /// arrives, reset their streams (unless the in-flight frame is a keyframe and the
+    /// new one is not: let keyframes finish).
+    pub fn send_video(&self, frame: EncodedFrame) {
+        // Fails only once the sender task is gone (connection closed): drop the frame.
+        let _ = self.inner.video_tx.send(frame);
+    }
+
+    /// Incoming fully-received video frames, in arrival order. Frames whose stream
+    /// was reset by the sender are never delivered.
+    pub fn video_rx(&self) -> Receiver<EncodedFrame> {
+        self.inner.video_rx.clone()
+    }
+
+    /// Close the connection with a reason. Idempotent.
+    ///
+    /// Control messages queued before the call (e.g. `Bye`) are flushed first, for at
+    /// most about half a second; the connection is force-closed after one second.
+    pub fn close(&self, reason: &str) {
+        let inner = &self.inner;
+        if inner.shared.closing.swap(true, Ordering::SeqCst) || inner.conn.close_reason().is_some() {
+            return;
+        }
+        info!(%reason, "closing call");
+        {
+            let mut local = inner.shared.local_reason.lock().expect("poisoned");
+            if local.is_none() {
+                *local = Some(reason.to_string());
+            }
+        }
+        if inner.control_tx.send(WriterCmd::Close(reason.to_string())).is_err() {
+            tasks::close_conn(&inner.conn, &inner.shared, tasks::CLOSE_NORMAL, reason);
+            return;
+        }
+        let conn = inner.conn.clone();
+        let shared = inner.shared.clone();
+        let reason = reason.to_string();
+        inner.handle.spawn(async move {
+            tokio::select! {
+                _ = conn.closed() => {}
+                _ = tokio::time::sleep(CLOSE_FALLBACK) => {
+                    tasks::close_conn(&conn, &shared, tasks::CLOSE_NORMAL, &reason);
+                }
+            }
+        });
+    }
+
+    /// True once the connection has closed.
+    ///
+    /// Also true right after [`Call::close`] was called, while the close is in progress.
+    pub fn is_closed(&self) -> bool {
+        self.inner.shared.closing.load(Ordering::SeqCst)
+            || self.inner.shared.closed.load(Ordering::SeqCst)
+            || self.inner.conn.close_reason().is_some()
+    }
+}

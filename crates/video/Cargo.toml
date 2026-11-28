@@ -1,0 +1,18 @@
+[package]
+name = "call-video"
+description = "Screen capture, H.264 coding and bitrate control for call-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+call-proto.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true
+openh264 = "0.9"
+openh264-sys2 = "0.9"
+fast_image_resize = "6"
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2"

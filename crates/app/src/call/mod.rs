@@ -1,0 +1,309 @@
+//! The call controller: owns the network node, the current call and its media
+//! pipelines, and exposes a command channel plus a shared state snapshot to the UI.
+//!
+//! Threads:
+//! * The controller itself is one async task on the tokio runtime ([`controller`]).
+//! * Each call's [`call_net::NetEvent`]s are pumped from their crossbeam channel into the
+//!   controller by a small forwarding thread.
+//! * Media (audio engine, screen sharer, video receiver, bitrate control) runs on one
+//!   dedicated thread per connected call ([`media`]), which also drains the
+//!   incoming audio/video channels.
+//! * The UI only sends [`Command`]s and reads [`UiState`] / the latest video frame.
+
+mod controller;
+pub mod logic;
+mod media;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use call_net::PathKind;
+use call_video::{CaptureSource, DecodedFrame};
+use tokio::sync::mpsc;
+
+use crate::config::{Config, ConfigStore};
+
+/// Where the app is in the call lifecycle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Phase {
+    /// Binding the network node.
+    Starting,
+    /// The node could not start; the UI offers a retry.
+    Failed { error: String },
+    /// Online and ready; calls are accepted in the background.
+    Idle,
+    /// We dialed someone. `ringing` is false while connecting, true once the
+    /// connection is up and we wait for them to answer.
+    Outgoing { peer_label: String, ringing: bool, since: Instant },
+    /// Someone is calling us and waits for Accept / Decline.
+    Incoming { peer_name: String, peer_id: String },
+    InCall,
+    /// The connection dropped; trying to restore it until `deadline`.
+    Reconnecting { deadline: Instant },
+}
+
+impl Phase {
+    pub fn is_in_call(&self) -> bool {
+        matches!(self, Phase::InCall | Phase::Reconnecting { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Error,
+}
+
+/// A message for the user ("Call ended: …", errors).
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub text: String,
+    pub kind: NoticeKind,
+    pub at: Instant,
+}
+
+/// Numbers for the in-call stats overlay. Refreshed about once per second.
+#[derive(Debug, Clone, Default)]
+pub struct CallStats {
+    pub path: PathKind,
+    /// QUIC's RTT estimate.
+    pub rtt_ms: u32,
+    /// Our own Ping/Pong round trip.
+    pub ping_ms: Option<u32>,
+    /// Packet loss over the last second, percent.
+    pub loss_pct: f32,
+    pub sent_kbps: u32,
+    pub recv_kbps: u32,
+    /// Outgoing video (while sharing).
+    pub video_send_kbps: u32,
+    pub video_send_fps: u32,
+    /// Bitrate controller targets (while sharing).
+    pub video_target_kbps: u32,
+    pub video_target_fps: u32,
+    /// Incoming video.
+    pub video_recv_kbps: u32,
+    pub video_recv_fps: u32,
+    pub frames_dropped: u64,
+    pub jitter_buffer_ms: u32,
+    pub packets_lost: u64,
+    pub packets_late: u64,
+}
+
+/// Everything the UI shows about the current call.
+#[derive(Debug, Clone)]
+pub struct CallInfo {
+    pub peer_name: String,
+    pub peer_id: String,
+    pub started: Instant,
+    pub muted: bool,
+    pub peer_muted: bool,
+    /// Name of the source we share, if sharing.
+    pub sharing: Option<String>,
+    /// A share is being started (picker closed, capture not running yet).
+    pub share_starting: bool,
+    /// The peer shares its screen at this resolution.
+    pub remote_share: Option<(u32, u32)>,
+    pub input_level: f32,
+    pub output_level: f32,
+    /// Set when the audio pipeline failed; the call continues without it.
+    pub audio_error: Option<String>,
+    pub stats: CallStats,
+}
+
+impl CallInfo {
+    pub fn new(peer_name: String, peer_id: String, muted: bool) -> Self {
+        Self {
+            peer_name,
+            peer_id,
+            started: Instant::now(),
+            muted,
+            peer_muted: false,
+            sharing: None,
+            share_starting: false,
+            remote_share: None,
+            input_level: 0.0,
+            output_level: 0.0,
+            audio_error: None,
+            stats: CallStats::default(),
+        }
+    }
+}
+
+/// Snapshot shared between the controller and the UI.
+#[derive(Debug, Clone)]
+pub struct UiState {
+    pub phase: Phase,
+    /// Our public id, once the node is up.
+    pub my_id: Option<String>,
+    /// Our invite ticket, once known (fetched in the background after binding).
+    pub ticket: Option<String>,
+    /// Why the ticket isn't available yet, if creating it failed.
+    pub ticket_error: Option<String>,
+    /// Present while connected, reconnecting, and briefly after.
+    pub call: Option<CallInfo>,
+    pub notice: Option<Notice>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self { phase: Phase::Starting, my_id: None, ticket: None, ticket_error: None, call: None, notice: None }
+    }
+}
+
+/// Requests from the UI (or the CLI) to the controller.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Call a ticket or a public id. `label` is what to show while calling.
+    Dial { target: String, label: String },
+    /// Cancel an outgoing call.
+    Cancel,
+    Accept,
+    Decline,
+    HangUp,
+    SetMuted(bool),
+    StartShare(CaptureSource),
+    StopShare,
+    /// Re-read audio settings (denoise, volume) from the config and apply them live.
+    ApplyAudioSettings,
+    /// Restart the audio engine with the configured devices (device changed mid-call).
+    RestartAudio,
+    /// Retry binding the node after a failure.
+    Retry,
+    /// Hang up, close the node and stop.
+    Shutdown,
+}
+
+/// The most recent decoded remote frame. The UI takes it, so each frame is uploaded once.
+#[derive(Clone, Default)]
+pub struct FrameSlot(Arc<Mutex<Option<DecodedFrame>>>);
+
+impl FrameSlot {
+    pub fn put(&self, frame: DecodedFrame) {
+        *lock(&self.0) = Some(frame);
+    }
+
+    pub fn take(&self) -> Option<DecodedFrame> {
+        lock(&self.0).take()
+    }
+
+    pub fn clear(&self) {
+        *lock(&self.0) = None;
+    }
+}
+
+pub type RepaintFn = Arc<dyn Fn() + Send + Sync>;
+
+/// State and resources shared by the controller, media thread and UI.
+#[derive(Clone)]
+pub struct Shared {
+    pub state: Arc<Mutex<UiState>>,
+    pub config: Arc<Mutex<Config>>,
+    pub store: ConfigStore,
+    pub frame: FrameSlot,
+    repaint: RepaintFn,
+}
+
+impl Shared {
+    pub fn new(config: Config, store: ConfigStore, repaint: RepaintFn) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(UiState::default())),
+            config: Arc::new(Mutex::new(config)),
+            store,
+            frame: FrameSlot::default(),
+            repaint,
+        }
+    }
+
+    pub fn repaint(&self) {
+        (self.repaint)();
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, UiState> {
+        lock(&self.state)
+    }
+
+    pub fn snapshot(&self) -> UiState {
+        self.state().clone()
+    }
+
+    pub fn config(&self) -> MutexGuard<'_, Config> {
+        lock(&self.config)
+    }
+
+    /// Mutate state and request a repaint.
+    pub fn update(&self, f: impl FnOnce(&mut UiState)) {
+        f(&mut self.state());
+        self.repaint();
+    }
+
+    /// Mutate the current call's info, if any.
+    pub fn update_call(&self, f: impl FnOnce(&mut CallInfo)) {
+        self.update(|s| {
+            if let Some(c) = s.call.as_mut() {
+                f(c);
+            }
+        });
+    }
+
+    pub fn notify(&self, kind: NoticeKind, text: impl Into<String>) {
+        let text = text.into();
+        match kind {
+            NoticeKind::Info => tracing::info!("{text}"),
+            NoticeKind::Error => tracing::warn!("{text}"),
+        }
+        self.update(|s| s.notice = Some(Notice { text, kind, at: Instant::now() }));
+    }
+
+    /// Change the config and save it. Errors are reported as a notice.
+    pub fn edit_config(&self, f: impl FnOnce(&mut Config)) {
+        let snapshot = {
+            let mut cfg = self.config();
+            f(&mut cfg);
+            cfg.clone()
+        };
+        if let Err(e) = self.store.save(&snapshot) {
+            self.notify(NoticeKind::Error, format!("Couldn't save settings: {e:#}"));
+        }
+    }
+}
+
+/// Lock a mutex, recovering from poisoning (a panicked holder must not take the app down).
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The UI's handle to a running controller.
+#[derive(Clone)]
+pub struct ControllerHandle {
+    tx: mpsc::UnboundedSender<Command>,
+    pub shared: Shared,
+    done: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl ControllerHandle {
+    /// Spawn the controller on `rt`. It starts binding the node immediately.
+    pub fn spawn(rt: &tokio::runtime::Handle, shared: Shared) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ctl = controller::Controller::new(shared.clone(), rx);
+        rt.spawn(async move {
+            ctl.run().await;
+            let _ = done_tx.send(());
+        });
+        Self { tx, shared, done: Arc::new(Mutex::new(Some(done_rx))) }
+    }
+
+    pub fn send(&self, cmd: Command) {
+        if self.tx.send(cmd).is_err() {
+            tracing::warn!("controller is not running");
+        }
+    }
+
+    /// Ask the controller to hang up and shut down, waiting at most `timeout`.
+    pub fn shutdown(&self, timeout: Duration) {
+        self.send(Command::Shutdown);
+        if let Some(rx) = lock(&self.done).take() {
+            let _ = rx.recv_timeout(timeout);
+        }
+    }
+}

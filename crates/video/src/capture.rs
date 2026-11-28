@@ -1,0 +1,228 @@
+//! Windows.Graphics.Capture via `windows-capture`: source listing and the
+//! capture thread feeding the encoder's frame slot.
+
+use std::ffi::c_void;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
+use windows_capture::monitor::Monitor;
+use windows_capture::settings::{
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, GraphicsCaptureItemType,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
+use windows_capture::window::Window;
+
+use crate::sharer::FrameSink;
+use crate::{CaptureSource, SourceKind};
+
+type HandlerError = Box<dyn std::error::Error + Send + Sync>;
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *mut c_void, size: u32) -> i32;
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn IsIconic(hwnd: *mut c_void) -> i32;
+}
+
+/// Minimized windows produce no capture frames until restored.
+fn is_minimized(hwnd: *mut c_void) -> bool {
+    // SAFETY: IsIconic only reads window state; an invalid handle returns 0.
+    unsafe { IsIconic(hwnd) != 0 }
+}
+const DWMWA_CLOAKED: u32 = 14;
+
+/// Cloaked windows (suspended UWP apps, windows on other virtual desktops) are
+/// "visible" but show nothing.
+fn is_cloaked(hwnd: *mut c_void) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: DWMWA_CLOAKED writes a DWORD into the provided buffer.
+    let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
+    hr == 0 && cloaked != 0
+}
+
+pub(crate) fn list_sources() -> Result<Vec<CaptureSource>> {
+    let mut out = Vec::new();
+
+    let primary = Monitor::primary().ok();
+    let monitors = Monitor::enumerate().map_err(|e| anyhow!("enumerate monitors: {e}"))?;
+    for (i, m) in monitors.iter().enumerate() {
+        let size = match (m.width(), m.height()) {
+            (Ok(w), Ok(h)) => format!(" — {w}×{h}"),
+            _ => String::new(),
+        };
+        let primary = if primary == Some(*m) { " (primary)" } else { "" };
+        out.push(CaptureSource {
+            id: i as u64,
+            name: format!("Monitor {}{size}{primary}", i + 1),
+            kind: SourceKind::Monitor,
+        });
+    }
+
+    let own_pid = std::process::id();
+    let windows = Window::enumerate().map_err(|e| anyhow!("enumerate windows: {e}"))?;
+    for w in windows {
+        let Ok(title) = w.title() else { continue };
+        let title = title.trim();
+        if title.is_empty()
+            || w.process_id().is_ok_and(|p| p == own_pid)
+            || is_cloaked(w.as_raw_hwnd())
+            || is_minimized(w.as_raw_hwnd())
+            || !matches!((w.width(), w.height()), (Ok(x), Ok(y)) if x > 0 && y > 0)
+        {
+            continue;
+        }
+        out.push(CaptureSource {
+            id: w.as_raw_hwnd() as usize as u64,
+            name: title.to_string(),
+            kind: SourceKind::Window,
+        });
+    }
+    Ok(out)
+}
+
+enum Target {
+    Monitor(Monitor),
+    Window(Window),
+}
+
+fn resolve(source: &CaptureSource) -> Result<Target> {
+    Ok(match source.kind {
+        SourceKind::Monitor => {
+            let monitors = Monitor::enumerate().map_err(|e| anyhow!("enumerate monitors: {e}"))?;
+            let m = monitors.get(source.id as usize).with_context(|| format!("monitor {} not found", source.id))?;
+            Target::Monitor(*m)
+        }
+        SourceKind::Window => {
+            let w = Window::from_raw_hwnd(source.id as usize as *mut c_void);
+            if !w.is_valid() {
+                bail!("window \"{}\" is gone", source.name);
+            }
+            Target::Window(w)
+        }
+    })
+}
+
+/// Size in physical pixels of what Windows.Graphics.Capture will deliver.
+fn item_size(target: &Target) -> Result<(u32, u32)> {
+    let item: GraphicsCaptureItemType = match target {
+        Target::Monitor(m) => (*m).try_into(),
+        Target::Window(w) => (*w).try_into(),
+    }
+    .map_err(|e| anyhow!("create capture item: {e}"))?;
+    let item = match &item {
+        GraphicsCaptureItemType::Monitor((i, _)) | GraphicsCaptureItemType::Window((i, _)) => i,
+        GraphicsCaptureItemType::Unknown((i, _)) => i,
+    };
+    let size = item.Size().map_err(|e| anyhow!("capture item size: {e}"))?;
+    anyhow::ensure!(size.Width > 0 && size.Height > 0, "capture source has no area");
+    Ok((size.Width as u32, size.Height as u32))
+}
+
+struct Handler {
+    sink: FrameSink,
+}
+
+impl GraphicsCaptureApiHandler for Handler {
+    type Flags = FrameSink;
+    type Error = HandlerError;
+
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Self { sink: ctx.flags })
+    }
+
+    fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), Self::Error> {
+        if self.sink.0.stopping() {
+            control.stop();
+            return Ok(());
+        }
+        let mut buf = frame.buffer()?;
+        let (w, h, pitch) = (buf.width(), buf.height(), buf.row_pitch() as usize);
+        self.sink.push_bgra(buf.as_raw_buffer(), w, h, pitch);
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        tracing::info!("capture source closed");
+        self.sink.capture_ended();
+        Ok(())
+    }
+}
+
+/// A running capture thread.
+pub(crate) struct Capture {
+    control: Option<CaptureControl<Handler, HandlerError>>,
+}
+
+impl Capture {
+    /// Resolve the source and return its capture size, plus a starter that begins
+    /// capturing into a sink (split so the encoder can be sized first).
+    pub(crate) fn prepare(source: &CaptureSource) -> Result<(u32, u32, PreparedCapture)> {
+        let target = resolve(source)?;
+        let (w, h) = item_size(&target)?;
+        Ok((w, h, PreparedCapture { target }))
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(c) = self.control.take()
+            && let Err(e) = c.stop()
+        {
+            tracing::warn!("stopping capture: {e}");
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(crate) struct PreparedCapture {
+    target: Target,
+}
+
+impl PreparedCapture {
+    pub(crate) fn start(self, sink: FrameSink, fps: u32) -> Result<Capture> {
+        let cursor = if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
+            CursorCaptureSettings::WithCursor
+        } else {
+            CursorCaptureSettings::Default // the OS default also draws the cursor
+        };
+        // Let the OS coalesce updates at the target rate (it then delivers the latest
+        // content, so a final change before the screen goes static is never lost).
+        let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+            MinimumUpdateIntervalSettings::Custom(Duration::from_secs(1) / fps.max(1))
+        } else {
+            MinimumUpdateIntervalSettings::Default
+        };
+        let control = match self.target {
+            Target::Monitor(m) => Handler::start_free_threaded(settings(m, cursor, interval, sink)),
+            Target::Window(w) => Handler::start_free_threaded(settings(w, cursor, interval, sink)),
+        }
+        .map_err(|e| anyhow!("start screen capture: {e}"))?;
+        Ok(Capture { control: Some(control) })
+    }
+}
+
+fn settings<T: TryInto<GraphicsCaptureItemType>>(
+    item: T,
+    cursor: CursorCaptureSettings,
+    interval: MinimumUpdateIntervalSettings,
+    sink: FrameSink,
+) -> Settings<FrameSink, T> {
+    Settings::new(
+        item,
+        cursor,
+        DrawBorderSettings::Default,
+        SecondaryWindowSettings::Default,
+        interval,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        sink,
+    )
+}

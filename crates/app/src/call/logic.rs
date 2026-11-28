@@ -1,0 +1,281 @@
+//! Pure decision helpers for the controller and UI, kept free of I/O so they can be unit tested.
+
+use std::time::Duration;
+
+use call_net::ConnStats;
+use call_video::LinkSample;
+
+/// How long a fresh incoming connection has to send its `Hello`.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an outgoing or incoming call rings before giving up.
+pub const RING_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long we try to restore a dropped call.
+pub const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+
+/// What the controller is doing, as far as an incoming call is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity<'a> {
+    Idle,
+    /// Ringing, dialing, or in a call with this peer (`None` while dialing before connect).
+    Busy { peer_id: Option<&'a str> },
+    /// Waiting for `peer_id` to call back after a drop.
+    AwaitingReconnect { peer_id: &'a str },
+    /// Not ready (still starting).
+    Unavailable,
+}
+
+/// Inputs for deciding what to do with an incoming call once its `Hello` arrived.
+#[derive(Debug, Clone, Copy)]
+pub struct IncomingCtx<'a> {
+    pub activity: Activity<'a>,
+    pub peer_id: &'a str,
+    pub peer_version: u16,
+    pub our_version: u16,
+    pub only_contacts: bool,
+    pub is_contact: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncomingDecision {
+    /// Show the Accept / Decline prompt.
+    Ring,
+    /// Same peer coming back after a drop: accept without asking.
+    Resume,
+    Decline(String),
+}
+
+pub fn decide_incoming(ctx: IncomingCtx<'_>) -> IncomingDecision {
+    if ctx.peer_version != ctx.our_version {
+        return IncomingDecision::Decline(format!(
+            "incompatible app version (they use protocol v{}, we use v{})",
+            ctx.peer_version, ctx.our_version
+        ));
+    }
+    match ctx.activity {
+        Activity::AwaitingReconnect { peer_id } if peer_id == ctx.peer_id => IncomingDecision::Resume,
+        // The peer redialed before we noticed the old connection died.
+        Activity::Busy { peer_id: Some(p) } if p == ctx.peer_id => IncomingDecision::Resume,
+        Activity::Busy { .. } | Activity::AwaitingReconnect { .. } => {
+            IncomingDecision::Decline("busy in another call".into())
+        }
+        Activity::Unavailable => IncomingDecision::Decline("not ready yet".into()),
+        Activity::Idle if ctx.only_contacts && !ctx.is_contact => {
+            IncomingDecision::Decline("only accepting calls from contacts".into())
+        }
+        Activity::Idle => IncomingDecision::Ring,
+    }
+}
+
+/// What to do when an established call's connection closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Clean end (the peer said Bye, or we hung up).
+    End,
+    /// We dialed: redial until the window ends.
+    Redial,
+    /// They dialed: wait for them to call back.
+    WaitForPeer,
+}
+
+pub fn on_close(got_bye: bool, we_are_caller: bool) -> CloseAction {
+    match (got_bye, we_are_caller) {
+        (true, _) => CloseAction::End,
+        (false, true) => CloseAction::Redial,
+        (false, false) => CloseAction::WaitForPeer,
+    }
+}
+
+/// Link health since the previous stats poll. Counters are cumulative per
+/// connection, so a reconnect resets them; saturating math keeps the deltas sane.
+pub fn link_sample(prev: Option<&ConnStats>, cur: &ConnStats) -> LinkSample {
+    let (lost, sent, dropped) = match prev {
+        Some(p) => (
+            cur.lost_packets.saturating_sub(p.lost_packets),
+            cur.sent_packets.saturating_sub(p.sent_packets),
+            cur.video_frames_dropped.saturating_sub(p.video_frames_dropped),
+        ),
+        None => (0, 0, 0),
+    };
+    LinkSample { rtt_ms: cur.rtt_ms, lost_delta: lost, sent_delta: sent, dropped_frames_delta: dropped }
+}
+
+pub fn loss_pct(sample: &LinkSample) -> f32 {
+    if sample.sent_delta == 0 {
+        0.0
+    } else {
+        (sample.lost_delta as f32 / sample.sent_delta as f32 * 100.0).min(100.0)
+    }
+}
+
+/// Bytes over an interval → kilobits per second.
+pub fn kbps(bytes: u64, interval: Duration) -> u32 {
+    let secs = interval.as_secs_f64();
+    if secs <= 0.0 {
+        return 0;
+    }
+    (bytes as f64 * 8.0 / 1000.0 / secs).round() as u32
+}
+
+/// Clean up a pasted ticket or id: strip whitespace (also inside, since chat apps
+/// wrap long strings), surrounding quotes, backticks and angle brackets.
+pub fn normalize_target(input: &str) -> Result<String, &'static str> {
+    let trim_chars: &[char] = &['"', '\'', '`', '<', '>', '“', '”', '‘', '’'];
+    let cleaned: String = input
+        .trim()
+        .trim_matches(trim_chars)
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+        .collect();
+    let cleaned = cleaned.trim_matches(trim_chars).to_string();
+    if cleaned.is_empty() {
+        return Err("Paste an invite code first.");
+    }
+    if cleaned.len() < 16 {
+        return Err("That invite code looks too short.");
+    }
+    Ok(cleaned)
+}
+
+/// A short, readable form of a public id for display.
+pub fn short_id(id: &str) -> String {
+    let n = id.chars().count();
+    if n <= 12 {
+        id.to_string()
+    } else {
+        let head: String = id.chars().take(6).collect();
+        let tail: String = id.chars().skip(n - 4).collect();
+        format!("{head}…{tail}")
+    }
+}
+
+/// Call timer text: `m:ss`, or `h:mm:ss` after an hour.
+pub fn format_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx<'a>(activity: Activity<'a>) -> IncomingCtx<'a> {
+        IncomingCtx {
+            activity,
+            peer_id: "peer",
+            peer_version: 1,
+            our_version: 1,
+            only_contacts: false,
+            is_contact: false,
+        }
+    }
+
+    #[test]
+    fn incoming_rings_when_idle() {
+        assert_eq!(decide_incoming(ctx(Activity::Idle)), IncomingDecision::Ring);
+    }
+
+    #[test]
+    fn incoming_version_mismatch_declines() {
+        let mut c = ctx(Activity::Idle);
+        c.peer_version = 2;
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("version")));
+        // Even a reconnecting peer must match versions.
+        let mut c = ctx(Activity::AwaitingReconnect { peer_id: "peer" });
+        c.peer_version = 2;
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
+    }
+
+    #[test]
+    fn incoming_busy_declines_other_peers() {
+        let c = ctx(Activity::Busy { peer_id: Some("someone-else") });
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("busy")));
+        let c = ctx(Activity::Busy { peer_id: None });
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
+        let c = ctx(Activity::AwaitingReconnect { peer_id: "someone-else" });
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
+        let c = ctx(Activity::Unavailable);
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
+    }
+
+    #[test]
+    fn incoming_same_peer_resumes() {
+        assert_eq!(
+            decide_incoming(ctx(Activity::AwaitingReconnect { peer_id: "peer" })),
+            IncomingDecision::Resume
+        );
+        assert_eq!(decide_incoming(ctx(Activity::Busy { peer_id: Some("peer") })), IncomingDecision::Resume);
+    }
+
+    #[test]
+    fn incoming_contacts_only() {
+        let mut c = ctx(Activity::Idle);
+        c.only_contacts = true;
+        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("contacts")));
+        c.is_contact = true;
+        assert_eq!(decide_incoming(c), IncomingDecision::Ring);
+    }
+
+    #[test]
+    fn close_actions() {
+        assert_eq!(on_close(true, true), CloseAction::End);
+        assert_eq!(on_close(true, false), CloseAction::End);
+        assert_eq!(on_close(false, true), CloseAction::Redial);
+        assert_eq!(on_close(false, false), CloseAction::WaitForPeer);
+    }
+
+    #[test]
+    fn link_sample_deltas() {
+        let a = ConnStats { lost_packets: 5, sent_packets: 100, video_frames_dropped: 1, ..Default::default() };
+        let b = ConnStats {
+            rtt_ms: 40,
+            lost_packets: 7,
+            sent_packets: 150,
+            video_frames_dropped: 4,
+            ..Default::default()
+        };
+        let s = link_sample(Some(&a), &b);
+        assert_eq!((s.rtt_ms, s.lost_delta, s.sent_delta, s.dropped_frames_delta), (40, 2, 50, 3));
+        assert!((loss_pct(&s) - 4.0).abs() < 1e-4);
+        // Counters reset (new connection): no underflow.
+        let s = link_sample(Some(&b), &a);
+        assert_eq!((s.lost_delta, s.sent_delta), (0, 0));
+        assert_eq!(loss_pct(&s), 0.0);
+        let s = link_sample(None, &b);
+        assert_eq!(s.sent_delta, 0);
+    }
+
+    #[test]
+    fn kbps_math() {
+        assert_eq!(kbps(125_000, Duration::from_secs(1)), 1000);
+        assert_eq!(kbps(125_000, Duration::from_millis(500)), 2000);
+        assert_eq!(kbps(1, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn normalize_trims_pasted_tickets() {
+        let t = "endpointabcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(normalize_target(&format!("  {t}\n")).unwrap(), t);
+        assert_eq!(normalize_target(&format!("\"{t}\"")).unwrap(), t);
+        assert_eq!(normalize_target(&format!("`{t}`")).unwrap(), t);
+        assert_eq!(normalize_target(&format!("“{t}”")).unwrap(), t);
+        // Line-wrapped by a chat app.
+        assert_eq!(normalize_target(&format!("{}\n{}", &t[..20], &t[20..])).unwrap(), t);
+        assert_eq!(normalize_target(&format!("\u{200b}{t}")).unwrap(), t);
+        assert!(normalize_target("   ").is_err());
+        assert!(normalize_target("abc").is_err());
+    }
+
+    #[test]
+    fn short_ids() {
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id("0123456789abcdef"), "012345…cdef");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(format_duration(Duration::from_secs(0)), "0:00");
+        assert_eq!(format_duration(Duration::from_secs(75)), "1:15");
+        assert_eq!(format_duration(Duration::from_secs(3600 + 62)), "1:01:02");
+    }
+}
