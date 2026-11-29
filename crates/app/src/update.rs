@@ -1,9 +1,12 @@
 //! Self-update from GitHub Releases.
 //!
-//! The latest release of [`REPO`] is checked a few seconds after launch and then
-//! every few hours. If its tag (`v1.2.3`) is newer than this build, the
-//! [`ASSET_NAME`] asset is downloaded next to the running exe, checked against
-//! the `<asset>.sha256` file published with it, and swapped in:
+//! Releases of [`REPO`] are checked a few seconds after launch and then every
+//! few hours. On the [`UpdateChannel::Stable`] channel, only stable tags
+//! (`v1.2.3`) are considered; on [`UpdateChannel::Beta`], GitHub pre-releases
+//! (`v1.2.3-beta.1`, etc.) are included too. If a matching release is newer
+//! than this build, the [`ASSET_NAME`] asset is downloaded next to the running
+//! exe, checked against the `<asset>.sha256` file published with it, and
+//! swapped in:
 //!
 //! 1. the running `call-app.exe` is renamed to `call-app.exe.old` (Windows allows
 //!    renaming a running exe, just not overwriting it),
@@ -25,6 +28,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::call::{Phase, Shared, lock};
+use crate::config::UpdateChannel;
 
 /// `owner/name` of the GitHub repository whose releases are installed.
 /// Override at build time with the `CALL_APP_UPDATE_REPO` environment variable.
@@ -42,6 +46,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const BUSY_RETRY: Duration = Duration::from_secs(60);
 /// Refuse absurd downloads (the exe is a few tens of MB).
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+/// Upper bound on GitHub release pages fetched on the Beta channel (100 releases/page).
+const MAX_RELEASE_PAGES: usize = 3;
 
 /// The path this process was started from, captured by [`init`] before any rename.
 static EXE_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -54,11 +60,19 @@ pub fn current_version() -> Version {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub version: Version,
+    /// True if published as a GitHub pre-release or with a semver pre-release suffix.
+    pub prerelease: bool,
     /// The release page, for a manual download if installing fails.
     pub page_url: String,
     asset_url: String,
     asset_size: u64,
     checksum_url: String,
+}
+
+impl Release {
+    fn allowed_on(&self, channel: UpdateChannel) -> bool {
+        !self.prerelease || channel == UpdateChannel::Beta
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -172,37 +186,99 @@ pub fn http_client() -> Result<reqwest::Client> {
         .context("creating the HTTP client")
 }
 
-/// The latest release, if it is newer than this build.
-pub async fn check_latest(client: &reqwest::Client) -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .context("couldn't reach GitHub")?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // No release published yet.
-        return Ok(None);
+/// Extract the `rel="next"` URL from a GitHub `Link` header.
+fn next_page_url(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let link = headers.get(reqwest::header::LINK)?.to_str().ok()?;
+    for part in link.split(',') {
+        let mut segments = part.split(';');
+        let url = segments.next()?.trim();
+        let is_next = segments.any(|s| s.trim() == r#"rel="next""#);
+        if is_next
+            && let Some(inner) = url.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+            && inner.starts_with("https://api.github.com/")
+        {
+            return Some(inner.to_string());
+        }
     }
-    let resp = resp
-        .error_for_status()
-        .context("GitHub refused the update check")?;
-    let gh: GhRelease = resp.json().await.context("reading the release info")?;
-    parse_release(gh, &current_version())
+    None
 }
 
-fn parse_release(gh: GhRelease, current: &Version) -> Result<Option<Release>> {
-    if gh.draft || gh.prerelease {
-        return Ok(None);
+/// The latest matching release for `channel`, if it is newer than this build.
+pub async fn check_latest(
+    client: &reqwest::Client,
+    channel: UpdateChannel,
+) -> Result<Option<Release>> {
+    let current = current_version();
+    match channel {
+        UpdateChannel::Stable => {
+            let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+            let resp = client
+                .get(&url)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .context("couldn't reach GitHub")?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                // No release published yet.
+                return Ok(None);
+            }
+            let resp = resp
+                .error_for_status()
+                .context("GitHub refused the update check")?;
+            let gh: GhRelease = resp.json().await.context("reading the release info")?;
+            parse_release(gh, &current, channel)
+        }
+        UpdateChannel::Beta => {
+            let mut url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
+            let mut all = Vec::new();
+            for _ in 0..MAX_RELEASE_PAGES {
+                let resp = client
+                    .get(&url)
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                    .timeout(Duration::from_secs(20))
+                    .send()
+                    .await
+                    .context("couldn't reach GitHub")?;
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    break;
+                }
+                let resp = resp
+                    .error_for_status()
+                    .context("GitHub refused the update check")?;
+                let next = next_page_url(resp.headers());
+                let page: Vec<GhRelease> =
+                    resp.json().await.context("reading the release list")?;
+                let empty = page.is_empty();
+                all.extend(page);
+                match next {
+                    Some(next_url) if !empty => url = next_url,
+                    _ => break,
+                }
+            }
+            select_release(all, &current, channel)
+        }
     }
+}
+
+fn parse_tag_version(tag: &str) -> Result<Version> {
+    let tag = tag.trim();
+    Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+        .with_context(|| format!("release tag {tag:?} is not a version like v1.2.3"))
+}
+
+fn is_eligible(gh: &GhRelease, version: &Version, current: &Version, channel: UpdateChannel) -> bool {
+    if gh.draft || version.cmp_precedence(current).is_le() {
+        return false;
+    }
+    match channel {
+        UpdateChannel::Stable => !gh.prerelease && version.pre.is_empty(),
+        UpdateChannel::Beta => true,
+    }
+}
+
+fn release_from_gh(gh: GhRelease, version: Version) -> Result<Release> {
     let tag = gh.tag_name.trim();
-    let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag))
-        .with_context(|| format!("release tag {tag:?} is not a version like v1.2.3"))?;
-    if version <= *current || !version.pre.is_empty() {
-        return Ok(None);
-    }
     let find = |name: &str| gh.assets.iter().find(|a| a.name == name);
     let Some(asset) = find(ASSET_NAME) else {
         bail!("release {tag} has no {ASSET_NAME}");
@@ -211,13 +287,81 @@ fn parse_release(gh: GhRelease, current: &Version) -> Result<Option<Release>> {
     let Some(checksum) = find(&checksum_name) else {
         bail!("release {tag} has no {checksum_name}");
     };
-    Ok(Some(Release {
+    Ok(Release {
+        prerelease: gh.prerelease || !version.pre.is_empty(),
         version,
         page_url: gh.html_url,
         asset_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
         checksum_url: checksum.browser_download_url.clone(),
-    }))
+    })
+}
+
+fn parse_release(
+    gh: GhRelease,
+    current: &Version,
+    channel: UpdateChannel,
+) -> Result<Option<Release>> {
+    if gh.draft || (channel == UpdateChannel::Stable && gh.prerelease) {
+        return Ok(None);
+    }
+    let version = parse_tag_version(&gh.tag_name)?;
+    if !is_eligible(&gh, &version, current, channel) {
+        return Ok(None);
+    }
+    release_from_gh(gh, version).map(Some)
+}
+
+fn select_release(
+    releases: Vec<GhRelease>,
+    current: &Version,
+    channel: UpdateChannel,
+) -> Result<Option<Release>> {
+    let mut best: Option<Release> = None;
+    let mut rejected_best: Option<(Version, anyhow::Error)> = None;
+
+    for gh in releases {
+        if gh.draft || (channel == UpdateChannel::Stable && gh.prerelease) {
+            continue;
+        }
+        let version = match parse_tag_version(&gh.tag_name) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("skipping release: {e}");
+                continue;
+            }
+        };
+        if !is_eligible(&gh, &version, current, channel) {
+            continue;
+        }
+        match release_from_gh(gh, version.clone()) {
+            Ok(rel) => {
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| rel.version.cmp_precedence(&cur.version).is_gt())
+                {
+                    best = Some(rel);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("skipping incomplete release: {e}");
+                if rejected_best
+                    .as_ref()
+                    .is_none_or(|(v, _)| version.cmp_precedence(v).is_gt())
+                {
+                    rejected_best = Some((version, e));
+                }
+            }
+        }
+    }
+
+    if let Some(rel) = best {
+        return Ok(Some(rel));
+    }
+    if let Some((_, err)) = rejected_best {
+        return Err(err);
+    }
+    Ok(None)
 }
 
 /// Accepts `sha256sum` output (`<hex>  <file>`, one or more lines) or a bare hash.
@@ -379,6 +523,10 @@ pub struct Updater {
 struct Inner {
     status: Mutex<Status>,
     busy: AtomicBool,
+    /// Set when the update channel changes so a busy check or call-wait re-checks.
+    recheck: AtomicBool,
+    /// Wakes a task sleeping in `BUSY_RETRY` when the channel changes.
+    wake: tokio::sync::Notify,
     restart: AtomicBool,
     rt: tokio::runtime::Handle,
     shared: Shared,
@@ -389,7 +537,7 @@ struct BusyGuard<'a>(&'a AtomicBool);
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -399,6 +547,8 @@ impl Updater {
             inner: Arc::new(Inner {
                 status: Mutex::new(Status::Idle),
                 busy: AtomicBool::new(false),
+                recheck: AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
                 restart: AtomicBool::new(false),
                 rt: rt.clone(),
                 shared,
@@ -417,6 +567,10 @@ impl Updater {
 
     fn auto_enabled(&self) -> bool {
         self.inner.shared.config().auto_update
+    }
+
+    fn channel(&self) -> UpdateChannel {
+        self.inner.shared.config().update_channel
     }
 
     /// Ringing or in a call: don't take bandwidth from it.
@@ -449,29 +603,103 @@ impl Updater {
         self.inner.rt.spawn(async move { this.run(install).await });
     }
 
-    /// Install the update found by the last check.
-    pub fn install_available(&self) {
-        let Status::Available(rel) = self.status() else {
-            return;
-        };
-        let this = self.clone();
-        self.inner.rt.spawn(async move {
-            if this.inner.busy.swap(true, Ordering::AcqRel) {
+    /// Call after changing `config.update_channel`: clears any stale check result
+    /// immediately and schedules a fresh check for the new channel, even if a
+    /// previous check or call-wait is still busy.
+    pub fn on_channel_changed(&self) {
+        let mut cleared = false;
+        {
+            let mut status = lock(&self.inner.status);
+            if matches!(*status, Status::Downloading { .. } | Status::Installed(_)) {
                 return;
             }
-            let _guard = BusyGuard(&this.inner.busy);
-            match http_client() {
-                Ok(client) => this.install_with(&client, rel).await,
-                Err(e) => this.fail(e, Some(rel.page_url)),
+            if !matches!(*status, Status::Idle | Status::Checking) {
+                *status = Status::Idle;
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.inner.shared.repaint();
+        }
+        self.inner.recheck.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_waiters();
+        self.check(false);
+    }
+
+    /// Atomically claim `Status::Available` and transition to `Downloading` if the
+    /// release is still allowed on the current channel.
+    fn claim_available_for_download(&self, expected: Option<&Release>) -> Option<Release> {
+        let mut status = lock(&self.inner.status);
+        let Status::Available(rel) = status.clone() else {
+            return None;
+        };
+        if let Some(exp) = expected
+            && &rel != exp
+        {
+            return None;
+        }
+        if !rel.allowed_on(self.channel()) {
+            *status = Status::Idle;
+            drop(status);
+            self.inner.shared.repaint();
+            return None;
+        }
+        *status = Status::Downloading {
+            version: rel.version.clone(),
+            progress: 0.0,
+        };
+        drop(status);
+        self.inner.shared.repaint();
+        Some(rel)
+    }
+
+    /// Install the update found by the last check, if it still matches the active channel.
+    pub fn install_available(&self) {
+        let this = self.clone();
+        self.inner.rt.spawn(async move {
+            if this.inner.busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            {
+                let _guard = BusyGuard(&this.inner.busy);
+                let Some(rel) = this.claim_available_for_download(None) else {
+                    return;
+                };
+                match http_client() {
+                    Ok(client) => this.install_with(&client, rel).await,
+                    Err(e) => this.fail(e, Some(rel.page_url)),
+                }
+            }
+            if this.inner.recheck.load(Ordering::SeqCst)
+                && !matches!(this.status(), Status::Installed(_))
+            {
+                this.check(false);
             }
         });
     }
 
-    async fn run(&self, install: bool) {
-        if self.inner.busy.swap(true, Ordering::AcqRel) {
+    async fn run(&self, mut install: bool) {
+        loop {
+            if self.inner.busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            {
+                let _guard = BusyGuard(&self.inner.busy);
+                self.run_once(install).await;
+            }
+            // If `on_channel_changed` set `recheck` right as we released `busy`,
+            // pick it up so the new channel is always checked.
+            if self.inner.recheck.load(Ordering::SeqCst)
+                && !matches!(self.status(), Status::Installed(_))
+            {
+                install = false;
+                continue;
+            }
             return;
         }
-        let _guard = BusyGuard(&self.inner.busy);
+    }
+
+    async fn run_once(&self, mut install: bool) {
         if matches!(self.status(), Status::Installed(_)) {
             return; // already done; waiting for a restart
         }
@@ -479,24 +707,67 @@ impl Updater {
             Ok(c) => c,
             Err(e) => return self.fail(e, None),
         };
-        self.set(Status::Checking);
-        let rel = match check_latest(&client).await {
-            Ok(Some(rel)) => rel,
-            Ok(None) => return self.set(Status::UpToDate),
-            Err(e) => return self.fail(e, None),
-        };
-        tracing::info!("update available: {}", rel.version);
-        self.set(Status::Available(rel.clone()));
-        if !install {
-            return;
-        }
-        while self.call_active() {
-            tokio::time::sleep(BUSY_RETRY).await;
-            if !self.auto_enabled() || self.status() != Status::Available(rel.clone()) {
+        loop {
+            self.inner.recheck.store(false, Ordering::SeqCst);
+            let channel = self.channel();
+            self.set(Status::Checking);
+            let res = check_latest(&client, channel).await;
+            if self.channel() != channel || self.inner.recheck.load(Ordering::SeqCst) {
+                install = false;
+                continue;
+            }
+            let rel = match res {
+                Ok(Some(rel)) => rel,
+                Ok(None) => return self.set(Status::UpToDate),
+                Err(e) => return self.fail(e, None),
+            };
+            tracing::info!("update available ({channel:?}): {}", rel.version);
+            self.set(Status::Available(rel.clone()));
+            if !install {
+                if self.inner.recheck.load(Ordering::SeqCst) {
+                    continue;
+                }
                 return;
             }
+            let mut channel_changed = false;
+            while self.call_active() {
+                let notified = self.inner.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.channel() != channel || self.inner.recheck.load(Ordering::SeqCst) {
+                    channel_changed = true;
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(BUSY_RETRY) => {}
+                    _ = &mut notified => {}
+                }
+                if self.channel() != channel || self.inner.recheck.load(Ordering::SeqCst) {
+                    channel_changed = true;
+                    break;
+                }
+                if !self.auto_enabled() || self.status() != Status::Available(rel.clone()) {
+                    return;
+                }
+            }
+            if channel_changed {
+                install = false;
+                continue;
+            }
+            if self.channel() != channel || self.inner.recheck.load(Ordering::SeqCst) {
+                install = false;
+                continue;
+            }
+            let Some(rel) = self.claim_available_for_download(Some(&rel)) else {
+                if self.channel() != channel || self.inner.recheck.load(Ordering::SeqCst) {
+                    install = false;
+                    continue;
+                }
+                return;
+            };
+            self.install_with(&client, rel).await;
+            return;
         }
-        self.install_with(&client, rel).await;
     }
 
     async fn install_with(&self, client: &reqwest::Client, rel: Release) {
@@ -540,15 +811,20 @@ impl Updater {
 
 // ---------------------------------------------------------------- CLI
 
-/// `call-app update [--check]`.
-pub fn run_cli(rt: &tokio::runtime::Handle, check_only: bool) -> Result<()> {
+/// `call-app update [--check] [--channel stable|beta]`.
+pub fn run_cli(
+    rt: &tokio::runtime::Handle,
+    check_only: bool,
+    channel: UpdateChannel,
+) -> Result<()> {
     rt.block_on(async {
         let client = http_client()?;
         println!(
-            "call-app {} — checking github.com/{REPO}…",
-            current_version()
+            "call-app {} ({}) — checking github.com/{REPO}…",
+            current_version(),
+            channel.label().to_lowercase(),
         );
-        let Some(rel) = check_latest(&client).await? else {
+        let Some(rel) = check_latest(&client, channel).await? else {
             println!("You're on the latest version.");
             return Ok(());
         };
@@ -594,43 +870,262 @@ mod tests {
         }
     }
 
+    fn gh_pre(tag: &str, assets: &[&str]) -> GhRelease {
+        let mut r = gh(tag, assets);
+        r.prerelease = true;
+        r
+    }
+
     const BOTH: &[&str] = &[ASSET_NAME, "call-app-windows-x86_64.exe.sha256"];
 
     #[test]
     fn newer_release_is_offered() {
         let cur = Version::new(0, 1, 0);
-        let rel = parse_release(gh("v0.2.0", BOTH), &cur).unwrap().unwrap();
+        let rel = parse_release(gh("v0.2.0", BOTH), &cur, UpdateChannel::Stable)
+            .unwrap()
+            .unwrap();
         assert_eq!(rel.version, Version::new(0, 2, 0));
         assert_eq!(rel.asset_size, 42);
         assert!(rel.asset_url.ends_with(ASSET_NAME));
         assert!(rel.checksum_url.ends_with(".sha256"));
         // Tags without the "v" work too.
-        assert!(parse_release(gh("0.1.1", BOTH), &cur).unwrap().is_some());
+        assert!(
+            parse_release(gh("0.1.1", BOTH), &cur, UpdateChannel::Stable)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
-    fn same_older_and_prerelease_are_ignored() {
+    fn same_older_and_prerelease_are_ignored_on_stable() {
         let cur = Version::new(0, 2, 0);
-        assert_eq!(parse_release(gh("v0.2.0", BOTH), &cur).unwrap(), None);
-        assert_eq!(parse_release(gh("v0.1.9", BOTH), &cur).unwrap(), None);
         assert_eq!(
-            parse_release(gh("v0.3.0-beta.1", BOTH), &cur).unwrap(),
+            parse_release(gh("v0.2.0", BOTH), &cur, UpdateChannel::Stable).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_release(gh("v0.1.9", BOTH), &cur, UpdateChannel::Stable).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_release(gh("v0.3.0-beta.1", BOTH), &cur, UpdateChannel::Stable).unwrap(),
             None
         );
         let mut draft = gh("v9.0.0", BOTH);
         draft.draft = true;
-        assert_eq!(parse_release(draft, &cur).unwrap(), None);
-        let mut pre = gh("v9.0.0", BOTH);
-        pre.prerelease = true;
-        assert_eq!(parse_release(pre, &cur).unwrap(), None);
+        assert_eq!(
+            parse_release(draft, &cur, UpdateChannel::Stable).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_release(gh_pre("v9.0.0", BOTH), &cur, UpdateChannel::Stable).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn beta_channel_selects_highest_prerelease_or_stable() {
+        let cur = Version::new(0, 2, 0);
+        let mut draft = gh_pre("v9.0.0-beta.1", BOTH);
+        draft.draft = true;
+        // Hotfix v0.2.1 appears first (newer created_at), but v0.3.0-beta.10 has higher semver.
+        let releases = vec![
+            gh("v0.2.1", BOTH),
+            gh_pre("v0.3.0-beta.2", BOTH),
+            gh_pre("v0.3.0-beta.10", BOTH),
+            gh_pre("v0.3.0-beta.1", BOTH),
+            gh("nightly", BOTH),
+            draft,
+        ];
+        let rel = select_release(releases, &cur, UpdateChannel::Beta)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel.version, Version::parse("0.3.0-beta.10").unwrap());
+    }
+
+    #[test]
+    fn beta_channel_upgrades_across_betas_and_graduates_to_stable() {
+        let beta1 = Version::parse("0.3.0-beta.1").unwrap();
+        // Same beta is ignored.
+        assert_eq!(
+            select_release(
+                vec![gh_pre("v0.3.0-beta.1", BOTH), gh("v0.2.0", BOTH)],
+                &beta1,
+                UpdateChannel::Beta,
+            )
+            .unwrap(),
+            None
+        );
+        // Newer beta is offered.
+        let rel = select_release(
+            vec![gh_pre("v0.3.0-beta.2", BOTH), gh_pre("v0.3.0-beta.1", BOTH)],
+            &beta1,
+            UpdateChannel::Beta,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rel.version, Version::parse("0.3.0-beta.2").unwrap());
+        // Final stable release supersedes beta.
+        let rel = select_release(
+            vec![gh_pre("v0.3.0-beta.2", BOTH), gh("v0.3.0", BOTH)],
+            &beta1,
+            UpdateChannel::Beta,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rel.version, Version::new(0, 3, 0));
+    }
+
+    #[test]
+    fn switching_from_beta_to_stable_waits_for_newer_stable() {
+        let beta1 = Version::parse("0.3.0-beta.1").unwrap();
+        // Does not silently downgrade to older stable or install newer betas.
+        assert_eq!(
+            parse_release(gh("v0.2.0", BOTH), &beta1, UpdateChannel::Stable).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_release(gh_pre("v0.3.0-beta.2", BOTH), &beta1, UpdateChannel::Stable).unwrap(),
+            None
+        );
+        // Picks up the stable release once it ships.
+        let rel = parse_release(gh("v0.3.0", BOTH), &beta1, UpdateChannel::Stable)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel.version, Version::new(0, 3, 0));
     }
 
     #[test]
     fn missing_assets_or_bad_tag_are_errors() {
         let cur = Version::new(0, 1, 0);
-        assert!(parse_release(gh("v0.2.0", &[ASSET_NAME]), &cur).is_err());
-        assert!(parse_release(gh("v0.2.0", &["other.exe"]), &cur).is_err());
-        assert!(parse_release(gh("latest", BOTH), &cur).is_err());
+        assert!(parse_release(gh("v0.2.0", &[ASSET_NAME]), &cur, UpdateChannel::Stable).is_err());
+        assert!(parse_release(gh("v0.2.0", &["other.exe"]), &cur, UpdateChannel::Stable).is_err());
+        assert!(parse_release(gh("latest", BOTH), &cur, UpdateChannel::Stable).is_err());
+        assert!(
+            select_release(
+                vec![gh_pre("v0.2.0-beta.1", &[ASSET_NAME])],
+                &cur,
+                UpdateChannel::Beta,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn incomplete_beta_does_not_block_complete_releases() {
+        let cur = Version::new(0, 2, 0);
+        let releases = vec![
+            gh_pre("v0.4.0-beta.2", &[ASSET_NAME]), // missing checksum
+            gh_pre("v0.4.0-beta.1", BOTH),
+            gh("v0.3.1", BOTH),
+        ];
+        let rel = select_release(releases, &cur, UpdateChannel::Beta)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel.version, Version::parse("0.4.0-beta.1").unwrap());
+    }
+
+    #[test]
+    fn build_metadata_does_not_trigger_upgrade() {
+        let cur = Version::parse("0.2.0+build.1").unwrap();
+        assert_eq!(
+            parse_release(gh("v0.2.0+build.2", BOTH), &cur, UpdateChannel::Stable).unwrap(),
+            None
+        );
+        assert_eq!(
+            select_release(
+                vec![gh("v0.2.0+build.2", BOTH)],
+                &cur,
+                UpdateChannel::Beta,
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn link_header_extracts_next_github_page() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(next_page_url(&headers), None);
+
+        headers.insert(
+            reqwest::header::LINK,
+            r#"<https://api.github.com/repos/o/r/releases?per_page=100&page=1>; rel="prev", <https://api.github.com/repos/o/r/releases?per_page=100&page=3>; rel="next", <https://api.github.com/repos/o/r/releases?per_page=100&page=5>; rel="last""#
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            next_page_url(&headers).as_deref(),
+            Some("https://api.github.com/repos/o/r/releases?per_page=100&page=3")
+        );
+
+        headers.insert(
+            reqwest::header::LINK,
+            r#"<https://evil.example.com/releases?page=2>; rel="next""#
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(next_page_url(&headers), None);
+    }
+
+    #[test]
+    fn channel_switch_rejects_stale_beta_release_before_download() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "call-app-updater-channel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::config::ConfigStore::at(dir.join("config.toml"));
+        let cfg = crate::config::Config {
+            update_channel: UpdateChannel::Beta,
+            ..Default::default()
+        };
+        let shared = Shared::new(cfg, store, Arc::new(|| {}));
+        let updater = Updater::new(rt.handle(), shared.clone());
+
+        let beta_rel = parse_release(
+            gh_pre("v0.3.0-beta.1", BOTH),
+            &Version::new(0, 2, 0),
+            UpdateChannel::Beta,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(beta_rel.prerelease);
+        assert!(beta_rel.allowed_on(UpdateChannel::Beta));
+        assert!(!beta_rel.allowed_on(UpdateChannel::Stable));
+
+        // Simulate a beta release found while on Beta, then user switches to Stable.
+        updater.set(Status::Available(beta_rel.clone()));
+        shared.edit_config(|c| c.update_channel = UpdateChannel::Stable);
+
+        // Even before `on_channel_changed` runs, claiming the stale beta for download is blocked.
+        assert_eq!(updater.claim_available_for_download(None), None);
+        assert_eq!(updater.status(), Status::Idle);
+
+        // A stable release remains claimable on Stable.
+        let stable_rel = parse_release(
+            gh("v0.3.0", BOTH),
+            &Version::new(0, 2, 0),
+            UpdateChannel::Stable,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!stable_rel.prerelease);
+        updater.set(Status::Available(stable_rel.clone()));
+        assert_eq!(updater.claim_available_for_download(None), Some(stable_rel.clone()));
+        assert_eq!(
+            updater.status(),
+            Status::Downloading {
+                version: stable_rel.version,
+                progress: 0.0,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

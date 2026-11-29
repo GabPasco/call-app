@@ -86,9 +86,9 @@ Defined in `crates/app/src/call/mod.rs`, `controller.rs`, and `logic.rs`:
 
 ## Config, CLI & Auto-Updater
 
-- **Config (`crates/app/src/config.rs`)**: TOML in the platform config directory (`%APPDATA%\call-app\config\config.toml` on Windows, or `config-<profile>.toml` with `--profile`). Stores 32-byte hex `secret_key`, contacts, device prefs, share settings, and `auto_update`. Atomic writes (`.toml.tmp` → rename); corrupt files are backed up to `.toml.corrupt`.
-- **CLI (`crates/app/src/cli.rs`, `main.rs`)**: `host [--share <idx|name>]`, `join <ticket> [--share <idx|name>]`, `sources`, `update [--check]`. Release builds use `windows_subsystem = "windows"` and call `AttachConsole` when invoked with a subcommand.
-- **Updater (`crates/app/src/update.rs`)**: Checks GitHub Releases (`GabPasco/call-app`, overridable at build time via `CALL_APP_UPDATE_REPO`), verifies SHA-256 against `call-app-windows-x86_64.exe.sha256`, and swaps the executable in place immediately so the new version runs on next start. Automatic updates wait until no call is active/ringing before starting a download (manual install starts immediately); debug builds never auto-check.
+- **Config (`crates/app/src/config.rs`)**: TOML in the platform config directory (`%APPDATA%\call-app\config\config.toml` on Windows, or `config-<profile>.toml` with `--profile`). Stores 32-byte hex `secret_key`, contacts, device prefs, share settings, `auto_update`, and `update_channel` (`stable` | `beta`). Atomic writes (`.toml.tmp` → rename); corrupt files are backed up to `.toml.corrupt`.
+- **CLI (`crates/app/src/cli.rs`, `main.rs`)**: `host [--share <idx|name>]`, `join <ticket> [--share <idx|name>]`, `sources`, `update [--check] [--channel stable|beta]`. Release builds use `windows_subsystem = "windows"` and call `AttachConsole` when invoked with a subcommand.
+- **Updater (`crates/app/src/update.rs`)**: Checks GitHub Releases (`GabPasco/call-app`, overridable at build time via `CALL_APP_UPDATE_REPO`) — `/releases/latest` on `Stable`, or paginated `/releases?per_page=100` (including pre-releases) on `Beta` — verifies SHA-256 against `call-app-windows-x86_64.exe.sha256`, and swaps the executable in place immediately so the new version runs on next start. Automatic updates wait until no call is active/ringing before starting a download (manual install starts immediately); debug builds never auto-check.
 
 ## Designing for Future Small Groups & Multi-Platform
 

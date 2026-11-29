@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::call::{ControllerHandle, Shared};
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, UpdateChannel};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -59,6 +59,9 @@ enum Cmd {
         /// Only report whether a newer version exists.
         #[arg(long)]
         check: bool,
+        /// Release channel to check (defaults to the saved setting).
+        #[arg(long, value_enum)]
+        channel: Option<UpdateChannel>,
     },
 }
 
@@ -83,8 +86,13 @@ fn run(args: Args) -> Result<()> {
         .build()
         .context("starting the async runtime")?;
 
-    if let Some(Cmd::Update { check }) = args.command {
-        return update::run_cli(runtime.handle(), check);
+    if let Some(Cmd::Update { check, channel }) = args.command {
+        let channel = channel.unwrap_or_else(|| {
+            ConfigStore::for_profile(args.profile.as_deref())
+                .map(|s| s.load().update_channel)
+                .unwrap_or_default()
+        });
+        return update::run_cli(runtime.handle(), check, channel);
     }
     // Probing the hardware encoders/decoders opens each one (~100 ms): do it now,
     // off the UI thread, rather than when the first call connects.
