@@ -1,14 +1,14 @@
 # call-app
 
-Peer-to-peer voice calls and screen sharing between two people, written in Rust.
+Performance-first peer-to-peer voice calls and GPU-accelerated screen sharing, written in Rust — built for low latency and minimal CPU/GPU overhead.
 
-- **Direct P2P** over QUIC using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
+- **Direct P2P** over QUIC (BBRv3) using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
-- **Voice**: Opus at 48 kHz, adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
-- **Screen share**: a monitor or a single window, H.264 (OpenH264), adaptive bitrate and fps, optionally with its sound (stereo Opus, Windows 11)
+- **Voice**: Opus at 48 kHz (20 ms datagrams), adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
+- **Screen share**: a monitor or a single window up to 4K / 240 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11)
 - **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
 
-See [PLAN.md](PLAN.md) for the design.
+See [docs/VISION.md](docs/VISION.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the vision and design (and [AGENTS.md](AGENTS.md) if you are a coding agent working on this repo).
 
 ## Building
 
@@ -36,7 +36,7 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 
 ## Updates
 
-The app updates itself from this repo's [GitHub Releases](../../releases). A few seconds after launch, and then every 6 hours, it checks the latest release. If the release is newer, it downloads the update, checks it against the published SHA-256 and swaps it in. The new version runs the next time you start the app, or right away if you click **Restart now**. Nothing downloads while a call is ringing or in progress, and debug builds never check on their own.
+The app updates itself from this repo's [GitHub Releases](../../releases). A few seconds after launch, and then every 6 hours, it checks the latest release. If the release is newer, it downloads the update, checks it against the published SHA-256 and swaps it in. The new version runs the next time you start the app, or right away if you click **Restart now**. Automatic updates wait until a call ends before starting a download, and debug builds never check on their own.
 
 - Turn it off under **Settings → Updates → Install updates automatically**. **Check for updates** still works.
 - From a terminal: `call-app update` installs the latest release, and `call-app update --check` only reports it.
@@ -47,7 +47,7 @@ The app updates itself from this repo's [GitHub Releases](../../releases). A few
 1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0`) and commit.
 2. Tag and push: `git tag v0.2.0; git push origin v0.2.0`.
 
-The `release` workflow (`.github/workflows/release.yml`) checks that the tag matches the version, runs the tests, builds, and publishes `call-app-windows-x86_64.exe` plus `call-app-windows-x86_64.exe.sha256`. The updater needs exactly those asset names. Tags must be semver (`vX.Y.Z`). Drafts, pre-releases and `-beta` tags are ignored.
+The `release` workflow (`.github/workflows/release.yml`) triggers on `v*` tags, checks that the tag matches the version, runs `cargo test -p call-app --release`, builds, and publishes `call-app-windows-x86_64.exe` plus `call-app-windows-x86_64.exe.sha256`. The updater needs exactly those asset names and only installs stable semver (`vX.Y.Z`) releases (drafts, pre-releases, and `-beta` tags are ignored by the updater).
 
 ## Testing on one PC
 
@@ -112,15 +112,15 @@ Set `RUST_LOG=debug` for detailed logs.
 | `crates/proto` | Wire protocol: control messages, audio and video packet formats |
 | `crates/net` | iroh endpoint, tickets, the per-call QUIC connection (control stream, audio datagrams, one stream per video frame) |
 | `crates/audio` | Mic/speaker (cpal), resampling, noise suppression, Opus, jitter buffer; shared-audio capture (WASAPI process loopback) and playback |
-| `crates/video` | Screen capture (Windows.Graphics.Capture), scaling, H.264 encode/decode, bitrate controller |
-| `crates/app` | The desktop app (egui), call state machine, config, CLI |
+| `crates/video` | Screen capture (Windows.Graphics.Capture), GPU video pipeline (D3D11 VP + Media Foundation AV1/HEVC/H.264 + DXVA), software `openh264` fallback, bitrate controller |
+| `crates/app` | The desktop app (`egui`/`wgpu`), call state machine, config, CLI, auto-updater |
 
-## Known limitations
+## Known limitations (current release)
 
-- 1:1 calls only
-- No echo cancellation (use headphones)
-- Screen capture is Windows-only. Receiving and viewing a share works on any OS the app builds on.
-- Software H.264 encoding. 1080p30 uses a noticeable amount of CPU. Installing [NASM](https://www.nasm.us) before building lets OpenH264 use its faster assembly paths.
+- 1:1 calls today (small-group calls are on the roadmap — see [docs/VISION.md](docs/VISION.md))
+- No echo cancellation yet (use headphones)
+- Screen capture and GPU encoding are Windows-only today (multi-platform support is on the roadmap). Receiving and viewing a share works on any OS the app builds on.
+- Without a hardware video encoder (or with `CALL_VIDEO_SOFTWARE=1`), sharing falls back to software H.264 (`openh264`, capped at 60 fps). Installing [NASM](https://www.nasm.us) before building lets OpenH264 use its faster assembly paths.
 - Window sharing includes the title bar; minimized windows can't be shared
 - A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the caller retries for up to 30 s
 - If you both call each other at the same moment, both calls are declined as busy. One of you should call again.

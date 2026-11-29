@@ -1,0 +1,82 @@
+# Wire Protocol & Transport
+
+Source of truth: `crates/proto/src/lib.rs` and `crates/net/src/`.
+
+## Transport Foundation
+
+- **Library:** `iroh` (QUIC over UDP, TLS 1.3 end-to-end encryption, peer identity = 32-byte Ed25519 public key).
+- **ALPN:** `b"call-app/1"` (`call_proto::ALPN`).
+- **Protocol Version:** `3` (`call_proto::PROTOCOL_VERSION`). Exchanged in `Control::Hello`; peers with mismatched versions decline the call.
+- **NAT traversal:** Direct UDP hole punching with automatic fallback to `iroh` relays (public n0 relays by default). Relays only see encrypted QUIC packets.
+- **Congestion control:** **BBRv3** (`noq_proto::congestion::Bbr3Config`) instead of Cubic. BBR paces at measured bottleneck bandwidth and keeps router queues short, avoiding bufferbloat spikes during high-bitrate (20–50 Mbps) screen shares.
+- **Idle timeout:** `10 s` (`call_net::IDLE_TIMEOUT`).
+- **Connection target:** Either an `EndpointTicket` (NodeId + relay + direct addresses) or a bare `EndpointId` (saved contacts resolved via iroh discovery).
+
+## Multiplexing on One QUIC Connection
+
+Each call uses one QUIC connection carrying three traffic classes:
+
+### 1. Control Stream (1 Bidirectional QUIC Stream)
+
+- Priority: `CONTROL_PRIORITY = 10` (ahead of video at `0`).
+- **Handshake preamble:** Dialer opens the bidi stream and immediately writes the 4-byte ASCII preamble `b"CALL"` (`CONTROL_PREAMBLE`) so the acceptor's `accept_bi()` unblocks. Acceptor enforces `PREAMBLE_TIMEOUT = 10 s`.
+- **Framing:** `[len: u32 BE][postcard body…]`, bounded by `MAX_CONTROL_LEN = 64 KiB`.
+- **Messages (`call_proto::Control`):**
+  - `Hello { version: u16, display_name: String }` — first message from both sides; callee replies with `Hello` to accept or `Decline`.
+  - `Decline { reason: String }`
+  - `ScreenShareStarted { width: u32, height: u32, fps: u32, audio: bool }` — notifies peer, resets the peer's video receiver generation (discarding queued frames from any earlier share), and resets shared-audio playback state.
+  - `ScreenShareStopped` — stops remote share view and resets shared-audio state.
+  - `RequestKeyframe` — receiver requests an IDR keyframe to recover from decode errors or frame gaps.
+  - `Muted(bool)` — peer mic mute indicator.
+  - `Ping(u64)` / `Pong(u64)` — application-level RTT probe.
+  - `Bye` — polite hang-up before closing.
+  - `VideoDecoders(Vec<VideoCodec>)` — codecs this peer can decode, best-first. Sent once per connection after call establishment; until received, assume `[H264]`.
+
+### 2. Audio (Unreliable QUIC Datagrams)
+
+Never retransmitted. Voice enables Opus in-band FEC (recovered when the next packet arrives) and falls back to PLC; shared audio uses PLC.
+
+- **Wire layout:** `[kind: u8][seq: u16 BE][timestamp: u32 BE][opus bytes…]`
+  - `kind = 0x01` (`AudioStream::Voice`): Microphone, 48 kHz mono Opus, 20 ms frames (`960` samples), ~32 kbps.
+  - `kind = 0x02` (`AudioStream::Share`): Screen-share audio, 48 kHz stereo Opus (music mode), 20 ms frames, ~128 kbps (`SHARE_AUDIO_KBPS = 148` including packet overhead).
+- Voice and Share each have independent `seq` and `timestamp` spaces and independent jitter buffers on the receiver.
+- **Silence continuity:** WASAPI loopback emits nothing during silence, so `ShareAudioCapture` pads silence as tiny Opus frames to keep the stream continuous.
+- Oversized datagrams (exceeding `conn.max_datagram_size()`) or send failures are dropped immediately; `send_audio` / `send_share_audio` never block.
+
+### 3. Video (One Unidirectional QUIC Stream per Frame)
+
+Media-over-QUIC style: each encoded access unit gets its own uni stream so frames never head-of-line block each other.
+
+- **Wire layout:** `[frame_id: u32 BE][timestamp_ms: u32 BE][flags: u8][bitstream…]`
+  - `flags` bit `0`: `1` = IDR keyframe, `0` = delta frame.
+  - `flags` bits `1..=3`: `VideoCodec` (`0 = H264`, `1 = Hevc`, `2 = Av1`).
+  - Payload: H.264/HEVC Annex B or AV1 OBUs. Bounded by `MAX_VIDEO_FRAME_LEN = 16 MiB`. Recoverable keyframes must carry in-band codec configuration (SPS / VPS+SPS / AV1 sequence header OBU; `win/encoder.rs` prepends `MF_MT_MPEG_SEQUENCE_HEADER` when a hardware encoder omits it).
+- **Codec negotiation:** Sender chooses `VideoCodec::best_common(our_hw_encoders, peer_decoders)` in preference order **`AV1 → HEVC → H.264`** (falling back to H.264 if no common hardware codec exists). Receiver selects/recreates its decoder based on each keyframe's `codec` field.
+- **Stale-frame dropping (sender, `crates/net/src/tasks.rs`):**
+  - Queued batch coalescing: if multiple frames queue before dispatch, keep only the newest frame (plus the newest keyframe if the newest frame isn't one).
+  - In-flight stream reset (`VIDEO_RESET_CODE = 0x10`): if an earlier non-keyframe stream is still unacknowledged when a newer frame arrives, reset it when either:
+    1. it has been in flight longer than `RTT + 50 ms` (`SUPERSEDE_SLACK`), OR
+    2. unacknowledged video bytes exceed the congestion window (link is backlogged).
+  - Keyframes are allowed to finish unless superseded by a newer keyframe.
+  - *Why not reset immediately on next frame?* At 60–240 fps, every frame is still in flight when the next frame arrives whenever RTT > 4–17 ms; resetting prematurely would destroy the decode chain.
+- **Gap recovery (receiver, `crates/video/src/decoder.rs`):**
+  - Drops frames at or before the last decoded `frame_id`; newer keyframes decode immediately (preserving a same-codec decoder when in order, resetting reference state on discontinuity/recovery, and recreating the decoder when the codec changes).
+  - Resets receiver generation on `ScreenShareStarted` (`VideoReceiver::reset`) so queued frames from an older share are discarded cleanly.
+  - Holds ahead-of-gap delta frames briefly (~150 ms or up to 2 frames ahead) in case the missing frame is still arriving out of order.
+  - Calls `RequestKeyframe` (rate-limited to at most once every ~500 ms) when stuck.
+
+## Bitrate & FPS Adaptation (`crates/video/src/bitrate.rs`)
+
+Polled ~1× per second using `LinkSample { rtt_ms, lost_delta, sent_delta, dropped_frames_delta }`:
+
+- **Audio budget first:** When sharing audio, video bitrate is reduced by `SHARE_AUDIO_KBPS` (~148 kbps), clamped to at least half the target.
+- **Software path:** Starts at `2500 kbps`, clamped `300–6000 kbps`. On congestion (`loss > 2%`, `RTT > 1.5× baseline` and `> 20 ms` above baseline, or `dropped_frames > fps / 2`), multiply bitrate by `0.8`. After `5` clean seconds, raise by `+10%`.
+- **Hardware GPU path:** Starts from `suggested_bitrate_kbps(w, h, fps, codec)` (~`0.05` bpp AV1, `0.06` HEVC, `0.08` H.264, capped at 10 Mbps start), ramps up faster (`+15%` every `2` clean seconds), ceiling up to `1.5×` suggested (max `50 Mbps`).
+- **FPS before resolution:** Under severe congestion, step down FPS (`→ 15` below `800 kbps`, `→ 10` below `400 kbps`; recover with hysteresis at `≥ 500` / `≥ 1000 kbps`) before sacrificing resolution.
+
+## Rules for Changing the Protocol
+
+1. **Non-breaking vs breaking:** `postcard` encodes enum variants by discriminant order and structs positionally. Reordering variants, changing field types/order, or changing datagram/video header layouts is **breaking**.
+2. **Bump `PROTOCOL_VERSION`** in `crates/proto/src/lib.rs` on any incompatible wire change (including adding new `Control` variants that peers might receive without negotiation).
+3. **Add round-trip tests** in `crates/proto/src/lib.rs` covering every new message, flag bit, and error/bounds case (`MAX_CONTROL_LEN`, `MAX_VIDEO_FRAME_LEN`).
+4. **Update this document** in the same commit/PR.
