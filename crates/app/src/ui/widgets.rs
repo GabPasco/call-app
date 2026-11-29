@@ -16,14 +16,22 @@ use super::theme;
 pub enum Icon {
     Mic,
     MicOff,
+    Headphones,
+    HeadphonesOff,
+    Volume,
+    VolumeOff,
     ShareScreen,
     Screen,
     Window,
+    Switch,
+    Refresh,
+    Pin,
     Phone,
     HangUp,
     Stats,
     Sliders,
     UserPlus,
+    Edit,
     Copy,
     Check,
     Close,
@@ -68,6 +76,22 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         line(&[(0.5, 0.69), (0.5, 0.86)]);
         line(&[(0.34, 0.87), (0.66, 0.87)]);
     };
+    let headphones = || {
+        p.line(arc(at(0.5, 0.54), 0.36 * s, 0.0, 180.0, 20), st);
+        rect_stroke(0.11, 0.54, 0.28, 0.82, 0.08);
+        rect_stroke(0.72, 0.54, 0.89, 0.82, 0.08);
+    };
+    let speaker = || {
+        line(&[
+            (0.14, 0.38),
+            (0.30, 0.38),
+            (0.52, 0.20),
+            (0.52, 0.80),
+            (0.30, 0.62),
+            (0.14, 0.62),
+            (0.14, 0.38),
+        ]);
+    };
     let screen = || {
         rect_stroke(0.09, 0.17, 0.91, 0.69, 0.07);
         line(&[(0.5, 0.69), (0.5, 0.83)]);
@@ -97,6 +121,21 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             mic();
             line(&[(0.14, 0.10), (0.86, 0.90)]);
         }
+        Icon::Headphones => headphones(),
+        Icon::HeadphonesOff => {
+            headphones();
+            line(&[(0.12, 0.14), (0.88, 0.88)]);
+        }
+        Icon::Volume => {
+            speaker();
+            p.line(arc(at(0.54, 0.50), 0.18 * s, -48.0, 48.0, 10), st);
+            p.line(arc(at(0.54, 0.50), 0.32 * s, -52.0, 52.0, 12), st);
+        }
+        Icon::VolumeOff => {
+            speaker();
+            line(&[(0.64, 0.36), (0.88, 0.64)]);
+            line(&[(0.88, 0.36), (0.64, 0.64)]);
+        }
         Icon::Screen => screen(),
         Icon::ShareScreen => {
             screen();
@@ -106,6 +145,24 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Window => {
             rect_stroke(0.11, 0.17, 0.89, 0.83, 0.07);
             line(&[(0.11, 0.35), (0.89, 0.35)]);
+        }
+        Icon::Switch => {
+            line(&[(0.16, 0.34), (0.84, 0.34)]);
+            line(&[(0.68, 0.18), (0.84, 0.34), (0.68, 0.50)]);
+            line(&[(0.84, 0.66), (0.16, 0.66)]);
+            line(&[(0.32, 0.50), (0.16, 0.66), (0.32, 0.82)]);
+        }
+        Icon::Refresh => {
+            p.line(arc(at(0.5, 0.5), 0.32 * s, 40.0, 320.0, 20), st);
+            line(&[(0.68, 0.16), (0.76, 0.34), (0.58, 0.36)]);
+        }
+        Icon::Pin => {
+            // Diagonal pushpin: cap at top-right, body, collar, needle to bottom-left.
+            line(&[(0.56, 0.14), (0.86, 0.44)]);
+            line(&[(0.64, 0.22), (0.44, 0.44)]);
+            line(&[(0.78, 0.36), (0.56, 0.56)]);
+            line(&[(0.32, 0.38), (0.62, 0.68)]);
+            line(&[(0.47, 0.53), (0.16, 0.84)]);
         }
         Icon::Phone => handset(-135.0),
         Icon::HangUp => handset(0.0),
@@ -126,6 +183,18 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.line(arc(at(0.4, 0.94), 0.32 * s, 15.0, 165.0, 16), st);
             line(&[(0.82, 0.30), (0.82, 0.58)]);
             line(&[(0.68, 0.44), (0.96, 0.44)]);
+        }
+        Icon::Edit => {
+            // Diagonal pencil pointing down-left.
+            line(&[
+                (0.68, 0.14),
+                (0.86, 0.32),
+                (0.36, 0.82),
+                (0.14, 0.86),
+                (0.18, 0.64),
+                (0.68, 0.14),
+            ]);
+            line(&[(0.57, 0.25), (0.75, 0.43)]);
         }
         Icon::Copy => {
             line(&[
@@ -334,7 +403,7 @@ pub fn icon_btn(ui: &mut Ui, kind: Kind, icon: Icon, label: &str) -> Response {
 }
 
 /// Width of one call-control slot, so the control bar can be centered.
-pub const ROUND_SLOT: f32 = 84.0;
+pub const ROUND_SLOT: f32 = 76.0;
 
 /// A round call-control button with a caption underneath.
 /// `on` shows the toggled look (e.g. muted, sharing).
@@ -672,6 +741,30 @@ pub fn banner<R>(ui: &mut Ui, fill: Color32, add: impl FnOnce(&mut Ui) -> R) -> 
             add(ui)
         })
         .inner
+}
+
+/// A horizontal live audio level bar (0..1), green → amber → red at high peaks.
+pub fn level_bar(ui: &mut Ui, level: f32, muted: bool) -> Response {
+    let width = ui.available_width().clamp(80.0, 220.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+    let p = ui.painter();
+    let radius = CornerRadius::same(3);
+    p.rect_filled(rect, radius, theme::INPUT_BG);
+    let shown = level.clamp(0.0, 1.0).sqrt();
+    if shown > 0.01 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width() * shown, rect.height()));
+        let color = if muted {
+            theme::TEXT_WEAK
+        } else if shown > 0.85 {
+            theme::RED_TEXT
+        } else if shown > 0.65 {
+            theme::AMBER
+        } else {
+            theme::GREEN_TEXT
+        };
+        p.rect_filled(fill_rect, radius, color);
+    }
+    resp
 }
 
 /// A spinner drawn as a rotating arc, matching the icon stroke style.

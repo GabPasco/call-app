@@ -41,6 +41,8 @@ pub mod keys {
     use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 
     pub const MUTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::M);
+    pub const DEAFEN: KeyboardShortcut =
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
     pub const SHARE: KeyboardShortcut =
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::E);
     pub const HANG_UP: KeyboardShortcut =
@@ -134,6 +136,44 @@ pub enum Tab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSettingsTab {
+    Audio,
+    Share,
+    Call,
+}
+
+/// Uncommitted screen-sharing preferences edited inside the source picker modal.
+/// Committed to config only when the user presses Share/Switch; discarded on Cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PickerDraft {
+    pub resolution: crate::config::ShareResolution,
+    pub fps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub codec: crate::config::ShareCodec,
+    pub audio: bool,
+}
+
+impl PickerDraft {
+    pub(super) fn from_config(c: &crate::config::Config) -> Self {
+        Self {
+            resolution: c.share_max_resolution,
+            fps: c.share_fps,
+            max_bitrate_kbps: c.share_max_bitrate_kbps,
+            codec: c.share_codec,
+            audio: c.share_audio,
+        }
+    }
+
+    pub(super) fn apply_to(self, c: &mut crate::config::Config) {
+        c.share_max_resolution = self.resolution;
+        c.share_fps = self.fps;
+        c.share_max_bitrate_kbps = self.max_bitrate_kbps;
+        c.share_codec = self.codec;
+        c.share_audio = self.audio;
+    }
+}
+
 pub struct Devices {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
@@ -179,6 +219,9 @@ pub struct App {
     join_input: String,
     join_error: Option<String>,
     confirm_remove: Option<String>,
+    /// Contact currently being renamed on Home: `(id, draft)`.
+    rename_contact: Option<(String, String)>,
+    rename_focus: bool,
     contact_filter: String,
     // Settings
     devices: Loader<Devices>,
@@ -188,6 +231,24 @@ pub struct App {
     picker_open: bool,
     /// The source highlighted in the picker, shared on "Share".
     picker_selected: Option<call_video::CaptureSource>,
+    /// Draft quality/audio settings while the source picker is open.
+    picker_draft: PickerDraft,
+    /// Filter query inside the source picker modal.
+    source_filter: String,
+    /// Tabbed in-call settings panel (Audio, Screen share, Call).
+    call_settings_open: bool,
+    call_settings_tab: CallSettingsTab,
+    call_settings_rect: Option<egui::Rect>,
+    settings_btn_rect: Option<egui::Rect>,
+    /// Keep the call window floating above other apps.
+    always_on_top: bool,
+    /// The always-on-top level currently applied to the viewport.
+    always_on_top_applied: Option<bool>,
+    /// Last non-zero volumes for one-click mute/unmute toggles.
+    saved_voice_volume: f32,
+    saved_share_volume: f32,
+    /// Inline contact rename draft `(peer_id, name)` in the in-call settings panel.
+    contact_name_edit: Option<(String, String)>,
     /// Where the full-screen controls were last drawn; hovering there keeps them up.
     fs_controls_rect: Option<egui::Rect>,
     show_stats: bool,
@@ -215,7 +276,15 @@ impl App {
         render_state: Option<eframe::egui_wgpu::RenderState>,
     ) -> Self {
         let shared = ctl.shared.clone();
-        let name_edit = shared.config().display_name.clone();
+        let (name_edit, always_on_top, show_stats, picker_draft) = {
+            let c = shared.config();
+            (
+                c.display_name.clone(),
+                c.always_on_top,
+                c.show_stats,
+                PickerDraft::from_config(&c),
+            )
+        };
         let mut app = Self {
             ctl,
             shared,
@@ -229,14 +298,27 @@ impl App {
             join_input: String::new(),
             join_error: None,
             confirm_remove: None,
+            rename_contact: None,
+            rename_focus: false,
             contact_filter: String::new(),
             devices: Loader::default(),
             incoming_since: None,
             sources: Loader::default(),
             picker_open: false,
             picker_selected: None,
+            picker_draft,
+            source_filter: String::new(),
+            call_settings_open: false,
+            call_settings_tab: CallSettingsTab::Audio,
+            call_settings_rect: None,
+            settings_btn_rect: None,
+            always_on_top,
+            always_on_top_applied: None,
+            saved_voice_volume: 1.0,
+            saved_share_volume: 1.0,
+            contact_name_edit: None,
             fs_controls_rect: None,
-            show_stats: false,
+            show_stats,
             remote_video: video::RemoteVideo::new(render_state),
             dismissed_notice: None,
             notice_deadline: None,
@@ -288,11 +370,35 @@ impl App {
         });
     }
 
-    pub fn open_source_picker(&mut self, ctx: &egui::Context) {
+    pub fn open_source_picker(
+        &mut self,
+        ctx: &egui::Context,
+        preselect: Option<call_video::CaptureSource>,
+    ) {
+        self.call_settings_open = false;
         self.picker_open = true;
-        self.picker_selected = None;
+        self.picker_selected = preselect;
+        self.picker_draft = PickerDraft::from_config(&self.shared.config());
+        self.source_filter.clear();
         self.sources.value = None;
         self.refresh_sources(ctx);
+    }
+
+    pub fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
+        self.always_on_top = on;
+        self.always_on_top_applied = Some(on);
+        self.shared.edit_config(|c| c.always_on_top = on);
+        let level = if on {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
+    pub fn set_show_stats(&mut self, on: bool) {
+        self.show_stats = on;
+        self.shared.edit_config(|c| c.show_stats = on);
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui, state: &UiState) {
@@ -558,20 +664,37 @@ impl App {
             if pressed(&keys::MUTE) {
                 self.send(Command::SetMuted(!call.muted));
             }
+            if pressed(&keys::DEAFEN) {
+                self.send(Command::SetDeafened(!call.deafened));
+            }
             if pressed(&keys::HANG_UP) {
                 self.send(Command::HangUp);
             }
             if pressed(&keys::STATS) {
-                self.show_stats = !self.show_stats;
+                self.set_show_stats(!self.show_stats);
+            }
+            if pressed(&keys::SETTINGS) {
+                self.call_settings_open = !self.call_settings_open;
+                if self.call_settings_open {
+                    self.picker_open = false;
+                }
             }
             if pressed(&keys::SHARE) {
                 if call.sharing.is_some() {
                     self.send(Command::StopShare);
                 } else if state.phase == Phase::InCall && !call.share_starting && !self.picker_open
                 {
-                    self.open_source_picker(ctx);
+                    self.open_source_picker(ctx, None);
                 }
             }
+        }
+
+        // Esc closes the in-call settings panel before exiting full screen.
+        if self.call_settings_open
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.call_settings_open = false;
         }
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -581,6 +704,7 @@ impl App {
         // Esc leaves full screen (unless a dialog wants Esc to close itself).
         if fullscreen
             && !self.picker_open
+            && !self.call_settings_open
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -705,6 +829,15 @@ impl eframe::App for App {
             ctx.all_styles_mut(|s| s.animation_time = if reduce { 0.0 } else { 1.0 / 12.0 });
             self.motion_applied = Some(reduce);
         }
+        if self.always_on_top_applied != Some(self.always_on_top) {
+            let level = if self.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            self.always_on_top_applied = Some(self.always_on_top);
+        }
         if ctx.input(|i| {
             i.events
                 .iter()
@@ -717,7 +850,7 @@ impl eframe::App for App {
             && self
                 .last_peer
                 .as_ref()
-                .is_none_or(|p| p.target != call.peer_id)
+                .is_none_or(|p| p.target != call.peer_id || p.label != call.peer_name)
         {
             self.last_peer = Some(LastPeer {
                 target: call.peer_id.clone(),
@@ -728,6 +861,8 @@ impl eframe::App for App {
 
         if !state.phase.is_in_call() {
             self.picker_open = false;
+            self.call_settings_open = false;
+            self.contact_name_edit = None;
             self.remote_video.clear();
         }
 

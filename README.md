@@ -29,7 +29,7 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 1. Start `call-app.exe` and set your name.
 2. **Invite**: click **Copy invite code** and send the code to your friend (Discord, WhatsApp…).
 3. Your friend pastes it under **Join** and clicks **Call**. You get an Accept / Decline prompt.
-4. In the call: mute (Ctrl+M), **Share screen** (pick a monitor or window), stats overlay, hang up.
+4. In the call: mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **Share** (pick a monitor/window and configure resolution, FPS, bitrate, codec, and audio — or switch/reconfigure live), **Settings** (`Ctrl+,`), pin window on top, stats overlay, hang up.
 5. Click **Save contact** to call each other later without a new code.
 
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
