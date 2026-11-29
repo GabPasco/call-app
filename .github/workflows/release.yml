@@ -53,8 +53,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $releaseArgs = @($env:GITHUB_REF_NAME, $env:ASSET, "$env:ASSET.sha256", "--title", $env:GITHUB_REF_NAME, "--generate-notes")
-          if (($env:GITHUB_REF_NAME -split '\+', 2)[0] -match '-') {
+          $tag = $env:GITHUB_REF_NAME
+          $releaseArgs = @($tag, $env:ASSET, "$env:ASSET.sha256", "--title", $tag)
+          $notes = $null
+          if (Test-Path "CHANGELOG.md") {
+            $pattern = "(?ms)^## \[$([regex]::Escape($tag))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+            $match = [regex]::Match((Get-Content "CHANGELOG.md" -Raw), $pattern)
+            if ($match.Success) {
+              $notes = $match.Groups[1].Value.Trim()
+            }
+          }
+          if ($notes) {
+            Set-Content -Path "release-notes.md" -Value $notes -Encoding utf8
+            $releaseArgs += @("--notes-file", "release-notes.md")
+          } else {
+            $releaseArgs += "--generate-notes"
+          }
+          if (($tag -split '\+', 2)[0] -match '-') {
             $releaseArgs += "--prerelease"
           }
           gh release create @releaseArgs
