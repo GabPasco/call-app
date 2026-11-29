@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::logic::{
     Activity, CloseAction, HELLO_TIMEOUT, IncomingCtx, IncomingDecision, RECONNECT_WINDOW,
-    RING_TIMEOUT, decide_incoming, on_close, short_id,
+    RING_TIMEOUT, deafen_transition, decide_incoming, on_close, short_id,
 };
 use super::media::{AudioCmd, Media, MediaParams, ShareRequest, VideoCmd};
 use super::{CallInfo, Command, NoticeKind, Phase, Shared};
@@ -117,6 +117,8 @@ pub(super) struct Controller {
     epoch: Instant,
     last_ping: Instant,
     muted: bool,
+    deafened: bool,
+    muted_before_deafen: bool,
     /// What we were sharing, so a reconnect can resume it.
     last_share: Option<CaptureSource>,
 }
@@ -139,6 +141,8 @@ impl Controller {
             epoch: Instant::now(),
             last_ping: Instant::now(),
             muted: false,
+            deafened: false,
+            muted_before_deafen: false,
             last_share: None,
         }
     }
@@ -424,12 +428,45 @@ impl Controller {
             }
             Command::HangUp => self.hang_up(),
             Command::SetMuted(m) => {
+                let prev_deafened = self.deafened;
                 self.muted = m;
+                if !m && self.deafened {
+                    self.deafened = false;
+                    self.muted_before_deafen = false;
+                }
                 if let Session::Active { call, media, .. } = &self.session {
                     media.audio(AudioCmd::SetMuted(m));
+                    if prev_deafened != self.deafened {
+                        media.audio(AudioCmd::SetDeafened(self.deafened));
+                    }
                     self.send(call, Control::Muted(m));
                 }
-                self.shared.update_call(|c| c.muted = m);
+                let deafened = self.deafened;
+                self.shared.update_call(|c| {
+                    c.muted = m;
+                    c.deafened = deafened;
+                });
+            }
+            Command::SetDeafened(want) => {
+                let (prev_d, prev_m) = (self.deafened, self.muted);
+                let (d, m, before) =
+                    deafen_transition(self.deafened, self.muted, self.muted_before_deafen, want);
+                self.deafened = d;
+                self.muted = m;
+                self.muted_before_deafen = before;
+                if let Session::Active { call, media, .. } = &self.session {
+                    if d != prev_d {
+                        media.audio(AudioCmd::SetDeafened(d));
+                    }
+                    if m != prev_m {
+                        media.audio(AudioCmd::SetMuted(m));
+                        self.send(call, Control::Muted(m));
+                    }
+                }
+                self.shared.update_call(|c| {
+                    c.deafened = d;
+                    c.muted = m;
+                });
             }
             Command::StartShare(src) => {
                 if let Session::Active { media, .. } = &self.session {
@@ -443,6 +480,19 @@ impl Controller {
                 self.last_share = None;
                 if let Session::Active { media, .. } = &self.session {
                     media.video(VideoCmd::StopShare);
+                }
+            }
+            Command::ApplyShareSettings => {
+                if let Some(src) = self.last_share.clone()
+                    && let Session::Active { media, .. } = &self.session
+                {
+                    let req = self.share_request(src);
+                    media.video(VideoCmd::UpdateShareSettings(req));
+                }
+            }
+            Command::RequestKeyframe => {
+                if let Session::Active { call, .. } = &self.session {
+                    self.send(call, Control::RequestKeyframe);
                 }
             }
             Command::ApplyAudioSettings => {
@@ -542,6 +592,8 @@ impl Controller {
         };
         self.send(&call, self.hello());
         self.muted = false;
+        self.deafened = false;
+        self.muted_before_deafen = false;
         self.last_share = None;
         self.shared.frame.clear();
         let info = CallInfo::new(peer.name.clone(), peer.id.clone(), false);
@@ -583,6 +635,8 @@ impl Controller {
     fn finish(&mut self, notice: Option<(NoticeKind, String)>) {
         self.session = Session::None;
         self.muted = false;
+        self.deafened = false;
+        self.muted_before_deafen = false;
         self.last_share = None;
         self.shared.frame.clear();
         self.shared.update(|s| {
@@ -595,7 +649,16 @@ impl Controller {
     }
 
     /// Enter (or resume) the in-call state on `call` and start media.
-    fn activate(&mut self, key: u64, call: Call, peer: Peer, role: Role, target: Option<String>) {
+    fn activate(
+        &mut self,
+        key: u64,
+        call: Call,
+        mut peer: Peer,
+        role: Role,
+        target: Option<String>,
+    ) {
+        // Refresh from contacts so an in-call rename survives caller-side reconnects.
+        peer.name = self.peer_name(&peer.id, &peer.name);
         // Lets the peer pick the best codec for its shares (hardware AV1/HEVC).
         self.send(&call, Control::VideoDecoders(call_video::decodable_codecs()));
         if self.muted {
@@ -614,6 +677,7 @@ impl Controller {
             volume,
             share_volume,
             muted: self.muted,
+            deafened: self.deafened,
             share,
         });
         tracing::info!("in call with {} ({})", peer.name, peer.id);
@@ -622,6 +686,7 @@ impl Controller {
             if let Some(c) = s.call.as_mut() {
                 c.peer_name = name;
                 c.muted = self.muted;
+                c.deafened = self.deafened;
                 c.share_starting = resuming_share;
             }
             s.phase = Phase::InCall;
@@ -913,6 +978,8 @@ impl Controller {
         ShareRequest {
             source,
             settings: c.share_settings(),
+            codec_pref: c.share_codec.video_codec(),
+            max_bitrate_kbps: c.share_max_bitrate_kbps,
             audio: c.share_audio,
         }
     }
@@ -923,7 +990,12 @@ impl Controller {
         self.shared.update_call(|c| {
             c.peer_muted = false;
             c.remote_share = None;
+            c.remote_share_fps = 0;
+            c.remote_share_audio = false;
             c.sharing = None;
+            c.sharing_source = None;
+            c.sharing_resolution = None;
+            c.sharing_fps = 0;
             c.sharing_audio = false;
             c.stats = Default::default();
         });
@@ -956,6 +1028,8 @@ impl Controller {
                 let id = call.remote_id();
                 let name = self.peer_name(&id, &display_name);
                 self.muted = false;
+                self.deafened = false;
+                self.muted_before_deafen = false;
                 self.last_share = None;
                 self.shared.frame.clear();
                 let info = CallInfo::new(name.clone(), id.clone(), false);
@@ -1002,28 +1076,40 @@ impl Controller {
                 Control::ScreenShareStarted {
                     width,
                     height,
+                    fps,
                     audio,
-                    ..
                 } => {
                     tracing::info!(
-                        "{} started sharing ({width}x{height}, audio: {audio})",
+                        "{} started sharing ({width}x{height}@{fps}, audio: {audio})",
                         peer.name
                     );
                     media.video(VideoCmd::ResetReceiver);
                     // A new share is a new audio stream: drop the old one's playback.
                     media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
-                    self.shared
-                        .update_call(|c| c.remote_share = Some((width, height)));
+                    self.shared.update_call(|c| {
+                        c.remote_share = Some((width, height));
+                        c.remote_share_fps = fps;
+                        c.remote_share_audio = audio;
+                    });
                 }
                 Control::ScreenShareStopped => {
                     media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
-                    self.shared.update_call(|c| c.remote_share = None);
+                    self.shared.update_call(|c| {
+                        c.remote_share = None;
+                        c.remote_share_fps = 0;
+                        c.remote_share_audio = false;
+                    });
                 }
                 Control::RequestKeyframe => media.video(VideoCmd::RequestKeyframe),
                 Control::VideoDecoders(codecs) => {
                     tracing::info!(?codecs, "{} can decode", peer.name);
+                    let mut list = codecs.clone();
+                    if !list.contains(&call_video::VideoCodec::H264) {
+                        list.push(call_video::VideoCodec::H264);
+                    }
+                    self.shared.update_call(|c| c.peer_decoders = list);
                     media.video(VideoCmd::PeerDecoders(codecs));
                 }
                 Control::Muted(m) => self.shared.update_call(|c| c.peer_muted = m),
@@ -1055,10 +1141,11 @@ impl Controller {
                     return;
                 };
                 drop(media);
-                tracing::info!("connection to {} closed: {reason}", peer.name);
+                let name = self.peer_name(&peer.id, &peer.name);
+                tracing::info!("connection to {name} closed: {reason}");
                 match on_close(got_bye, role == Role::Caller) {
                     CloseAction::End => {
-                        self.finish(Some((NoticeKind::Info, format!("{} hung up", peer.name))))
+                        self.finish(Some((NoticeKind::Info, format!("{name} hung up"))))
                     }
                     action => {
                         let deadline = Instant::now() + RECONNECT_WINDOW;
@@ -1115,7 +1202,7 @@ impl Controller {
                         ..
                     } => {
                         c.close("declined");
-                        peer.name
+                        self.peer_name(&peer.id, &peer.name)
                     }
                     _ => "The peer".into(),
                 };
@@ -1201,9 +1288,10 @@ impl Controller {
                     if let Some((_, c)) = call {
                         c.close("gave up");
                     }
+                    let name = self.peer_name(&peer.id, &peer.name);
                     self.finish(Some((
                         NoticeKind::Error,
-                        format!("Lost the connection to {}", peer.name),
+                        format!("Lost the connection to {name}"),
                     )));
                 }
             }
