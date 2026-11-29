@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use call_net::PathKind;
-use call_video::{CaptureSource, DecodedFrame};
+use call_video::{CaptureSource, DecodedFrame, VideoCodec};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, ConfigStore};
@@ -113,15 +113,28 @@ pub struct CallInfo {
     pub peer_id: String,
     pub started: Instant,
     pub muted: bool,
+    pub deafened: bool,
     pub peer_muted: bool,
     /// Name of the source we share, if sharing.
     pub sharing: Option<String>,
+    /// The capture source currently shared (used to pre-select when switching).
+    pub sharing_source: Option<CaptureSource>,
+    /// Encoded output resolution of our active share.
+    pub sharing_resolution: Option<(u32, u32)>,
+    /// Target frame rate of our active share.
+    pub sharing_fps: u32,
     /// Our share includes the sound of what is shared.
     pub sharing_audio: bool,
     /// A share is being started (picker closed, capture not running yet).
     pub share_starting: bool,
     /// The peer shares its screen at this resolution.
     pub remote_share: Option<(u32, u32)>,
+    /// Target frame rate announced by the peer for its share.
+    pub remote_share_fps: u32,
+    /// Whether the peer announced audio along with its share.
+    pub remote_share_audio: bool,
+    /// Codecs the peer can decode (once announced).
+    pub peer_decoders: Vec<VideoCodec>,
     pub input_level: f32,
     pub output_level: f32,
     /// Set when the audio pipeline failed; the call continues without it.
@@ -136,11 +149,18 @@ impl CallInfo {
             peer_id,
             started: Instant::now(),
             muted,
+            deafened: false,
             peer_muted: false,
             sharing: None,
+            sharing_source: None,
+            sharing_resolution: None,
+            sharing_fps: 0,
             sharing_audio: false,
             share_starting: false,
             remote_share: None,
+            remote_share_fps: 0,
+            remote_share_audio: false,
+            peer_decoders: vec![VideoCodec::H264],
             input_level: 0.0,
             output_level: 0.0,
             audio_error: None,
@@ -191,8 +211,13 @@ pub enum Command {
     Decline,
     HangUp,
     SetMuted(bool),
+    SetDeafened(bool),
     StartShare(CaptureSource),
     StopShare,
+    /// Re-read screen-sharing settings from config and apply them live if currently sharing.
+    ApplyShareSettings,
+    /// Ask the peer's active share for a fresh keyframe.
+    RequestKeyframe,
     /// Re-read audio settings (denoise, volumes) from the config and apply them live.
     ApplyAudioSettings,
     /// Restart the audio engine with the configured devices (device changed mid-call).
