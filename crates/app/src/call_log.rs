@@ -147,6 +147,8 @@ pub struct AudioConfigSnapshot {
     pub output_volume: f32,
     pub share_volume: f32,
     pub muted: bool,
+    #[serde(default)]
+    pub deafened: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +209,8 @@ pub struct AudioSample {
     pub input_level: f32,
     pub output_level: f32,
     pub muted: bool,
+    #[serde(default)]
+    pub deafened: bool,
     pub peer_muted: bool,
     pub jitter_buffer_ms: u32,
     pub jitter_buffered_ms: u32,
@@ -336,8 +340,22 @@ pub enum LogEvent {
         output: DeviceLogInfo,
         denoise: bool,
         muted: bool,
+        #[serde(default)]
+        deafened: bool,
         output_volume: f32,
         share_volume: f32,
+    },
+    AudioStopped {
+        reason: String,
+        tx_packets: u64,
+        rx_packets: u64,
+        packets_lost: u64,
+        packets_late: u64,
+        packets_dropped: u64,
+        fec_recovered: u64,
+        plc_frames: u64,
+        input_overruns: u64,
+        output_underruns: u64,
     },
     AudioError {
         error: String,
@@ -346,6 +364,8 @@ pub enum LogEvent {
         source: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         muted: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deafened: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         denoise: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,9 +459,20 @@ struct LogEnvelope {
 
 // ---------------------------------------------------------------- session & handle
 
+/// Internal counter-source generations attached to [`RecordMsg`] (not serialized to JSONL).
+/// Non-zero values key each [`MonotonicSum`] so trailing samples from a tearing-down
+/// media/audio/share instance never double-count after a reconnect or restart.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CounterGens {
+    pub media: u64,
+    pub audio: u64,
+    pub share: u64,
+}
+
 struct RecordMsg {
     at: SystemTime,
     elapsed_ms: u64,
+    gens: CounterGens,
     event: LogEvent,
 }
 
@@ -463,9 +494,15 @@ pub struct CallLogHandle {
 impl CallLogHandle {
     /// Enqueue `event` without blocking. Drops the event if the bounded channel is full.
     pub fn record(&self, event: LogEvent) {
+        self.record_with_gens(event, CounterGens::default());
+    }
+
+    /// Enqueue `event` tagged with counter-source generations for reconnect/restart-safe summaries.
+    pub fn record_with_gens(&self, event: LogEvent, gens: CounterGens) {
         let msg = RecordMsg {
             at: SystemTime::now(),
             elapsed_ms: self.started.elapsed().as_millis() as u64,
+            gens,
             event,
         };
         if let Err(TrySendError::Full(_)) = self.tx.try_send(msg) {
@@ -583,8 +620,6 @@ impl CallLogSession {
     fn send_finish(&mut self, reason: String, wait: bool) -> Option<oneshot::Receiver<()>> {
         let finish_tx = self.finish_tx.take()?;
         unregister_active_sink(self.session_id);
-        // Drop our event sender so the writer knows when all media handles have also exited.
-        self.handle = None;
         let (done_tx, done_rx) = if wait {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
@@ -597,8 +632,12 @@ impl CallLogSession {
             reason,
             done: done_tx,
         };
-        // Dedicated capacity-1 channel sent at most once: try_send never blocks and cannot fill.
-        if finish_tx.try_send(msg).is_err() {
+        // Enqueue FinishMsg BEFORE dropping our event sender so the writer cannot observe
+        // event_rx disconnection while finish_rx is still empty.
+        let sent = finish_tx.try_send(msg).is_ok();
+        // Drop our event sender so the writer knows when all media handles have also exited.
+        self.handle = None;
+        if !sent {
             return None;
         }
         done_rx
@@ -633,23 +672,41 @@ fn unregister_active_sink(session_id: u64) {
 
 #[derive(Default)]
 struct MonotonicSum {
-    last: Option<u64>,
+    /// Baseline for untagged (`gen == 0`) events (e.g. direct unit tests).
+    untagged_last: Option<u64>,
+    /// Per-generation high-water mark so interleaved/trailing teardown samples never double-count.
+    by_gen: Vec<(u64, u64)>,
     total: u64,
 }
 
 impl MonotonicSum {
-    fn observe(&mut self, cur: u64) {
-        let delta = match self.last {
-            Some(prev) if cur >= prev => cur - prev,
-            Some(_) => cur, // counter reset after reconnect or restart
-            None => cur,
-        };
-        self.total += delta;
-        self.last = Some(cur);
+    fn observe(&mut self, generation: u64, cur: u64) {
+        if generation == 0 {
+            let delta = match self.untagged_last {
+                Some(prev) if cur >= prev => cur - prev,
+                Some(_) => cur, // counter reset after reconnect or restart
+                None => cur,
+            };
+            self.total += delta;
+            self.untagged_last = Some(cur);
+            return;
+        }
+        if let Some((_, prev)) = self.by_gen.iter_mut().find(|(g, _)| *g == generation) {
+            if cur > *prev {
+                self.total += cur - *prev;
+                *prev = cur;
+            }
+        } else {
+            self.total += cur;
+            if self.by_gen.len() >= 16 {
+                self.by_gen.remove(0);
+            }
+            self.by_gen.push((generation, cur));
+        }
     }
 
-    fn reset_baseline(&mut self) {
-        self.last = None;
+    fn reset_untagged(&mut self) {
+        self.untagged_last = None;
     }
 }
 
@@ -682,7 +739,7 @@ struct SummaryBuilder {
 }
 
 impl SummaryBuilder {
-    fn observe(&mut self, event: &LogEvent) {
+    fn observe(&mut self, event: &LogEvent, gens: CounterGens) {
         match event {
             LogEvent::Sample(s) => {
                 self.samples += 1;
@@ -701,64 +758,93 @@ impl SummaryBuilder {
                 }
                 if let Some(a) = &s.audio {
                     self.max_jitter_buffer_ms = self.max_jitter_buffer_ms.max(a.jitter_buffer_ms);
-                    self.audio_packets_lost.observe(a.packets_lost);
-                    self.audio_packets_late.observe(a.packets_late);
-                    self.audio_packets_dropped.observe(a.packets_dropped);
-                    self.audio_plc_frames.observe(a.plc_frames);
-                    self.audio_fec_recovered.observe(a.fec_recovered);
-                    self.audio_output_underruns.observe(a.output_underruns);
-                    self.audio_input_overruns.observe(a.input_overruns);
+                    self.audio_packets_lost.observe(gens.audio, a.packets_lost);
+                    self.audio_packets_late.observe(gens.audio, a.packets_late);
+                    self.audio_packets_dropped
+                        .observe(gens.audio, a.packets_dropped);
+                    self.audio_plc_frames.observe(gens.audio, a.plc_frames);
+                    self.audio_fec_recovered
+                        .observe(gens.audio, a.fec_recovered);
+                    self.audio_output_underruns
+                        .observe(gens.audio, a.output_underruns);
+                    self.audio_input_overruns
+                        .observe(gens.audio, a.input_overruns);
                 }
                 if let Some(v) = &s.video_tx {
-                    self.video_tx_frames.observe(v.encoded_frames);
-                    self.video_tx_capture_dropped.observe(v.capture_dropped);
-                    self.video_tx_net_dropped.observe(v.net_dropped);
+                    self.video_tx_frames.observe(gens.share, v.encoded_frames);
+                    self.video_tx_capture_dropped
+                        .observe(gens.share, v.capture_dropped);
+                    self.video_tx_net_dropped.observe(gens.media, v.net_dropped);
                 }
                 if let Some(v) = &s.video_rx {
-                    self.video_rx_frames.observe(v.decoded_frames);
-                    self.video_rx_decode_errors.observe(v.decode_errors);
-                    self.video_rx_keyframe_requests.observe(v.keyframe_requests);
+                    self.video_rx_frames.observe(gens.media, v.decoded_frames);
+                    self.video_rx_decode_errors
+                        .observe(gens.media, v.decode_errors);
+                    self.video_rx_keyframe_requests
+                        .observe(gens.media, v.keyframe_requests);
                 }
             }
             LogEvent::AudioStarted { .. } => {
-                self.audio_packets_lost.reset_baseline();
-                self.audio_packets_late.reset_baseline();
-                self.audio_packets_dropped.reset_baseline();
-                self.audio_plc_frames.reset_baseline();
-                self.audio_fec_recovered.reset_baseline();
-                self.audio_output_underruns.reset_baseline();
-                self.audio_input_overruns.reset_baseline();
+                self.audio_packets_lost.reset_untagged();
+                self.audio_packets_late.reset_untagged();
+                self.audio_packets_dropped.reset_untagged();
+                self.audio_plc_frames.reset_untagged();
+                self.audio_fec_recovered.reset_untagged();
+                self.audio_output_underruns.reset_untagged();
+                self.audio_input_overruns.reset_untagged();
+            }
+            LogEvent::AudioStopped {
+                packets_lost,
+                packets_late,
+                packets_dropped,
+                fec_recovered,
+                plc_frames,
+                input_overruns,
+                output_underruns,
+                ..
+            } => {
+                self.audio_packets_lost.observe(gens.audio, *packets_lost);
+                self.audio_packets_late.observe(gens.audio, *packets_late);
+                self.audio_packets_dropped
+                    .observe(gens.audio, *packets_dropped);
+                self.audio_fec_recovered.observe(gens.audio, *fec_recovered);
+                self.audio_plc_frames.observe(gens.audio, *plc_frames);
+                self.audio_input_overruns
+                    .observe(gens.audio, *input_overruns);
+                self.audio_output_underruns
+                    .observe(gens.audio, *output_underruns);
             }
             LogEvent::ShareStart { .. } => {
-                self.video_tx_frames.reset_baseline();
-                self.video_tx_capture_dropped.reset_baseline();
+                self.video_tx_frames.reset_untagged();
+                self.video_tx_capture_dropped.reset_untagged();
             }
             LogEvent::ShareStop {
                 encoded_frames,
                 dropped_frames,
                 ..
             } => {
-                self.video_tx_frames.observe(*encoded_frames);
-                self.video_tx_capture_dropped.observe(*dropped_frames);
+                self.video_tx_frames.observe(gens.share, *encoded_frames);
+                self.video_tx_capture_dropped
+                    .observe(gens.share, *dropped_frames);
             }
             LogEvent::Reconnect { phase, .. } => {
                 if phase == "started" {
                     self.reconnects += 1;
                 }
                 if phase == "started" || phase == "resumed" {
-                    self.audio_packets_lost.reset_baseline();
-                    self.audio_packets_late.reset_baseline();
-                    self.audio_packets_dropped.reset_baseline();
-                    self.audio_plc_frames.reset_baseline();
-                    self.audio_fec_recovered.reset_baseline();
-                    self.audio_output_underruns.reset_baseline();
-                    self.audio_input_overruns.reset_baseline();
-                    self.video_tx_frames.reset_baseline();
-                    self.video_tx_capture_dropped.reset_baseline();
-                    self.video_tx_net_dropped.reset_baseline();
-                    self.video_rx_frames.reset_baseline();
-                    self.video_rx_decode_errors.reset_baseline();
-                    self.video_rx_keyframe_requests.reset_baseline();
+                    self.audio_packets_lost.reset_untagged();
+                    self.audio_packets_late.reset_untagged();
+                    self.audio_packets_dropped.reset_untagged();
+                    self.audio_plc_frames.reset_untagged();
+                    self.audio_fec_recovered.reset_untagged();
+                    self.audio_output_underruns.reset_untagged();
+                    self.audio_input_overruns.reset_untagged();
+                    self.video_tx_frames.reset_untagged();
+                    self.video_tx_capture_dropped.reset_untagged();
+                    self.video_tx_net_dropped.reset_untagged();
+                    self.video_rx_frames.reset_untagged();
+                    self.video_rx_decode_errors.reset_untagged();
+                    self.video_rx_keyframe_requests.reset_untagged();
                 }
             }
             LogEvent::Log { level, .. } => match level.as_str() {
@@ -841,7 +927,7 @@ impl LogWriter {
 
     fn handle_record(&mut self, rec: RecordMsg) {
         self.last_elapsed_ms = self.last_elapsed_ms.max(rec.elapsed_ms);
-        self.summary.observe(&rec.event);
+        self.summary.observe(&rec.event, rec.gens);
         if !self.truncated {
             let env = LogEnvelope {
                 ts: format_utc_iso(rec.at),
@@ -1301,6 +1387,7 @@ mod tests {
                 output_volume: 1.0,
                 share_volume: 1.0,
                 muted: false,
+                deafened: false,
             },
             share_config: ShareConfigSnapshot {
                 max_resolution: "1080p".into(),
@@ -1336,6 +1423,7 @@ mod tests {
                 input_level: 0.25,
                 output_level: 0.1,
                 muted: false,
+                deafened: false,
                 peer_muted: false,
                 jitter_buffer_ms: 65,
                 jitter_buffered_ms: 40,
@@ -1659,6 +1747,189 @@ mod tests {
             other => panic!("expected CallEnd last, got {other:?}"),
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tagged_generations_prevent_double_counting_across_reconnect_and_audio_restart() {
+        let dir = temp_dir("gen-reconnect");
+        let mut session = CallLogSession::start_with_options(
+            &dir,
+            dummy_start(),
+            MAX_LOG_FILES,
+            MAX_TOTAL_BYTES,
+            MAX_FILE_BYTES,
+            false,
+        )
+        .unwrap();
+        let path = session.path().to_path_buf();
+        let handle = session.handle().unwrap();
+
+        let gen1 = CounterGens {
+            media: 1,
+            audio: 1,
+            share: 1,
+        };
+        let gen2 = CounterGens {
+            media: 2,
+            audio: 2,
+            share: 2,
+        };
+
+        // Connection 1 emits a normal sample.
+        let mut s1 = dummy_sample(20, 5, 2, 300);
+        s1.video_rx = Some(VideoRxSample {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            kbps: 2000,
+            codec: Some("H.264".into()),
+            decoder: Some("test".into()),
+            received_frames: 600,
+            decoded_frames: 600,
+            keyframes_decoded: 2,
+            stale_frames: 0,
+            queue_dropped: 0,
+            decode_errors: 1,
+            keyframe_requests: 1,
+        });
+        handle.record_with_gens(LogEvent::Sample(Box::new(s1)), gen1);
+
+        // Controller logs Reconnect("started") BEFORE old video_thread emits its final sample.
+        session.record(LogEvent::Reconnect {
+            phase: "started".into(),
+            reason: Some("timed out".into()),
+            attempt: None,
+        });
+
+        // Old video_thread emits its final cumulative sample + ShareStop AFTER Reconnect("started").
+        let mut s1_final = dummy_sample(20, 6, 3, 305);
+        s1_final.video_rx = Some(VideoRxSample {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            kbps: 2000,
+            codec: Some("H.264".into()),
+            decoder: Some("test".into()),
+            received_frames: 602,
+            decoded_frames: 602,
+            keyframes_decoded: 2,
+            stale_frames: 0,
+            queue_dropped: 0,
+            decode_errors: 1,
+            keyframe_requests: 1,
+        });
+        handle.record_with_gens(LogEvent::Sample(Box::new(s1_final)), gen1);
+        handle.record_with_gens(
+            LogEvent::ShareStop {
+                reason: "media_stop".into(),
+                captured_frames: 305,
+                dropped_frames: 1,
+                encoded_frames: 305,
+                keyframes: 1,
+                encoded_bytes: 100_000,
+                capturing: true,
+                share_audio: None,
+            },
+            CounterGens {
+                media: 1,
+                audio: 0,
+                share: 1,
+            },
+        );
+
+        // Connection 2 resumes and emits samples, then audio restarts with trailing counters
+        // captured via AudioStopped (plus an out-of-order stale gen-2 audio sample afterwards).
+        session.record(LogEvent::Reconnect {
+            phase: "resumed".into(),
+            reason: None,
+            attempt: Some(1),
+        });
+        let mut s2 = dummy_sample(25, 2, 1, 40);
+        s2.video_rx = Some(VideoRxSample {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            kbps: 2000,
+            codec: Some("H.264".into()),
+            decoder: Some("test".into()),
+            received_frames: 50,
+            decoded_frames: 50,
+            keyframes_decoded: 1,
+            stale_frames: 0,
+            queue_dropped: 0,
+            decode_errors: 2,
+            keyframe_requests: 1,
+        });
+        handle.record_with_gens(LogEvent::Sample(Box::new(s2.clone())), gen2);
+        handle.record_with_gens(
+            LogEvent::AudioStopped {
+                reason: "restart".into(),
+                tx_packets: 100,
+                rx_packets: 100,
+                packets_lost: 4,
+                packets_late: 1,
+                packets_dropped: 0,
+                fec_recovered: 1,
+                plc_frames: 2,
+                input_overruns: 0,
+                output_underruns: 5,
+            },
+            CounterGens {
+                media: 0,
+                audio: 2,
+                share: 0,
+            },
+        );
+        // Out-of-order stale sample from audio gen 2 (lower than AudioStopped) must not re-add.
+        handle.record_with_gens(LogEvent::Sample(Box::new(s2)), gen2);
+        drop(handle);
+
+        let rx = session.finish_and_flush("hung up").unwrap();
+        rx.blocking_recv().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let last: LogEnvelope = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        match last.event {
+            LogEvent::CallEnd {
+                reason, summary, ..
+            } => {
+                assert_eq!(reason, "hung up");
+                assert_eq!(summary.video_rx_frames, 652);
+                assert_eq!(summary.video_rx_decode_errors, 3);
+                assert_eq!(summary.video_tx_frames, 345);
+                assert_eq!(summary.audio_packets_lost, 10);
+                assert_eq!(summary.audio_output_underruns, 8);
+            }
+            other => panic!("expected CallEnd, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_without_extra_handles_never_reports_disconnected() {
+        let dir = temp_dir("finish-race");
+        for i in 0..20 {
+            let mut session = CallLogSession::start_with_options(
+                &dir,
+                dummy_start(),
+                50,
+                MAX_TOTAL_BYTES,
+                MAX_FILE_BYTES,
+                false,
+            )
+            .unwrap();
+            let path = session.path().to_path_buf();
+            let expected = format!("hung up #{i}");
+            let rx = session.finish_and_flush(expected.clone()).unwrap();
+            rx.blocking_recv().unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            let last: LogEnvelope = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            match last.event {
+                LogEvent::CallEnd { reason, .. } => assert_eq!(reason, expected),
+                other => panic!("expected CallEnd, got {other:?}"),
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

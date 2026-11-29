@@ -27,9 +27,13 @@ use super::logic::{
 };
 use super::{NoticeKind, Shared, lock};
 use crate::call_log::{
-    AudioSample, CallLogHandle, CallSample, DeviceLogInfo, LogEvent, NetSample,
+    AudioSample, CallLogHandle, CallSample, CounterGens, DeviceLogInfo, LogEvent, NetSample,
     ShareAudioRxSample, ShareAudioTxSample, VideoRxSample, VideoTxSample, round1, round3,
 };
+
+static NEXT_MEDIA_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_AUDIO_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_SHARE_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub enum AudioCmd {
     SetMuted(bool),
@@ -231,7 +235,8 @@ fn start_engine(
                     output: DeviceLogInfo::from(&info.output),
                     denoise,
                     muted: l.muted,
-                    output_volume: round3(l.volume),
+                    deafened: l.deafened,
+                    output_volume: round3(l.effective_volume()),
                     share_volume: round3(l.share_volume),
                 });
             }
@@ -262,7 +267,7 @@ fn audio_thread(
     call_log: Option<CallLogHandle>,
     audio_snap: SharedAudioSnapshot,
 ) {
-    let mut engine_gen = 1u64;
+    let mut engine_gen = NEXT_AUDIO_GEN.fetch_add(1, Ordering::Relaxed);
     let mut engine = start_engine(&call, &shared, cfg, levels, false, call_log.as_ref());
     let (voice_in, share_in) = (call.audio_rx(), call.share_audio_rx());
     let (mut voice_open, mut share_open) = (true, true);
@@ -301,9 +306,33 @@ fn audio_thread(
                 }
                 Ok(AudioCmd::EndShareAudio) => if let Some(e) = &engine { e.end_share_audio() },
                 Ok(AudioCmd::Restart(cfg)) => {
-                    drop(engine.take());
+                    if let Some(old) = engine.take() {
+                        if let Some(log) = &call_log {
+                            let d = old.diagnostics();
+                            log.record_with_gens(
+                                LogEvent::AudioStopped {
+                                    reason: "restart".into(),
+                                    tx_packets: d.packets_sent,
+                                    rx_packets: d.packets_received,
+                                    packets_lost: d.packets_lost,
+                                    packets_late: d.packets_late,
+                                    packets_dropped: d.packets_dropped,
+                                    fec_recovered: d.fec_recovered,
+                                    plc_frames: d.plc_frames,
+                                    input_overruns: d.input_overruns,
+                                    output_underruns: d.output_underruns,
+                                },
+                                CounterGens {
+                                    media: 0,
+                                    audio: engine_gen,
+                                    share: 0,
+                                },
+                            );
+                        }
+                        drop(old);
+                    }
                     *lock(&audio_snap) = None;
-                    engine_gen += 1;
+                    engine_gen = NEXT_AUDIO_GEN.fetch_add(1, Ordering::Relaxed);
                     engine = start_engine(&call, &shared, cfg, levels, true, call_log.as_ref());
                 }
                 Ok(AudioCmd::Stop) | Err(_) => break,
@@ -366,6 +395,7 @@ struct Counters {
 }
 
 struct ActiveShare {
+    share_gen: u64,
     sharer: ScreenSharer,
     /// Estimates the whole link budget; the video gets it minus the audio's part.
     bitrate: BitrateController,
@@ -374,7 +404,7 @@ struct ActiveShare {
 }
 
 impl ActiveShare {
-    fn stop(mut self, reason: &str, call_log: Option<&CallLogHandle>) {
+    fn stop(mut self, reason: &str, media_gen: u64, call_log: Option<&CallLogHandle>) {
         if let Some(log) = call_log {
             let st = self.sharer.stats();
             let share_audio = self.audio.as_ref().map(|a| {
@@ -387,16 +417,23 @@ impl ActiveShare {
                     reopens: sa.reopens,
                 }
             });
-            log.record(LogEvent::ShareStop {
-                reason: reason.to_string(),
-                captured_frames: st.captured_frames,
-                dropped_frames: st.dropped_frames,
-                encoded_frames: st.encoded_frames,
-                keyframes: st.keyframes,
-                encoded_bytes: st.encoded_bytes,
-                capturing: st.capturing,
-                share_audio,
-            });
+            log.record_with_gens(
+                LogEvent::ShareStop {
+                    reason: reason.to_string(),
+                    captured_frames: st.captured_frames,
+                    dropped_frames: st.dropped_frames,
+                    encoded_frames: st.encoded_frames,
+                    keyframes: st.keyframes,
+                    encoded_bytes: st.encoded_bytes,
+                    capturing: st.capturing,
+                    share_audio,
+                },
+                CounterGens {
+                    media: media_gen,
+                    audio: 0,
+                    share: self.share_gen,
+                },
+            );
         }
         self.sharer.stop();
         if let Some(mut a) = self.audio.take() {
@@ -588,6 +625,7 @@ fn start_share(
                 c.sharing_audio = with_audio;
             });
             Some(ActiveShare {
+                share_gen: NEXT_SHARE_GEN.fetch_add(1, Ordering::Relaxed),
                 sharer,
                 bitrate,
                 audio,
@@ -631,6 +669,7 @@ fn video_thread(
     call_log: Option<CallLogHandle>,
     audio_snap: SharedAudioSnapshot,
 ) {
+    let media_gen = NEXT_MEDIA_GEN.fetch_add(1, Ordering::Relaxed);
     let counters = Arc::new(Counters::default());
     let receiver = {
         let (slot_shared, c) = (shared.clone(), counters.clone());
@@ -681,7 +720,7 @@ fn video_thread(
                 Ok(VideoCmd::StartShare(req)) => {
                     let had_share = share.is_some();
                     if let Some(old) = share.take() {
-                        old.stop("replaced", call_log.as_ref());
+                        old.stop("replaced", media_gen, call_log.as_ref());
                     }
                     sample_logger.reset_share_tx();
                     share = start_share(
@@ -734,7 +773,7 @@ fn video_thread(
                             }
                             ShareUpdateAction::Restart => {
                                 if let Some(old) = share.take() {
-                                    old.stop("settings_changed", call_log.as_ref());
+                                    old.stop("settings_changed", media_gen, call_log.as_ref());
                                 }
                                 sample_logger.reset_share_tx();
                                 share = start_share(
@@ -769,7 +808,7 @@ fn video_thread(
                         if s.sharer.codec() != wanted && s.sharer.is_hardware() {
                             tracing::info!("restarting the share in {}", wanted.name());
                             if let Some(old) = share.take() {
-                                old.stop("codec_switch", call_log.as_ref());
+                                old.stop("codec_switch", media_gen, call_log.as_ref());
                             }
                             sample_logger.reset_share_tx();
                             share = start_share(
@@ -790,7 +829,7 @@ fn video_thread(
                 Ok(VideoCmd::StopShare) => {
                     last_request = None;
                     if let Some(old) = share.take() {
-                        old.stop("user", call_log.as_ref());
+                        old.stop("user", media_gen, call_log.as_ref());
                         let _ = call.send_control(Control::ScreenShareStopped);
                     }
                     sample_logger.reset_share_tx();
@@ -859,8 +898,8 @@ fn video_thread(
                     targets = (video_kbps(s.bitrate.bitrate_kbps(), with_audio), s.bitrate.fps());
                 }
 
-                let (mut ping_ms, mut muted, mut peer_muted, mut remote_share) =
-                    (None, false, false, None);
+                let (mut ping_ms, mut muted, mut deafened, mut peer_muted, mut remote_share) =
+                    (None, false, false, false, None);
                 if let Some(c) = shared.state().call.as_mut() {
                     let st = &mut c.stats;
                     st.path = cur.path;
@@ -878,6 +917,7 @@ fn video_thread(
                     st.video_recv_fps = video_recv_fps;
                     ping_ms = st.ping_ms;
                     muted = c.muted;
+                    deafened = c.deafened;
                     peer_muted = c.peer_muted;
                     remote_share = c.remote_share;
                 }
@@ -885,6 +925,7 @@ fn video_thread(
                 if let Some(log) = &call_log {
                     sample_logger.record(
                         log,
+                        media_gen,
                         &call,
                         &audio_snap,
                         share.as_ref(),
@@ -897,7 +938,7 @@ fn video_thread(
                         (video_send_kbps, video_send_fps),
                         targets,
                         (video_recv_kbps, video_recv_fps),
-                        (ping_ms, muted, peer_muted, remote_share),
+                        (ping_ms, muted, deafened, peer_muted, remote_share),
                     );
                 }
                 prev_stats = Some(cur);
@@ -942,10 +983,19 @@ fn video_thread(
             .state()
             .call
             .as_ref()
-            .map(|c| (c.stats.ping_ms, c.muted, c.peer_muted, c.remote_share))
-            .unwrap_or((None, false, false, None));
+            .map(|c| {
+                (
+                    c.stats.ping_ms,
+                    c.muted,
+                    c.deafened,
+                    c.peer_muted,
+                    c.remote_share,
+                )
+            })
+            .unwrap_or((None, false, false, false, None));
         sample_logger.record(
             log,
+            media_gen,
             &call,
             &audio_snap,
             share.as_ref(),
@@ -962,7 +1012,7 @@ fn video_thread(
         );
     }
     if let Some(s) = share.take() {
-        s.stop("media_stop", call_log.as_ref());
+        s.stop("media_stop", media_gen, call_log.as_ref());
     }
     drop(receiver);
     tracing::debug!("video thread stopped");
@@ -986,6 +1036,7 @@ impl SampleLogger {
     fn record(
         &mut self,
         log: &CallLogHandle,
+        media_gen: u64,
         call: &Call,
         audio_snap: &SharedAudioSnapshot,
         share: Option<&ActiveShare>,
@@ -998,10 +1049,18 @@ impl SampleLogger {
         (video_send_kbps, video_send_fps): (u32, u32),
         targets: (u32, u32),
         (video_recv_kbps, video_recv_fps): (u32, u32),
-        (ping_ms, muted, peer_muted, remote_share): (Option<u32>, bool, bool, Option<(u32, u32)>),
+        (ping_ms, muted, deafened, peer_muted, remote_share): (
+            Option<u32>,
+            bool,
+            bool,
+            bool,
+            Option<(u32, u32)>,
+        ),
     ) {
         let net_diag = call.diagnostics();
+        let mut audio_gen = 0u64;
         let audio = lock(audio_snap).map(|snap| {
+            audio_gen = snap.generation;
             if self.prev_audio_gen != Some(snap.generation) {
                 self.prev_audio_gen = Some(snap.generation);
                 self.prev_audio_tx_bytes = 0;
@@ -1044,6 +1103,7 @@ impl SampleLogger {
                 input_level: round3(snap.input_level),
                 output_level: round3(snap.output_level),
                 muted,
+                deafened,
                 peer_muted,
                 jitter_buffer_ms: d.jitter_buffer_ms,
                 jitter_buffered_ms: d.jitter_buffered_ms,
@@ -1070,6 +1130,7 @@ impl SampleLogger {
             }
         });
 
+        let share_gen = share.map_or(0, |s| s.share_gen);
         let video_tx = share.map(|s| {
             let st = s.sharer.stats();
             let share_audio_tx = s.audio.as_ref().map(|a| {
@@ -1129,28 +1190,35 @@ impl SampleLogger {
                 },
             );
 
-        log.record(LogEvent::Sample(Box::new(CallSample {
-            net: NetSample {
-                path: cur.path.to_string(),
-                rtt_ms: cur.rtt_ms,
-                ping_ms,
-                loss_pct: round1(cur_loss_pct),
-                sent_kbps,
-                recv_kbps,
-                cwnd: cur.congestion_window,
-                sent_packets_delta: sample.sent_delta,
-                lost_packets_delta: sample.lost_delta,
-                audio_tx_dropped: net_diag.audio_tx_dropped,
-                audio_rx_dropped: net_diag.audio_rx_dropped,
-                video_tx_queued_dropped: net_diag.video_tx_queued_dropped,
-                video_tx_inflight_reset: net_diag.video_tx_inflight_reset,
-                video_rx_reset: net_diag.video_rx_reset,
-                video_rx_dropped: net_diag.video_rx_dropped,
+        log.record_with_gens(
+            LogEvent::Sample(Box::new(CallSample {
+                net: NetSample {
+                    path: cur.path.to_string(),
+                    rtt_ms: cur.rtt_ms,
+                    ping_ms,
+                    loss_pct: round1(cur_loss_pct),
+                    sent_kbps,
+                    recv_kbps,
+                    cwnd: cur.congestion_window,
+                    sent_packets_delta: sample.sent_delta,
+                    lost_packets_delta: sample.lost_delta,
+                    audio_tx_dropped: net_diag.audio_tx_dropped,
+                    audio_rx_dropped: net_diag.audio_rx_dropped,
+                    video_tx_queued_dropped: net_diag.video_tx_queued_dropped,
+                    video_tx_inflight_reset: net_diag.video_tx_inflight_reset,
+                    video_rx_reset: net_diag.video_rx_reset,
+                    video_rx_dropped: net_diag.video_rx_dropped,
+                },
+                audio,
+                video_tx,
+                video_rx,
+            })),
+            CounterGens {
+                media: media_gen,
+                audio: audio_gen,
+                share: share_gen,
             },
-            audio,
-            video_tx,
-            video_rx,
-        })));
+        );
     }
 }
 

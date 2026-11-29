@@ -211,6 +211,7 @@ impl Controller {
                 output_volume: round3(cfg.output_volume),
                 share_volume: round3(cfg.share_volume),
                 muted: self.muted,
+                deafened: self.deafened,
             },
             share_config: ShareConfigSnapshot {
                 max_resolution: cfg.share_max_resolution.label().to_string(),
@@ -521,6 +522,7 @@ impl Controller {
                 self.record_log(LogEvent::AudioSettingChanged {
                     source: "local".into(),
                     muted: Some(m),
+                    deafened: (prev_deafened != self.deafened).then_some(self.deafened),
                     denoise: None,
                     output_volume: None,
                     share_volume: None,
@@ -547,10 +549,11 @@ impl Controller {
                         self.send(call, Control::Muted(m));
                     }
                 }
-                if m != prev_m {
+                if d != prev_d || m != prev_m {
                     self.record_log(LogEvent::AudioSettingChanged {
                         source: "local".into(),
-                        muted: Some(m),
+                        muted: (m != prev_m).then_some(m),
+                        deafened: (d != prev_d).then_some(d),
                         denoise: None,
                         output_volume: None,
                         share_volume: None,
@@ -603,6 +606,7 @@ impl Controller {
                     self.record_log(LogEvent::AudioSettingChanged {
                         source: "local".into(),
                         muted: None,
+                        deafened: None,
                         denoise: Some(denoise),
                         output_volume: Some(round3(volume)),
                         share_volume: Some(round3(share_volume)),
@@ -1273,6 +1277,7 @@ impl Controller {
                         log.record(LogEvent::AudioSettingChanged {
                             source: "peer".into(),
                             muted: Some(m),
+                            deafened: None,
                             denoise: None,
                             output_volume: None,
                             share_volume: None,
