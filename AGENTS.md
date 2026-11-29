@@ -29,7 +29,7 @@ When making design choices, build cleanly for today's scope while keeping crate 
 | `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, per-call QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset). |
 | `call-audio` | `crates/audio` | `cpal` mic/speaker I/O, `rubato` resampling to 48 kHz, `nnnoiseless` RNNoise, `opus` encode/decode, adaptive jitter buffer + PLC, WASAPI process loopback (`ShareAudioCapture`). |
 | `call-video` | `crates/video` | Screen/window capture (WGC), GPU pipeline (D3D11 Video Processor + Media Foundation NVENC/AMF/QSV + DXVA decode), CPU `openh264` fallback, `BitrateController`. |
-| `call-app` | `crates/app` | Desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader), call state machine (`call/`), persistent TOML config (`config.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`). |
+| `call-app` | `crates/app` | Desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader), call state machine (`call/`), persistent TOML config (`config.rs`), low-overhead JSONL call diagnostic logging (`call_log.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`). |
 
 ## Documentation map (read only what your task needs)
 
@@ -60,6 +60,10 @@ cargo run --release -p call-app -- --profile b --name Bob
 cargo run --release -p call-app -- sources
 cargo run --release -p call-app -- --profile a host --share 0
 cargo run --release -p call-app -- --profile b join <ticket>
+
+# Inspect saved per-call JSONL diagnostic logs (audio, screen share, network stats)
+cargo run --release -p call-app -- logs
+cargo run --release -p call-app -- --profile a logs --latest
 ```
 
 Build notes:

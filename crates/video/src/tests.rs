@@ -343,6 +343,15 @@ fn video_receiver_thread() {
     rx.reset();
     rx.push(frames[0].clone());
     assert_eq!(drx.recv_timeout(Duration::from_secs(5)).unwrap(), (W, H));
+
+    let st = rx.stats();
+    assert_eq!(st.received_frames, 6);
+    assert_eq!(st.decoded_frames, 4);
+    assert_eq!(st.keyframes_decoded, 2);
+    assert!(st.keyframe_requests >= 1);
+    assert_eq!((st.width, st.height), (W, H));
+    assert_eq!(st.codec, Some(VideoCodec::H264));
+    assert!(st.decoder_name.is_some());
     drop(rx); // joins the thread without hanging
 }
 

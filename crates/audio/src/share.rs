@@ -2,7 +2,7 @@
 //! the stream continuous through silence, and encodes 20 ms stereo Opus frames.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use call_proto::{AudioPacket, FRAME_SAMPLES, SAMPLE_RATE};
 
-use crate::ShareAudioTarget;
 use crate::codec::OpusEncoder;
 use crate::engine::random_u16;
+use crate::{ShareAudioStats, ShareAudioTarget};
 
 /// Interleaved channels of shared audio.
 const CHANNELS: usize = 2;
@@ -75,13 +75,34 @@ impl GapFiller {
     }
 }
 
+#[derive(Default)]
+struct ShareCounters {
+    packets_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+    silence_padded_frames: AtomicU64,
+    backlog_drops: AtomicU64,
+    reopens: AtomicU64,
+}
+
 /// Handle to the capture thread.
 pub(crate) struct Running {
     stop: Arc<AtomicBool>,
+    counters: Arc<ShareCounters>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Running {
+    pub(crate) fn stats(&self) -> ShareAudioStats {
+        let c = &self.counters;
+        ShareAudioStats {
+            packets_sent: c.packets_sent.load(Ordering::Relaxed),
+            bytes_sent: c.bytes_sent.load(Ordering::Relaxed),
+            silence_padded_frames: c.silence_padded_frames.load(Ordering::Relaxed),
+            backlog_drops: c.backlog_drops.load(Ordering::Relaxed),
+            reopens: c.reopens.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
@@ -102,17 +123,20 @@ pub(crate) fn start(
     on_packet: Box<dyn FnMut(AudioPacket) + Send>,
 ) -> Result<Running> {
     let stop = Arc::new(AtomicBool::new(false));
+    let counters = Arc::new(ShareCounters::default());
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     let thread = {
         let stop = stop.clone();
+        let counters = counters.clone();
         thread::Builder::new()
             .name("share-audio".into())
-            .spawn(move || run(target, on_packet, stop, ready_tx))
+            .spawn(move || run(target, on_packet, stop, counters, ready_tx))
             .context("spawning share audio thread")?
     };
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(Running {
             stop,
+            counters,
             thread: Some(thread),
         }),
         Ok(Err(e)) => {
@@ -132,6 +156,7 @@ struct Encoder {
     pending: Vec<f32>,
     seq: u16,
     timestamp: u32,
+    counters: Arc<ShareCounters>,
 }
 
 impl Encoder {
@@ -144,6 +169,9 @@ impl Encoder {
             self.pending.drain(..drop_len.min(self.pending.len()));
             let dropped_frames = (drop_len / frame_len * FRAME_SAMPLES) as u32;
             self.timestamp = self.timestamp.wrapping_add(dropped_frames);
+            self.counters
+                .backlog_drops
+                .fetch_add((drop_len / frame_len) as u64, Ordering::Relaxed);
         }
         let mut offset = 0;
         while self.pending.len() - offset >= frame_len {
@@ -155,6 +183,10 @@ impl Encoder {
                 Ok(data) => {
                     let seq = self.seq;
                     self.seq = self.seq.wrapping_add(1);
+                    self.counters.packets_sent.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .bytes_sent
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
                     (self.on_packet)(AudioPacket {
                         seq,
                         timestamp,
@@ -173,6 +205,7 @@ fn run(
     target: ShareAudioTarget,
     on_packet: Box<dyn FnMut(AudioPacket) + Send>,
     stop: Arc<AtomicBool>,
+    counters: Arc<ShareCounters>,
     ready: mpsc::Sender<Result<()>>,
 ) {
     use crate::loopback::LoopbackStream;
@@ -195,6 +228,7 @@ fn run(
         pending: Vec::with_capacity(MAX_BACKLOG * CHANNELS * 2),
         seq: random_u16(),
         timestamp: 0,
+        counters: counters.clone(),
     };
     let mut gaps = GapFiller::new(Instant::now());
     let mut broken_since: Option<Instant> = None;
@@ -220,6 +254,7 @@ fn run(
                 if broken_since.is_some_and(|t| t.elapsed() >= REOPEN_AFTER) {
                     match LoopbackStream::open(target) {
                         Ok(s) => {
+                            counters.reopens.fetch_add(1, Ordering::Relaxed);
                             stream = Some(s);
                             broken_since = None;
                         }
@@ -234,6 +269,11 @@ fn run(
         };
         // Silence while the target is quiet (or the stream is being reopened).
         let pad = gaps.advance(Instant::now(), delivered);
+        if pad > 0 {
+            counters
+                .silence_padded_frames
+                .fetch_add(pad as u64, Ordering::Relaxed);
+        }
         enc.pending.resize(enc.pending.len() + pad * CHANNELS, 0.0);
         enc.flush();
     }
@@ -246,6 +286,7 @@ fn run(
     _target: ShareAudioTarget,
     _on_packet: Box<dyn FnMut(AudioPacket) + Send>,
     _stop: Arc<AtomicBool>,
+    _counters: Arc<ShareCounters>,
     ready: mpsc::Sender<Result<()>>,
 ) {
     let _ = ready.send(Err(anyhow!("sharing audio is only supported on Windows")));

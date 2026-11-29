@@ -379,6 +379,22 @@ impl DecodedFrame {
     }
 }
 
+/// Cumulative receive/decode counters of a running [`VideoReceiver`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceiverStats {
+    pub received_frames: u64,
+    pub decoded_frames: u64,
+    pub keyframes_decoded: u64,
+    pub stale_frames: u64,
+    pub queue_dropped_frames: u64,
+    pub decode_errors: u64,
+    pub keyframe_requests: u64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: Option<VideoCodec>,
+    pub decoder_name: Option<String>,
+}
+
 /// Decodes incoming frames on its own thread.
 pub struct VideoReceiver {
     inner: decoder::ReceiverInner,
@@ -408,6 +424,11 @@ impl VideoReceiver {
     /// Forget decoder state (call when the peer starts a new share).
     pub fn reset(&self) {
         self.inner.reset();
+    }
+
+    /// Cumulative receive/decode counters.
+    pub fn stats(&self) -> ReceiverStats {
+        self.inner.stats()
     }
 }
 

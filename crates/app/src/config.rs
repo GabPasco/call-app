@@ -83,6 +83,8 @@ pub struct Config {
     pub reduce_motion: bool,
     /// Download and install new versions in the background.
     pub auto_update: bool,
+    /// Save lightweight JSONL diagnostic logs for each call.
+    pub call_logging: bool,
 }
 
 impl Default for Config {
@@ -102,6 +104,7 @@ impl Default for Config {
             share_volume: 1.0,
             reduce_motion: false,
             auto_update: true,
+            call_logging: true,
         }
     }
 }
@@ -271,7 +274,7 @@ fn file_name(profile: Option<&str>) -> String {
 }
 
 /// Keep profile names safe to use in a file name.
-fn sanitize_profile(p: &str) -> String {
+pub(crate) fn sanitize_profile(p: &str) -> String {
     p.trim()
         .chars()
         .map(|c| {

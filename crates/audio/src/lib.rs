@@ -53,6 +53,90 @@ pub struct AudioStats {
     pub packets_late: u64,
 }
 
+/// Hardware format chosen when opening an audio device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: String,
+    pub buffer_size: String,
+}
+
+/// Opened audio devices for a running [`AudioEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioEngineInfo {
+    pub input: Option<AudioDeviceInfo>,
+    pub output: AudioDeviceInfo,
+}
+
+/// Diagnostic counters for the peer's shared-audio playback stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareAudioPlaybackStats {
+    pub active: bool,
+    pub jitter_buffered_ms: u32,
+    pub jitter_target_ms: u32,
+    pub packets_received: u64,
+    pub bytes_received: u64,
+    pub packets_lost: u64,
+    pub packets_late: u64,
+    pub packets_dropped: u64,
+    pub resets: u64,
+    pub fec_recovered: u64,
+    pub plc_frames: u64,
+    pub silence_frames: u64,
+    pub compressed_frames: u64,
+}
+
+/// Extended audio pipeline diagnostics for call logging (all counters cumulative per engine).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioDiagnostics {
+    /// Total playout delay (jitter buffer + speaker output ring), ms.
+    pub jitter_buffer_ms: u32,
+    /// Audio currently held in the voice jitter buffer, ms.
+    pub jitter_buffered_ms: u32,
+    /// Adaptive target delay of the voice jitter buffer, ms.
+    pub jitter_target_ms: u32,
+    /// Audio queued in the speaker output ring, ms.
+    pub output_ring_ms: u32,
+    /// Recent speaker callback period size, in frames.
+    pub output_callback_frames: u32,
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    pub packets_received: u64,
+    pub bytes_received: u64,
+    pub packets_lost: u64,
+    pub packets_late: u64,
+    pub packets_dropped: u64,
+    pub jitter_resets: u64,
+    pub fec_recovered: u64,
+    pub plc_frames: u64,
+    pub silence_frames: u64,
+    pub compressed_frames: u64,
+    /// Input cpal callbacks that dropped samples because the capture ring was full.
+    pub input_overruns: u64,
+    /// Output cpal callbacks that filled silence because the playback ring ran dry.
+    pub output_underruns: u64,
+    /// Capture frames dropped when the worker fell behind `MAX_CAPTURE_BACKLOG`.
+    pub capture_backlog_drops: u64,
+    /// Incoming packets dropped because the worker's channel was full.
+    pub incoming_queue_drops: u64,
+    pub share: ShareAudioPlaybackStats,
+}
+
+/// Cumulative counters of a running [`ShareAudioCapture`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareAudioStats {
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    /// Frames of synthetic silence padded during app silence.
+    pub silence_padded_frames: u64,
+    /// Frames dropped when the capture backlog exceeded its cap.
+    pub backlog_drops: u64,
+    /// Number of times the OS loopback stream had to be reopened after an error.
+    pub reopens: u64,
+}
+
 /// Names of available input devices.
 pub fn input_devices() -> Vec<String> {
     devices::list(true)
@@ -126,6 +210,16 @@ impl AudioEngine {
         }
     }
 
+    /// Detailed pipeline counters for call diagnostic logging.
+    pub fn diagnostics(&self) -> AudioDiagnostics {
+        self.inner.diagnostics()
+    }
+
+    /// Opened input/output device names and negotiated stream parameters.
+    pub fn device_info(&self) -> &AudioEngineInfo {
+        &self.inner.info
+    }
+
     /// False if the microphone could not be opened and the engine is playback-only.
     pub fn has_input(&self) -> bool {
         self.inner.has_input
@@ -185,6 +279,11 @@ impl ShareAudioCapture {
         Ok(Self {
             inner: share::start(target, on_packet)?,
         })
+    }
+
+    /// Cumulative capture/encode counters.
+    pub fn stats(&self) -> ShareAudioStats {
+        self.inner.stats()
     }
 
     /// Stop capture. Also happens on drop.

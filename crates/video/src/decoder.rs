@@ -13,8 +13,8 @@
 //!   [`MAX_AHEAD`] frames ahead;
 //! * asks for a keyframe on any decode error.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use openh264::OpenH264API;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::formats::YUVSource;
 
-use crate::{DecodedFrame, EncodedFrame};
+use crate::{DecodedFrame, EncodedFrame, ReceiverStats};
 
 /// One codec's decoder.
 pub(crate) trait FrameDecoder {
@@ -128,9 +128,24 @@ pub(crate) const MAX_AHEAD: u32 = 2;
 /// as a frame-id gap and triggers keyframe recovery).
 const QUEUE_LEN: usize = 32;
 
+#[derive(Default)]
+struct ReceiverCounters {
+    received_frames: AtomicU64,
+    decoded_frames: AtomicU64,
+    keyframes_decoded: AtomicU64,
+    stale_frames: AtomicU64,
+    queue_dropped_frames: AtomicU64,
+    decode_errors: AtomicU64,
+    keyframe_requests: AtomicU64,
+    width: AtomicU32,
+    height: AtomicU32,
+    decoder_info: Mutex<Option<(VideoCodec, String)>>,
+}
+
 pub(crate) struct ReceiverInner {
     tx: Option<Sender<(u64, EncodedFrame)>>,
     generation: Arc<AtomicU64>,
+    counters: Arc<ReceiverCounters>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -141,20 +156,24 @@ impl ReceiverInner {
     ) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(QUEUE_LEN);
         let generation = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(ReceiverCounters::default());
         let gen2 = generation.clone();
+        let c2 = counters.clone();
         let thread = std::thread::Builder::new()
             .name("video-decode".into())
-            .spawn(move || decode_loop(rx, gen2, on_decoded, on_need_keyframe))
+            .spawn(move || decode_loop(rx, gen2, c2, on_decoded, on_need_keyframe))
             .expect("spawn video decoder thread");
-        Self { tx: Some(tx), generation, thread: Some(thread) }
+        Self { tx: Some(tx), generation, counters, thread: Some(thread) }
     }
 
     pub(crate) fn push(&self, frame: EncodedFrame) {
         let Some(tx) = &self.tx else { return };
+        self.counters.received_frames.fetch_add(1, Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Acquire);
         match tx.try_send((generation, frame)) {
             Ok(()) => {}
             Err(TrySendError::Full(f)) => {
+                self.counters.queue_dropped_frames.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(frame_id = f.1.frame_id, "video decoder queue full, dropping frame");
             }
             Err(TrySendError::Disconnected(_)) => {}
@@ -165,6 +184,28 @@ impl ReceiverInner {
         // Frames pushed before this carry an older generation and are discarded; the
         // first frame of the new generation resets the decoder.
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn stats(&self) -> ReceiverStats {
+        let c = &self.counters;
+        let info = c
+            .decoder_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        ReceiverStats {
+            received_frames: c.received_frames.load(Ordering::Relaxed),
+            decoded_frames: c.decoded_frames.load(Ordering::Relaxed),
+            keyframes_decoded: c.keyframes_decoded.load(Ordering::Relaxed),
+            stale_frames: c.stale_frames.load(Ordering::Relaxed),
+            queue_dropped_frames: c.queue_dropped_frames.load(Ordering::Relaxed),
+            decode_errors: c.decode_errors.load(Ordering::Relaxed),
+            keyframe_requests: c.keyframe_requests.load(Ordering::Relaxed),
+            width: c.width.load(Ordering::Relaxed),
+            height: c.height.load(Ordering::Relaxed),
+            codec: info.as_ref().map(|(codec, _)| *codec),
+            decoder_name: info.map(|(_, name)| name),
+        }
     }
 }
 
@@ -182,6 +223,7 @@ impl Drop for ReceiverInner {
 fn decode_loop(
     rx: Receiver<(u64, EncodedFrame)>,
     generation: Arc<AtomicU64>,
+    counters: Arc<ReceiverCounters>,
     mut on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
     mut on_need_keyframe: Box<dyn FnMut() + Send>,
 ) {
@@ -193,6 +235,7 @@ fn decode_loop(
         }
     };
     let mut local_gen = 0;
+    let mut published_decoder: Option<(VideoCodec, String)> = None;
     loop {
         // While a gap is open, wake up periodically to notice when it lasts too long.
         let msg = if state.has_pending() {
@@ -223,10 +266,39 @@ fn decode_loop(
                 state.handle(&frame, Instant::now())
             }
         };
+        counters
+            .keyframes_decoded
+            .store(state.keyframes_decoded, Ordering::Relaxed);
+        counters
+            .stale_frames
+            .store(state.stale_frames, Ordering::Relaxed);
+        counters
+            .decode_errors
+            .store(state.decode_errors, Ordering::Relaxed);
+        let cur_decoder = state.decoder_info();
+        let pub_ref = published_decoder
+            .as_ref()
+            .map(|(codec, name)| (*codec, name.as_str()));
+        if cur_decoder != pub_ref {
+            let owned = cur_decoder.map(|(codec, name)| (codec, name.to_string()));
+            published_decoder = owned.clone();
+            *counters
+                .decoder_info
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = owned;
+        }
         for o in outcomes {
             match o {
-                Outcome::Decoded(f) => on_decoded(f),
-                Outcome::NeedKeyframe => on_need_keyframe(),
+                Outcome::Decoded(f) => {
+                    counters.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                    counters.width.store(f.width, Ordering::Relaxed);
+                    counters.height.store(f.height, Ordering::Relaxed);
+                    on_decoded(f);
+                }
+                Outcome::NeedKeyframe => {
+                    counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+                    on_need_keyframe();
+                }
             }
         }
     }
@@ -258,6 +330,9 @@ pub(crate) struct DecodeState {
     pending: Vec<EncodedFrame>,
     /// When the current gap opened.
     gap_since: Option<Instant>,
+    pub(crate) keyframes_decoded: u64,
+    pub(crate) stale_frames: u64,
+    pub(crate) decode_errors: u64,
 }
 
 impl DecodeState {
@@ -274,13 +349,21 @@ impl DecodeState {
             last_request: None,
             pending: Vec::new(),
             gap_since: None,
+            keyframes_decoded: 0,
+            stale_frames: 0,
+            decode_errors: 0,
         })
     }
 
     /// Forget the stream (a new share starts). Keeps the decoder itself, flushed.
     pub(crate) fn reset(&mut self) -> Result<()> {
         let decoder = self.decoder.take();
+        let (keyframes_decoded, stale_frames, decode_errors) =
+            (self.keyframes_decoded, self.stale_frames, self.decode_errors);
         *self = Self::with_choice(self.choice)?;
+        self.keyframes_decoded = keyframes_decoded;
+        self.stale_frames = stale_frames;
+        self.decode_errors = decode_errors;
         if let Some((codec, mut d)) = decoder
             && d.reset().is_ok()
         {
@@ -295,6 +378,10 @@ impl DecodeState {
         self.decoder.as_ref().map(|(_, d)| d.name())
     }
 
+    pub(crate) fn decoder_info(&self) -> Option<(VideoCodec, &str)> {
+        self.decoder.as_ref().map(|(c, d)| (*c, d.name()))
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -304,6 +391,7 @@ impl DecodeState {
         if let Some(exp) = self.expected
             && before(f.frame_id, exp)
         {
+            self.stale_frames += 1;
             return out; // at or before the last decoded frame: stale or duplicate
         }
 
@@ -411,11 +499,15 @@ impl DecodeState {
             Ok(decoded) => {
                 self.waiting_for_keyframe = false;
                 self.expected = Some(f.frame_id.wrapping_add(1));
+                if f.keyframe {
+                    self.keyframes_decoded += 1;
+                }
                 if let Some(d) = decoded {
                     out.push(Outcome::Decoded(d));
                 }
             }
             Err(e) => {
+                self.decode_errors += 1;
                 tracing::debug!(frame_id = f.frame_id, "video decode error: {e:#}");
                 self.give_up(now, out);
             }

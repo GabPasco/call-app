@@ -5,7 +5,7 @@
 //! only convert samples, push/pop the ring and wake the worker thread: no
 //! allocation, locks or blocking.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 
@@ -19,6 +19,7 @@ use cpal::{
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
+use crate::AudioDeviceInfo;
 use crate::convert::{downmix, upmix};
 
 /// Ring capacity, in seconds of device-rate audio.
@@ -159,6 +160,7 @@ pub struct Opened<R> {
     pub stream: Stream,
     pub rate: u32,
     pub name: String,
+    pub info: AudioDeviceInfo,
     pub ring: R,
 }
 
@@ -206,6 +208,7 @@ pub fn open_input(
     host: &cpal::Host,
     name: Option<&str>,
     waker: Waker,
+    input_overruns: Arc<AtomicU64>,
 ) -> Result<Opened<HeapCons<f32>>> {
     let device = find(host, name, true).ok_or_else(|| anyhow!("no input device available"))?;
     let name = device_name(&device).unwrap_or_else(|| "<unknown>".into());
@@ -221,22 +224,33 @@ pub fn open_input(
                 &device,
                 &config,
                 prod,
-                waker.clone()
+                waker.clone(),
+                input_overruns.clone()
             )
         })();
         match built {
             Ok(stream) => {
+                let sample_format = supported.sample_format().to_string();
+                let buffer_size = format!("{:?}", config.buffer_size);
                 tracing::info!(
-                    "input device {name:?}: {} Hz, {} ch, {}, buffer {:?}",
+                    "input device {name:?}: {} Hz, {} ch, {}, buffer {}",
                     config.sample_rate,
                     config.channels,
-                    supported.sample_format(),
-                    config.buffer_size
+                    sample_format,
+                    buffer_size
                 );
+                let info = AudioDeviceInfo {
+                    name: name.clone(),
+                    sample_rate: config.sample_rate,
+                    channels: config.channels,
+                    sample_format,
+                    buffer_size,
+                };
                 return Ok(Opened {
                     stream,
                     rate: config.sample_rate,
                     name,
+                    info,
                     ring: cons,
                 });
             }
@@ -253,6 +267,7 @@ pub fn open_output(
     name: Option<&str>,
     waker: Waker,
     callback_frames: Arc<AtomicUsize>,
+    output_underruns: Arc<AtomicU64>,
 ) -> Result<Opened<HeapProd<f32>>> {
     let device = find(host, name, false).ok_or_else(|| anyhow!("no output device available"))?;
     let name = device_name(&device).unwrap_or_else(|| "<unknown>".into());
@@ -270,22 +285,33 @@ pub fn open_output(
                 &config,
                 cons,
                 waker.clone(),
-                callback_frames.clone()
+                callback_frames.clone(),
+                output_underruns.clone()
             )
         })();
         match built {
             Ok(stream) => {
+                let sample_format = supported.sample_format().to_string();
+                let buffer_size = format!("{:?}", config.buffer_size);
                 tracing::info!(
-                    "output device {name:?}: {} Hz, {} ch, {}, buffer {:?}",
+                    "output device {name:?}: {} Hz, {} ch, {}, buffer {}",
                     config.sample_rate,
                     config.channels,
-                    supported.sample_format(),
-                    config.buffer_size
+                    sample_format,
+                    buffer_size
                 );
+                let info = AudioDeviceInfo {
+                    name: name.clone(),
+                    sample_rate: config.sample_rate,
+                    channels: config.channels,
+                    sample_format,
+                    buffer_size,
+                };
                 return Ok(Opened {
                     stream,
                     rate: config.sample_rate,
                     name,
+                    info,
                     ring: prod,
                 });
             }
@@ -302,6 +328,7 @@ fn build_input<T>(
     config: &StreamConfig,
     mut prod: HeapProd<f32>,
     waker: Waker,
+    input_overruns: Arc<AtomicU64>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -312,9 +339,15 @@ where
         *config,
         move |data: &[T], _| {
             // If the worker stalls the ring fills up and new samples are dropped.
+            let mut dropped = false;
             downmix(data, channels, |s| {
-                let _ = prod.try_push(s);
+                if prod.try_push(s).is_err() {
+                    dropped = true;
+                }
             });
+            if dropped {
+                input_overruns.fetch_add(1, Ordering::Relaxed);
+            }
             wake(&waker);
         },
         |e| tracing::warn!("audio input stream error: {e}"),
@@ -329,6 +362,7 @@ fn build_output<T>(
     mut cons: HeapCons<f32>,
     waker: Waker,
     callback_frames: Arc<AtomicUsize>,
+    output_underruns: Arc<AtomicU64>,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -339,10 +373,27 @@ where
         move |data: &mut [T], _| {
             callback_frames.store(data.len() / channels.max(1), Ordering::Relaxed);
             // Silence on underflow. The worker only pushes whole stereo frames.
+            let mut underrun = false;
             upmix(data, channels, || {
-                let l = cons.try_pop().unwrap_or(0.0);
-                (l, cons.try_pop().unwrap_or(l))
+                let l = match cons.try_pop() {
+                    Some(v) => v,
+                    None => {
+                        underrun = true;
+                        0.0
+                    }
+                };
+                let r = match cons.try_pop() {
+                    Some(v) => v,
+                    None => {
+                        underrun = true;
+                        l
+                    }
+                };
+                (l, r)
             });
+            if underrun {
+                output_underruns.fetch_add(1, Ordering::Relaxed);
+            }
             wake(&waker);
         },
         |e| tracing::warn!("audio output stream error: {e}"),

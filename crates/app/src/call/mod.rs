@@ -14,6 +14,7 @@ mod controller;
 pub mod logic;
 mod media;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ use call_net::PathKind;
 use call_video::{CaptureSource, DecodedFrame};
 use tokio::sync::mpsc;
 
+use crate::call_log::CallLogConfig;
 use crate::config::{Config, ConfigStore};
 
 /// Where the app is in the call lifecycle.
@@ -126,6 +128,8 @@ pub struct CallInfo {
     pub output_level: f32,
     /// Set when the audio pipeline failed; the call continues without it.
     pub audio_error: Option<String>,
+    /// Path to this call's JSONL diagnostic log, if call logging is enabled.
+    pub log_path: Option<PathBuf>,
     pub stats: CallStats,
 }
 
@@ -144,6 +148,7 @@ impl CallInfo {
             input_level: 0.0,
             output_level: 0.0,
             audio_error: None,
+            log_path: None,
             stats: CallStats::default(),
         }
     }
@@ -229,16 +234,23 @@ pub struct Shared {
     pub state: Arc<Mutex<UiState>>,
     pub config: Arc<Mutex<Config>>,
     pub store: ConfigStore,
+    pub log_config: CallLogConfig,
     pub frame: FrameSlot,
     repaint: RepaintFn,
 }
 
 impl Shared {
-    pub fn new(config: Config, store: ConfigStore, repaint: RepaintFn) -> Self {
+    pub fn new(
+        config: Config,
+        store: ConfigStore,
+        log_config: CallLogConfig,
+        repaint: RepaintFn,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(UiState::default())),
             config: Arc::new(Mutex::new(config)),
             store,
+            log_config,
             frame: FrameSlot::default(),
             repaint,
         }
