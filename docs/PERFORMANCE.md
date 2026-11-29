@@ -86,8 +86,9 @@ Before shipping changes to audio, video, or networking hot paths:
    cargo run --release -p call-audio --example share_audio -- --pid <pid> --play
    cargo run --release -p call-video --example capture_test
    ```
-4. **Watch live call stats** (in-call stats overlay or CLI `--share` stats):
-   - Path (`direct` vs `relay`), RTT / ping, packet loss %
-   - Audio jitter buffer ms, lost/late packets
-   - Video encoder (`AV1 / HEVC / H.264` hardware vs `openh264`), send/recv fps, target vs actual kbps, dropped frames.
+4. **Watch live call stats & inspect JSONL call logs** (in-call stats overlay, CLI `--share` stats, or `call-app logs`):
+   - Path (`direct` vs `relay`), RTT / ping, packet loss %, cwnd
+   - Audio jitter buffer (buffered/target/ring ms), lost/late/dropped packets, FEC/PLC/silence/compressed frames, cpal input overruns & output underruns, shared audio TX/RX health
+   - Video encoder (`AV1 / HEVC / H.264` hardware vs `openh264`), send/recv fps, target vs actual kbps, capture/queue/in-flight dropped frames, decoder errors & keyframe requests
+   - Inspect saved per-call JSONL logs via `call-app logs` (or `call-app logs --latest`) — logging runs on a dedicated `call-log` thread fed by a bounded non-blocking `try_send` channel (zero allocations/locks on `cpal` callbacks and zero disk I/O on media/UI/Tokio threads).
 5. **Check GPU/CPU impact alongside a heavy 3D workload** whenever changing capture, D3D11/MF, or `wgpu` shader code.

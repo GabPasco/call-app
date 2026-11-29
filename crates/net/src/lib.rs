@@ -87,6 +87,23 @@ pub struct ConnStats {
     pub video_frames_dropped: u64,
 }
 
+/// Extra diagnostic counters for call logging and debugging (cumulative per connection).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetDiagnostics {
+    /// Outgoing audio datagrams dropped locally (oversized or QUIC send error).
+    pub audio_tx_dropped: u64,
+    /// Incoming audio datagrams dropped because the consumer channel was full.
+    pub audio_rx_dropped: u64,
+    /// Outgoing video frames dropped in the send queue before opening a stream.
+    pub video_tx_queued_dropped: u64,
+    /// Outgoing in-flight video streams reset by the sender (superseded/stale/backlogged).
+    pub video_tx_inflight_reset: u64,
+    /// Incoming video streams reset by the peer before finishing.
+    pub video_rx_reset: u64,
+    /// Incoming video frames dropped because the consumer channel was full.
+    pub video_rx_dropped: u64,
+}
+
 /// Events from the connection, other than media.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetEvent {
@@ -312,6 +329,12 @@ pub(crate) struct Shared {
     /// Reason given to `close()` (or a local protocol error), reported in `Closed`.
     pub(crate) local_reason: Mutex<Option<String>>,
     pub(crate) video_dropped: AtomicU64,
+    pub(crate) audio_tx_dropped: AtomicU64,
+    pub(crate) audio_rx_dropped: AtomicU64,
+    pub(crate) video_tx_queued_dropped: AtomicU64,
+    pub(crate) video_tx_inflight_reset: AtomicU64,
+    pub(crate) video_rx_reset: AtomicU64,
+    pub(crate) video_rx_dropped: AtomicU64,
     /// Set once the connection has fully closed.
     pub(crate) closed: AtomicBool,
     /// Set as soon as `close()` was called.
@@ -362,8 +385,8 @@ impl Call {
 
         handle.spawn(tasks::control_reader(conn.clone(), control_recv, events_tx, shared.clone()));
         handle.spawn(tasks::control_writer(conn.clone(), control_send, control_rx, shared.clone()));
-        handle.spawn(tasks::audio_receiver(conn.clone(), audio_tx, share_audio_tx));
-        handle.spawn(tasks::video_receiver(conn.clone(), video_in_tx));
+        handle.spawn(tasks::audio_receiver(conn.clone(), audio_tx, share_audio_tx, shared.clone()));
+        handle.spawn(tasks::video_receiver(conn.clone(), video_in_tx, shared.clone()));
         handle.spawn(tasks::video_sender(conn.clone(), video_out_rx, shared.clone()));
 
         Call {
@@ -414,6 +437,19 @@ impl Call {
         out
     }
 
+    /// Extra diagnostic counters for call logging.
+    pub fn diagnostics(&self) -> NetDiagnostics {
+        let s = &self.inner.shared;
+        NetDiagnostics {
+            audio_tx_dropped: s.audio_tx_dropped.load(Ordering::Relaxed),
+            audio_rx_dropped: s.audio_rx_dropped.load(Ordering::Relaxed),
+            video_tx_queued_dropped: s.video_tx_queued_dropped.load(Ordering::Relaxed),
+            video_tx_inflight_reset: s.video_tx_inflight_reset.load(Ordering::Relaxed),
+            video_rx_reset: s.video_rx_reset.load(Ordering::Relaxed),
+            video_rx_dropped: s.video_rx_dropped.load(Ordering::Relaxed),
+        }
+    }
+
     /// Queue a control message for the control stream. Errors only if the call is closed.
     pub fn send_control(&self, msg: Control) -> Result<()> {
         if self.is_closed() {
@@ -448,12 +484,17 @@ impl Call {
         match conn.max_datagram_size() {
             Some(max) if bytes.len() <= max => {}
             Some(max) => {
+                self.inner.shared.audio_tx_dropped.fetch_add(1, Ordering::Relaxed);
                 tracing::trace!(len = bytes.len(), max, "audio packet too large, dropping");
                 return;
             }
-            None => return, // datagrams unsupported or connection closed
+            None => {
+                self.inner.shared.audio_tx_dropped.fetch_add(1, Ordering::Relaxed);
+                return; // datagrams unsupported or connection closed
+            }
         }
         if let Err(e) = conn.send_datagram(bytes::Bytes::from(bytes)) {
+            self.inner.shared.audio_tx_dropped.fetch_add(1, Ordering::Relaxed);
             tracing::trace!("audio datagram dropped: {e}");
         }
     }

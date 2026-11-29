@@ -723,6 +723,45 @@ impl App {
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Diagnostics");
+                    let mut logging = self.shared.config().call_logging;
+                    if ui
+                        .checkbox(&mut logging, "Save call diagnostic logs")
+                        .changed()
+                    {
+                        self.shared.edit_config(|c| c.call_logging = logging);
+                    }
+                    widgets::hint(
+                        ui,
+                        "Writes lightweight JSONL telemetry (audio, screen share, and network stats) per call. Never records audio or video content.",
+                    );
+                    if self.shared.log_config.force_disabled {
+                        widgets::hint(ui, "Disabled for this run via --no-call-log.");
+                    }
+                    ui.add_space(4.0);
+                    let log_dir = self.shared.log_config.dir.display().to_string();
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::hint(ui, "Log folder:");
+                        ui.label(
+                            RichText::new(&log_dir)
+                                .monospace()
+                                .size(11.5)
+                                .color(theme::TEXT_WEAK),
+                        );
+                    });
+                    let copied = self.flash.active(ui.ctx(), "log_dir");
+                    let (kind, icon, label) = if copied {
+                        (Kind::Success, Icon::Check, "Copied")
+                    } else {
+                        (Kind::Secondary, Icon::Copy, "Copy folder path")
+                    };
+                    if widgets::btn(ui, kind, Some(icon), label).clicked() {
+                        ui.ctx().copy_text(log_dir);
+                        self.flash.set("log_dir");
+                    }
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
                     widgets::card_title(ui, "Updates");
                     self.update_settings(ui);
                 });

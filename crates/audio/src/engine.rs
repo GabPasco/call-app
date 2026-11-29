@@ -23,13 +23,13 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 
-use crate::AudioConfig;
 use crate::codec::{MAX_DECODED, OpusDecoder, OpusEncoder};
 use crate::convert::{AtomicF32, peak, time_compress, update_level};
 use crate::denoise::Denoiser;
 use crate::devices::{self, Waker};
-use crate::jitter::{JitterBuffer, Playout};
+use crate::jitter::{JitterBuffer, JitterStats, Playout};
 use crate::resample::StreamResampler;
+use crate::{AudioConfig, AudioDiagnostics, AudioEngineInfo, ShareAudioPlaybackStats};
 
 /// Bound on queued incoming packets (~5 s) so a flood can't grow memory.
 const INCOMING_QUEUE: usize = 256;
@@ -56,8 +56,38 @@ pub struct Shared {
     pub input_level: AtomicF32,
     pub output_level: AtomicF32,
     pub jitter_ms: AtomicU32,
+    pub jitter_buffered_ms: AtomicU32,
+    pub jitter_target_ms: AtomicU32,
+    pub output_ring_ms: AtomicU32,
+    pub packets_sent: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub packets_received: AtomicU64,
+    pub bytes_received: AtomicU64,
     pub lost: AtomicU64,
     pub late: AtomicU64,
+    pub dropped: AtomicU64,
+    pub resets: AtomicU64,
+    pub fec_recovered: AtomicU64,
+    pub plc_frames: AtomicU64,
+    pub silence_frames: AtomicU64,
+    pub compressed_frames: AtomicU64,
+    pub input_overruns: Arc<AtomicU64>,
+    pub output_underruns: Arc<AtomicU64>,
+    pub capture_backlog_drops: AtomicU64,
+    pub incoming_queue_drops: AtomicU64,
+    pub share_active: AtomicBool,
+    pub share_jitter_buffered_ms: AtomicU32,
+    pub share_jitter_target_ms: AtomicU32,
+    pub share_packets_received: AtomicU64,
+    pub share_bytes_received: AtomicU64,
+    pub share_lost: AtomicU64,
+    pub share_late: AtomicU64,
+    pub share_dropped: AtomicU64,
+    pub share_resets: AtomicU64,
+    pub share_fec_recovered: AtomicU64,
+    pub share_plc_frames: AtomicU64,
+    pub share_silence_frames: AtomicU64,
+    pub share_compressed_frames: AtomicU64,
     /// Frames the output callback asked for last time.
     pub out_callback_frames: Arc<AtomicUsize>,
 }
@@ -66,6 +96,7 @@ pub struct Shared {
 struct Setup {
     output: (u32, HeapProd<f32>),
     input: Option<(u32, HeapCons<f32>)>,
+    info: AudioEngineInfo,
 }
 
 /// What the network hands the worker.
@@ -81,6 +112,7 @@ pub struct Running {
     pub incoming: Sender<Incoming>,
     pub waker: Waker,
     pub has_input: bool,
+    pub info: AudioEngineInfo,
     worker: Option<JoinHandle<()>>,
     io: Option<JoinHandle<()>>,
     io_stop: Option<mpsc::Sender<()>>,
@@ -104,9 +136,21 @@ pub fn start(
     let io = {
         let waker = waker.clone();
         let cb_frames = shared.out_callback_frames.clone();
+        let input_overruns = shared.input_overruns.clone();
+        let output_underruns = shared.output_underruns.clone();
         thread::Builder::new()
             .name("audio-io".into())
-            .spawn(move || run_io(config, waker, cb_frames, setup_tx, stop_rx))
+            .spawn(move || {
+                run_io(
+                    config,
+                    waker,
+                    cb_frames,
+                    input_overruns,
+                    output_underruns,
+                    setup_tx,
+                    stop_rx,
+                )
+            })
             .context("spawning audio io thread")?
     };
     let setup = match setup_rx.recv() {
@@ -121,6 +165,7 @@ pub fn start(
         }
     };
     let has_input = setup.input.is_some();
+    let info = setup.info.clone();
 
     let (incoming_tx, incoming_rx) = crossbeam_channel::bounded(INCOMING_QUEUE);
     let worker = {
@@ -149,6 +194,7 @@ pub fn start(
         incoming: incoming_tx,
         waker,
         has_input,
+        info,
         worker: Some(worker),
         io: Some(io),
         io_stop: Some(stop_tx),
@@ -168,10 +214,58 @@ impl Running {
         self.send(Incoming::ShareEnd);
     }
 
+    pub fn diagnostics(&self) -> AudioDiagnostics {
+        let s = &self.shared;
+        AudioDiagnostics {
+            jitter_buffer_ms: s.jitter_ms.load(Ordering::Relaxed),
+            jitter_buffered_ms: s.jitter_buffered_ms.load(Ordering::Relaxed),
+            jitter_target_ms: s.jitter_target_ms.load(Ordering::Relaxed),
+            output_ring_ms: s.output_ring_ms.load(Ordering::Relaxed),
+            output_callback_frames: s
+                .out_callback_frames
+                .load(Ordering::Relaxed)
+                .min(u32::MAX as usize) as u32,
+            packets_sent: s.packets_sent.load(Ordering::Relaxed),
+            bytes_sent: s.bytes_sent.load(Ordering::Relaxed),
+            packets_received: s.packets_received.load(Ordering::Relaxed),
+            bytes_received: s.bytes_received.load(Ordering::Relaxed),
+            packets_lost: s.lost.load(Ordering::Relaxed),
+            packets_late: s.late.load(Ordering::Relaxed),
+            packets_dropped: s.dropped.load(Ordering::Relaxed),
+            jitter_resets: s.resets.load(Ordering::Relaxed),
+            fec_recovered: s.fec_recovered.load(Ordering::Relaxed),
+            plc_frames: s.plc_frames.load(Ordering::Relaxed),
+            silence_frames: s.silence_frames.load(Ordering::Relaxed),
+            compressed_frames: s.compressed_frames.load(Ordering::Relaxed),
+            input_overruns: s.input_overruns.load(Ordering::Relaxed),
+            output_underruns: s.output_underruns.load(Ordering::Relaxed),
+            capture_backlog_drops: s.capture_backlog_drops.load(Ordering::Relaxed),
+            incoming_queue_drops: s.incoming_queue_drops.load(Ordering::Relaxed),
+            share: ShareAudioPlaybackStats {
+                active: s.share_active.load(Ordering::Relaxed),
+                jitter_buffered_ms: s.share_jitter_buffered_ms.load(Ordering::Relaxed),
+                jitter_target_ms: s.share_jitter_target_ms.load(Ordering::Relaxed),
+                packets_received: s.share_packets_received.load(Ordering::Relaxed),
+                bytes_received: s.share_bytes_received.load(Ordering::Relaxed),
+                packets_lost: s.share_lost.load(Ordering::Relaxed),
+                packets_late: s.share_late.load(Ordering::Relaxed),
+                packets_dropped: s.share_dropped.load(Ordering::Relaxed),
+                resets: s.share_resets.load(Ordering::Relaxed),
+                fec_recovered: s.share_fec_recovered.load(Ordering::Relaxed),
+                plc_frames: s.share_plc_frames.load(Ordering::Relaxed),
+                silence_frames: s.share_silence_frames.load(Ordering::Relaxed),
+                compressed_frames: s.share_compressed_frames.load(Ordering::Relaxed),
+            },
+        }
+    }
+
     fn send(&self, msg: Incoming) {
         match self.incoming.try_send(msg) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                self.shared
+                    .incoming_queue_drops
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::trace!("incoming audio queue full; dropping packet")
             }
             Err(TrySendError::Disconnected(_)) => {}
@@ -201,6 +295,8 @@ fn run_io(
     config: AudioConfig,
     waker: Waker,
     cb_frames: Arc<AtomicUsize>,
+    input_overruns: Arc<AtomicU64>,
+    output_underruns: Arc<AtomicU64>,
     setup_tx: mpsc::Sender<Result<Setup>>,
     stop_rx: mpsc::Receiver<()>,
 ) {
@@ -210,6 +306,7 @@ fn run_io(
         config.output_device.as_deref(),
         waker.clone(),
         cb_frames,
+        output_underruns,
     ) {
         Ok(o) => o,
         Err(e) => {
@@ -224,7 +321,12 @@ fn run_io(
         return;
     }
 
-    let input = match devices::open_input(&host, config.input_device.as_deref(), waker) {
+    let input = match devices::open_input(
+        &host,
+        config.input_device.as_deref(),
+        waker,
+        input_overruns,
+    ) {
         Ok(i) => match i.stream.play() {
             Ok(()) => Some(i),
             Err(e) => {
@@ -241,13 +343,17 @@ fn run_io(
         }
     };
 
-    let (input_stream, input_setup) = match input {
-        Some(i) => (Some(i.stream), Some((i.rate, i.ring))),
-        None => (None, None),
+    let (input_stream, input_setup, input_info) = match input {
+        Some(i) => (Some(i.stream), Some((i.rate, i.ring)), Some(i.info)),
+        None => (None, None, None),
     };
     let setup = Setup {
         output: (output.rate, output.ring),
         input: input_setup,
+        info: AudioEngineInfo {
+            input: input_info,
+            output: output.info,
+        },
     };
     if setup_tx.send(Ok(setup)).is_err() {
         return;
@@ -308,14 +414,23 @@ impl SharePlayback {
     }
 
     /// Decode until at least `frames` stereo frames are queued.
-    fn fill(&mut self, frames: usize) {
+    fn fill(&mut self, frames: usize, counters: &mut PlayoutCounters) {
         while self.queued.len() < frames * OUT_CHANNELS {
             let compress = self.jitter.should_compress();
             let decoded = match self.jitter.pop() {
                 Playout::Packet(data) => self.decoder.decode(&data, &mut self.pcm),
-                Playout::Fec(next) => self.decoder.decode_fec(&next, &mut self.pcm),
-                Playout::Conceal => self.decoder.conceal(&mut self.pcm),
-                Playout::Silence => Ok(0),
+                Playout::Fec(next) => {
+                    counters.fec_recovered += 1;
+                    self.decoder.decode_fec(&next, &mut self.pcm)
+                }
+                Playout::Conceal => {
+                    counters.plc_frames += 1;
+                    self.decoder.conceal(&mut self.pcm)
+                }
+                Playout::Silence => {
+                    counters.silence_frames += 1;
+                    Ok(0)
+                }
             };
             let n = match decoded {
                 Ok(n) if n > 0 => n.min(MAX_DECODED),
@@ -329,6 +444,7 @@ impl SharePlayback {
             };
             let frame = &self.pcm[..n * OUT_CHANNELS];
             if compress && n == FRAME_SAMPLES {
+                counters.compressed_frames += 1;
                 time_compress(frame, OUT_CHANNELS, COMPRESSED_FRAME, &mut self.compressed);
                 self.queued.extend_from_slice(&self.compressed);
             } else {
@@ -336,6 +452,28 @@ impl SharePlayback {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct PlayoutCounters {
+    fec_recovered: u64,
+    plc_frames: u64,
+    silence_frames: u64,
+    compressed_frames: u64,
+}
+
+#[derive(Default)]
+struct WorkerStats {
+    packets_sent: u64,
+    bytes_sent: u64,
+    packets_received: u64,
+    bytes_received: u64,
+    capture_backlog_drops: u64,
+    voice: PlayoutCounters,
+    share_packets_received: u64,
+    share_bytes_received: u64,
+    share_jitter_base: JitterStats,
+    share: PlayoutCounters,
 }
 
 struct Worker {
@@ -346,6 +484,7 @@ struct Worker {
     capture: Option<Capture>,
     playback: Playback,
     share: Option<SharePlayback>,
+    stats: WorkerStats,
 }
 
 /// A random 16-bit start seq, so a restarted peer is unlikely to look like the old stream.
@@ -396,7 +535,18 @@ impl Worker {
             capture,
             playback,
             share: None,
+            stats: WorkerStats::default(),
         })
+    }
+
+    fn clear_share(&mut self) {
+        if let Some(sh) = self.share.take() {
+            let st = sh.jitter.stats();
+            self.stats.share_jitter_base.lost += st.lost;
+            self.stats.share_jitter_base.late += st.late;
+            self.stats.share_jitter_base.dropped += st.dropped;
+            self.stats.share_jitter_base.resets += st.resets;
+        }
     }
 
     fn run(&mut self) {
@@ -426,6 +576,7 @@ impl Worker {
             let drop_frames = drop_frames.min(cap.pending.len());
             cap.pending.drain(..drop_frames);
             cap.timestamp = cap.timestamp.wrapping_add(drop_frames as u32);
+            self.stats.capture_backlog_drops += (drop_frames / FRAME_SAMPLES) as u64;
         }
 
         let mut offset = 0;
@@ -450,6 +601,8 @@ impl Worker {
                 Ok(data) => {
                     let seq = cap.seq;
                     cap.seq = cap.seq.wrapping_add(1);
+                    self.stats.packets_sent += 1;
+                    self.stats.bytes_sent += data.len() as u64;
                     (self.on_packet)(AudioPacket {
                         seq,
                         timestamp,
@@ -467,10 +620,14 @@ impl Worker {
             match msg {
                 Incoming::Voice(pkt, at) => {
                     let arrival_ms = self.arrival_ms(at);
+                    self.stats.packets_received += 1;
+                    self.stats.bytes_received += pkt.data.len() as u64;
                     self.playback.jitter.push(pkt, arrival_ms);
                 }
                 Incoming::Share(pkt, at) => {
                     let arrival_ms = self.arrival_ms(at);
+                    self.stats.share_packets_received += 1;
+                    self.stats.share_bytes_received += pkt.data.len() as u64;
                     if self.share.is_none() {
                         match SharePlayback::new(at) {
                             Ok(s) => self.share = Some(s),
@@ -485,7 +642,7 @@ impl Worker {
                         share.jitter.push(pkt, arrival_ms);
                     }
                 }
-                Incoming::ShareEnd => self.share = None,
+                Incoming::ShareEnd => self.clear_share(),
             }
         }
         if self
@@ -493,7 +650,7 @@ impl Worker {
             .as_ref()
             .is_some_and(|s| s.last_packet.elapsed() > SHARE_IDLE)
         {
-            self.share = None;
+            self.clear_share();
         }
     }
 
@@ -505,6 +662,8 @@ impl Worker {
     fn play(&mut self) {
         let pb = &mut self.playback;
         let share = &mut self.share;
+        let voice_counters = &mut self.stats.voice;
+        let share_counters = &mut self.stats.share;
         let frame_dev = (pb.rate as usize / 50).max(1);
         // Slowly decaying max of recent callback sizes (the first WASAPI callback
         // fills the whole device buffer; later ones are one period).
@@ -524,9 +683,16 @@ impl Worker {
             let compress = pb.jitter.should_compress();
             let decoded = match pb.jitter.pop() {
                 Playout::Packet(data) => pb.decoder.decode(&data, &mut pb.pcm),
-                Playout::Fec(next) => pb.decoder.decode_fec(&next, &mut pb.pcm),
-                Playout::Conceal => pb.decoder.conceal(&mut pb.pcm),
+                Playout::Fec(next) => {
+                    voice_counters.fec_recovered += 1;
+                    pb.decoder.decode_fec(&next, &mut pb.pcm)
+                }
+                Playout::Conceal => {
+                    voice_counters.plc_frames += 1;
+                    pb.decoder.conceal(&mut pb.pcm)
+                }
                 Playout::Silence => {
+                    voice_counters.silence_frames += 1;
                     pb.pcm[..FRAME_SAMPLES].fill(0.0);
                     Ok(FRAME_SAMPLES)
                 }
@@ -541,6 +707,7 @@ impl Worker {
             };
             let mut frame: &mut [f32] = &mut pb.pcm[..n];
             if compress && n == FRAME_SAMPLES {
+                voice_counters.compressed_frames += 1;
                 time_compress(frame, 1, COMPRESSED_FRAME, &mut pb.compressed);
                 frame = &mut pb.compressed[..];
             }
@@ -551,7 +718,7 @@ impl Worker {
                 pb.mix.extend_from_slice(&[v, v]);
             }
             if let Some(sh) = share.as_mut() {
-                sh.fill(frame.len());
+                sh.fill(frame.len(), share_counters);
                 let gain = volume * self.shared.share_volume.load();
                 let take = frame.len() * OUT_CHANNELS;
                 for (m, s) in pb.mix.iter_mut().zip(sh.queued.drain(..take)) {
@@ -575,12 +742,66 @@ impl Worker {
     fn publish_stats(&self) {
         let pb = &self.playback;
         let stats = pb.jitter.stats();
+        let buffered_ms = pb.jitter.buffered_ms();
+        let target_ms = pb.jitter.target_ms().round() as u32;
         let ring_frames = (pb.ring.occupied_len() / OUT_CHANNELS) as u64;
         let ring_ms = (ring_frames * 1000 / u64::from(pb.rate.max(1))) as u32;
-        self.shared
-            .jitter_ms
-            .store(pb.jitter.buffered_ms() + ring_ms, Ordering::Relaxed);
-        self.shared.lost.store(stats.lost, Ordering::Relaxed);
-        self.shared.late.store(stats.late, Ordering::Relaxed);
+        let s = &self.shared;
+        s.jitter_ms.store(buffered_ms + ring_ms, Ordering::Relaxed);
+        s.jitter_buffered_ms.store(buffered_ms, Ordering::Relaxed);
+        s.jitter_target_ms.store(target_ms, Ordering::Relaxed);
+        s.output_ring_ms.store(ring_ms, Ordering::Relaxed);
+        s.packets_sent.store(self.stats.packets_sent, Ordering::Relaxed);
+        s.bytes_sent.store(self.stats.bytes_sent, Ordering::Relaxed);
+        s.packets_received
+            .store(self.stats.packets_received, Ordering::Relaxed);
+        s.bytes_received
+            .store(self.stats.bytes_received, Ordering::Relaxed);
+        s.lost.store(stats.lost, Ordering::Relaxed);
+        s.late.store(stats.late, Ordering::Relaxed);
+        s.dropped.store(stats.dropped, Ordering::Relaxed);
+        s.resets.store(stats.resets, Ordering::Relaxed);
+        s.fec_recovered
+            .store(self.stats.voice.fec_recovered, Ordering::Relaxed);
+        s.plc_frames
+            .store(self.stats.voice.plc_frames, Ordering::Relaxed);
+        s.silence_frames
+            .store(self.stats.voice.silence_frames, Ordering::Relaxed);
+        s.compressed_frames
+            .store(self.stats.voice.compressed_frames, Ordering::Relaxed);
+        s.capture_backlog_drops
+            .store(self.stats.capture_backlog_drops, Ordering::Relaxed);
+
+        let (share_active, sh_buf, sh_target, sh_st) = match &self.share {
+            Some(sh) => (
+                true,
+                sh.jitter.buffered_ms(),
+                sh.jitter.target_ms().round() as u32,
+                sh.jitter.stats(),
+            ),
+            None => (false, 0, 0, JitterStats::default()),
+        };
+        let base = &self.stats.share_jitter_base;
+        s.share_active.store(share_active, Ordering::Relaxed);
+        s.share_jitter_buffered_ms.store(sh_buf, Ordering::Relaxed);
+        s.share_jitter_target_ms.store(sh_target, Ordering::Relaxed);
+        s.share_packets_received
+            .store(self.stats.share_packets_received, Ordering::Relaxed);
+        s.share_bytes_received
+            .store(self.stats.share_bytes_received, Ordering::Relaxed);
+        s.share_lost.store(base.lost + sh_st.lost, Ordering::Relaxed);
+        s.share_late.store(base.late + sh_st.late, Ordering::Relaxed);
+        s.share_dropped
+            .store(base.dropped + sh_st.dropped, Ordering::Relaxed);
+        s.share_resets
+            .store(base.resets + sh_st.resets, Ordering::Relaxed);
+        s.share_fec_recovered
+            .store(self.stats.share.fec_recovered, Ordering::Relaxed);
+        s.share_plc_frames
+            .store(self.stats.share.plc_frames, Ordering::Relaxed);
+        s.share_silence_frames
+            .store(self.stats.share.silence_frames, Ordering::Relaxed);
+        s.share_compressed_frames
+            .store(self.stats.share.compressed_frames, Ordering::Relaxed);
     }
 }

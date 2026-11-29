@@ -5,17 +5,22 @@
 //! in the terminal (useful for testing without the GUI).
 
 mod call;
+mod call_log;
 mod cli;
 mod config;
 mod ui;
 mod update;
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use crate::call::logic::format_duration;
 use crate::call::{ControllerHandle, Shared};
+use crate::call_log::CallLogConfig;
 use crate::config::{ConfigStore, UpdateChannel};
 
 #[derive(Parser, Debug)]
@@ -31,6 +36,12 @@ struct Args {
     /// Display name to announce to the peer (not saved).
     #[arg(long, global = true)]
     name: Option<String>,
+    /// Directory for JSONL call diagnostic logs (overrides CALL_APP_LOG_DIR and the default).
+    #[arg(long, global = true)]
+    log_dir: Option<PathBuf>,
+    /// Disable JSONL call diagnostic logging for this run.
+    #[arg(long, global = true)]
+    no_call_log: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -54,6 +65,18 @@ enum Cmd {
     },
     /// List the monitors and windows that can be shared.
     Sources,
+    /// Inspect saved JSONL call diagnostic logs.
+    Logs {
+        /// Print only the path of the most recent call log file.
+        #[arg(long)]
+        latest: bool,
+        /// Print only the log directory path.
+        #[arg(long)]
+        dir: bool,
+        /// Maximum number of recent logs to list.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
     /// Download and install the latest release.
     Update {
         /// Only report whether a newer version exists.
@@ -80,6 +103,16 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<()> {
+    let log_config = CallLogConfig::resolve(
+        args.profile.as_deref(),
+        args.log_dir,
+        args.no_call_log,
+    )?;
+
+    if let Some(Cmd::Logs { latest, dir, limit }) = args.command {
+        return run_logs_cli(&log_config, latest, dir, limit);
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("call-rt")
@@ -119,12 +152,13 @@ fn run(args: Args) -> Result<()> {
 
     match args.command {
         Some(Cmd::Host { share }) => {
-            cli::run(runtime.handle(), config, store, cli::Mode::Host, share)
+            cli::run(runtime.handle(), config, store, log_config, cli::Mode::Host, share)
         }
         Some(Cmd::Join { ticket, share }) => cli::run(
             runtime.handle(),
             config,
             store,
+            log_config,
             cli::Mode::Join(ticket),
             share,
         ),
@@ -134,7 +168,7 @@ fn run(args: Args) -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Update { .. }) => unreachable!("handled above"),
+        Some(Cmd::Logs { .. } | Cmd::Update { .. }) => unreachable!("handled above"),
         None => {
             let ctx_slot: Arc<std::sync::OnceLock<eframe::egui::Context>> = Arc::default();
             let repaint = {
@@ -145,7 +179,7 @@ fn run(args: Args) -> Result<()> {
                     }
                 })
             };
-            let shared = Shared::new(config, store, repaint);
+            let shared = Shared::new(config, store, log_config, repaint);
             let updater = update::Updater::new(runtime.handle(), shared.clone());
             updater.start_background();
             let controller = ControllerHandle::spawn(runtime.handle(), shared);
@@ -164,12 +198,80 @@ fn run(args: Args) -> Result<()> {
     }
 }
 
+fn run_logs_cli(cfg: &CallLogConfig, latest: bool, dir_only: bool, limit: usize) -> Result<()> {
+    if dir_only {
+        println!("{}", cfg.dir.display());
+        return Ok(());
+    }
+    if latest {
+        let logs = call_log::list_logs(&cfg.dir, 1)?;
+        let Some(first) = logs.first() else {
+            bail!("no call logs found in {}", cfg.dir.display());
+        };
+        println!("{}", first.path.display());
+        return Ok(());
+    }
+    println!("Log directory: {}", cfg.dir.display());
+    let logs = call_log::list_logs(&cfg.dir, limit)?;
+    if logs.is_empty() {
+        println!("No call logs yet.");
+        return Ok(());
+    }
+    for log in logs {
+        let started = log.started_ts.as_deref().unwrap_or("?");
+        let role = log.role.as_deref().unwrap_or("?");
+        let peer = log.peer_name.as_deref().unwrap_or("?");
+        let dur = log
+            .duration_ms
+            .map(|ms| format_duration(Duration::from_millis(ms)))
+            .unwrap_or_else(|| "in progress".into());
+        let reason = log.end_reason.as_deref().unwrap_or("incomplete");
+        println!(
+            "{} | {} | {} with {} | {} ({}) | {} B",
+            log.path.display(),
+            started,
+            role,
+            peer,
+            dur,
+            reason,
+            log.size_bytes
+        );
+        if let Some(s) = &log.summary {
+            println!(
+                "    rtt avg/max {}/{} ms | max loss {:.1}% | direct/relay {}/{} | audio lost {} late {} plc {} underruns {} | video tx/rx {}/{} (dec err {}, kf req {}) | warn/err {}/{}",
+                s.avg_rtt_ms,
+                s.max_rtt_ms,
+                s.max_loss_pct,
+                s.direct_samples,
+                s.relay_samples,
+                s.audio_packets_lost,
+                s.audio_packets_late,
+                s.audio_plc_frames,
+                s.audio_output_underruns,
+                s.video_tx_frames,
+                s.video_rx_frames,
+                s.video_rx_decode_errors,
+                s.video_rx_keyframe_requests,
+                s.warn_count,
+                s.error_count,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn init_logging() {
-    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{EnvFilter, Layer};
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_target(false)
+        .with_filter(filter);
+    let _ = tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(call_log::tracing_layer())
         .try_init();
 }
 

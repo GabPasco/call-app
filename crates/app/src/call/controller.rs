@@ -5,6 +5,7 @@
 //! itself never blocks and commands are always handled promptly.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,9 @@ use super::logic::{
 };
 use super::media::{AudioCmd, Media, MediaParams, ShareRequest, VideoCmd};
 use super::{CallInfo, Command, NoticeKind, Phase, Shared};
+use crate::call_log::{
+    AudioConfigSnapshot, CallLogSession, CallStartInfo, LogEvent, ShareConfigSnapshot, round3,
+};
 
 /// Time given to a final control message (Bye / Decline) to reach the peer before closing.
 const FLUSH_DELAY: Duration = Duration::from_millis(400);
@@ -121,6 +125,8 @@ pub(super) struct Controller {
     muted_before_deafen: bool,
     /// What we were sharing, so a reconnect can resume it.
     last_share: Option<CaptureSource>,
+    /// Active JSONL diagnostic log for the current call (spans reconnects).
+    call_log: Option<CallLogSession>,
 }
 
 impl Controller {
@@ -144,6 +150,7 @@ impl Controller {
             deafened: false,
             muted_before_deafen: false,
             last_share: None,
+            call_log: None,
         }
     }
 
@@ -168,6 +175,72 @@ impl Controller {
     }
 
     // ------------------------------------------------------------ helpers
+
+    fn record_log(&self, event: LogEvent) {
+        if let Some(log) = &self.call_log {
+            log.record(event);
+        }
+    }
+
+    fn start_call_log(&mut self, role: Role, peer: &Peer) -> Option<PathBuf> {
+        if let Some(mut old) = self.call_log.take() {
+            old.finish("replaced");
+        }
+        let cfg = self.shared.config().clone();
+        if !self.shared.log_config.enabled_for(cfg.call_logging) {
+            return None;
+        }
+        let local_id = self.node.as_ref().map(Node::id);
+        let start = CallStartInfo {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            profile: self.shared.log_config.profile.clone(),
+            role: match role {
+                Role::Caller => "caller".to_string(),
+                Role::Callee => "callee".to_string(),
+            },
+            local_id,
+            peer_id: peer.id.clone(),
+            peer_name: peer.name.clone(),
+            audio_config: AudioConfigSnapshot {
+                input_device: cfg.input_device.clone(),
+                output_device: cfg.output_device.clone(),
+                denoise: cfg.denoise,
+                output_volume: round3(cfg.output_volume),
+                share_volume: round3(cfg.share_volume),
+                muted: self.muted,
+                deafened: self.deafened,
+            },
+            share_config: ShareConfigSnapshot {
+                max_resolution: cfg.share_max_resolution.label().to_string(),
+                fps: cfg.share_fps,
+                share_audio: cfg.share_audio,
+            },
+            encodable_codecs: call_video::encodable_codecs()
+                .into_iter()
+                .map(|c| c.name().to_string())
+                .collect(),
+            decodable_codecs: call_video::decodable_codecs()
+                .into_iter()
+                .map(|c| c.name().to_string())
+                .collect(),
+            has_hardware_encoder: call_video::has_hardware_encoder(),
+        };
+        match CallLogSession::start(&self.shared.log_config.dir, start) {
+            Ok(session) => {
+                let path = session.path().to_path_buf();
+                tracing::info!("call log: {}", path.display());
+                self.call_log = Some(session);
+                Some(path)
+            }
+            Err(e) => {
+                tracing::warn!("could not start call log: {e:#}");
+                None
+            }
+        }
+    }
 
     fn set_phase(&self, phase: Phase) {
         self.shared.update(|s| s.phase = phase);
@@ -393,6 +466,11 @@ impl Controller {
         for t in self.background.drain(..) {
             t.abort();
         }
+        if let Some(mut log) = self.call_log.take()
+            && let Some(done) = log.finish_and_flush("app shutdown")
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), done).await;
+        }
         if let Some(node) = self.node.take()
             && tokio::time::timeout(Duration::from_secs(2), node.shutdown())
                 .await
@@ -441,6 +519,14 @@ impl Controller {
                     }
                     self.send(call, Control::Muted(m));
                 }
+                self.record_log(LogEvent::AudioSettingChanged {
+                    source: "local".into(),
+                    muted: Some(m),
+                    deafened: (prev_deafened != self.deafened).then_some(self.deafened),
+                    denoise: None,
+                    output_volume: None,
+                    share_volume: None,
+                });
                 let deafened = self.deafened;
                 self.shared.update_call(|c| {
                     c.muted = m;
@@ -462,6 +548,16 @@ impl Controller {
                         media.audio(AudioCmd::SetMuted(m));
                         self.send(call, Control::Muted(m));
                     }
+                }
+                if d != prev_d || m != prev_m {
+                    self.record_log(LogEvent::AudioSettingChanged {
+                        source: "local".into(),
+                        muted: (m != prev_m).then_some(m),
+                        deafened: (d != prev_d).then_some(d),
+                        denoise: None,
+                        output_volume: None,
+                        share_volume: None,
+                    });
                 }
                 self.shared.update_call(|c| {
                     c.deafened = d;
@@ -492,6 +588,9 @@ impl Controller {
             }
             Command::RequestKeyframe => {
                 if let Session::Active { call, .. } = &self.session {
+                    self.record_log(LogEvent::KeyframeRequest {
+                        direction: "sent".into(),
+                    });
                     self.send(call, Control::RequestKeyframe);
                 }
             }
@@ -504,6 +603,14 @@ impl Controller {
                     media.audio(AudioCmd::SetDenoise(denoise));
                     media.audio(AudioCmd::SetVolume(volume));
                     media.audio(AudioCmd::SetShareVolume(share_volume));
+                    self.record_log(LogEvent::AudioSettingChanged {
+                        source: "local".into(),
+                        muted: None,
+                        deafened: None,
+                        denoise: Some(denoise),
+                        output_volume: Some(round3(volume)),
+                        share_volume: Some(round3(share_volume)),
+                    });
                 }
             }
             Command::RestartAudio => {
@@ -596,7 +703,9 @@ impl Controller {
         self.muted_before_deafen = false;
         self.last_share = None;
         self.shared.frame.clear();
-        let info = CallInfo::new(peer.name.clone(), peer.id.clone(), false);
+        let log_path = self.start_call_log(Role::Callee, &peer);
+        let mut info = CallInfo::new(peer.name.clone(), peer.id.clone(), false);
+        info.log_path = log_path;
         self.shared.update(|s| s.call = Some(info));
         self.activate(key, call, peer, Role::Callee, None);
     }
@@ -628,11 +737,18 @@ impl Controller {
             Session::Ringing { call, .. } => call.close("cancelled"),
             Session::None => return,
         }
-        self.finish(Some((NoticeKind::Info, "Call ended".to_string())));
+        self.finish_with_reason(Some((NoticeKind::Info, "Call ended".to_string())), "hung up");
     }
 
     /// Back to idle after a call: clear call state and show `notice`.
     fn finish(&mut self, notice: Option<(NoticeKind, String)>) {
+        self.finish_with_reason(notice, "call ended");
+    }
+
+    fn finish_with_reason(&mut self, notice: Option<(NoticeKind, String)>, reason: &str) {
+        if let Some(mut log) = self.call_log.take() {
+            log.finish(reason);
+        }
         self.session = Session::None;
         self.muted = false;
         self.deafened = false;
@@ -679,6 +795,7 @@ impl Controller {
             muted: self.muted,
             deafened: self.deafened,
             share,
+            call_log: self.call_log.as_ref().and_then(CallLogSession::handle),
         });
         tracing::info!("in call with {} ({})", peer.name, peer.id);
         let name = peer.name.clone();
@@ -801,7 +918,16 @@ impl Controller {
                     }
                 }
                 Err(e) => {
+                    let attempts = match &self.session {
+                        Session::Reconnecting { attempts, .. } => Some(*attempts),
+                        _ => None,
+                    };
                     tracing::info!("redial failed: {e:#}");
+                    self.record_log(LogEvent::Reconnect {
+                        phase: "redial_failed".into(),
+                        reason: Some(format!("{e:#}")),
+                        attempt: attempts,
+                    });
                     self.schedule_redial(REDIAL_BACKOFF);
                 }
             }
@@ -952,6 +1078,11 @@ impl Controller {
                 };
                 // They dialed this time, so from now on we are the side that waits.
                 self.send(&call, self.hello());
+                self.record_log(LogEvent::Reconnect {
+                    phase: "resumed".into(),
+                    reason: Some("peer redialed".into()),
+                    attempt: None,
+                });
                 self.prepare_resume();
                 self.activate(key, call, Peer { id: peer_id, name }, Role::Callee, target);
                 self.shared.notify(NoticeKind::Info, "Reconnected");
@@ -1027,14 +1158,20 @@ impl Controller {
                 }
                 let id = call.remote_id();
                 let name = self.peer_name(&id, &display_name);
+                let peer = Peer {
+                    id: id.clone(),
+                    name: name.clone(),
+                };
                 self.muted = false;
                 self.deafened = false;
                 self.muted_before_deafen = false;
                 self.last_share = None;
                 self.shared.frame.clear();
-                let info = CallInfo::new(name.clone(), id.clone(), false);
+                let log_path = self.start_call_log(Role::Caller, &peer);
+                let mut info = CallInfo::new(name, id, false);
+                info.log_path = log_path;
                 self.shared.update(|s| s.call = Some(info));
-                self.activate(key, call, Peer { id, name }, Role::Caller, Some(target));
+                self.activate(key, call, peer, Role::Caller, Some(target));
             }
             NetEvent::Control(Control::Decline { reason }) => {
                 if let Session::Ringing { call, .. } =
@@ -1083,6 +1220,14 @@ impl Controller {
                         "{} started sharing ({width}x{height}@{fps}, audio: {audio})",
                         peer.name
                     );
+                    if let Some(log) = &self.call_log {
+                        log.record(LogEvent::RemoteShareStart {
+                            width,
+                            height,
+                            fps,
+                            audio,
+                        });
+                    }
                     media.video(VideoCmd::ResetReceiver);
                     // A new share is a new audio stream: drop the old one's playback.
                     media.audio(AudioCmd::EndShareAudio);
@@ -1094,6 +1239,9 @@ impl Controller {
                     });
                 }
                 Control::ScreenShareStopped => {
+                    if let Some(log) = &self.call_log {
+                        log.record(LogEvent::RemoteShareStop);
+                    }
                     media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
                     self.shared.update_call(|c| {
@@ -1102,9 +1250,21 @@ impl Controller {
                         c.remote_share_audio = false;
                     });
                 }
-                Control::RequestKeyframe => media.video(VideoCmd::RequestKeyframe),
+                Control::RequestKeyframe => {
+                    if let Some(log) = &self.call_log {
+                        log.record(LogEvent::KeyframeRequest {
+                            direction: "received".into(),
+                        });
+                    }
+                    media.video(VideoCmd::RequestKeyframe);
+                }
                 Control::VideoDecoders(codecs) => {
                     tracing::info!(?codecs, "{} can decode", peer.name);
+                    if let Some(log) = &self.call_log {
+                        log.record(LogEvent::PeerDecoders {
+                            codecs: codecs.iter().map(|c| c.name().to_string()).collect(),
+                        });
+                    }
                     let mut list = codecs.clone();
                     if !list.contains(&call_video::VideoCodec::H264) {
                         list.push(call_video::VideoCodec::H264);
@@ -1112,7 +1272,19 @@ impl Controller {
                     self.shared.update_call(|c| c.peer_decoders = list);
                     media.video(VideoCmd::PeerDecoders(codecs));
                 }
-                Control::Muted(m) => self.shared.update_call(|c| c.peer_muted = m),
+                Control::Muted(m) => {
+                    if let Some(log) = &self.call_log {
+                        log.record(LogEvent::AudioSettingChanged {
+                            source: "peer".into(),
+                            muted: Some(m),
+                            deafened: None,
+                            denoise: None,
+                            output_volume: None,
+                            share_volume: None,
+                        });
+                    }
+                    self.shared.update_call(|c| c.peer_muted = m);
+                }
                 Control::Ping(v) => {
                     let _ = call.send_control(Control::Pong(v));
                 }
@@ -1144,10 +1316,16 @@ impl Controller {
                 let name = self.peer_name(&peer.id, &peer.name);
                 tracing::info!("connection to {name} closed: {reason}");
                 match on_close(got_bye, role == Role::Caller) {
-                    CloseAction::End => {
-                        self.finish(Some((NoticeKind::Info, format!("{name} hung up"))))
-                    }
+                    CloseAction::End => self.finish_with_reason(
+                        Some((NoticeKind::Info, format!("{name} hung up"))),
+                        "peer hung up",
+                    ),
                     action => {
+                        self.record_log(LogEvent::Reconnect {
+                            phase: "started".into(),
+                            reason: Some(reason),
+                            attempt: None,
+                        });
                         let deadline = Instant::now() + RECONNECT_WINDOW;
                         self.prepare_resume();
                         self.set_phase(Phase::Reconnecting { deadline });
@@ -1177,6 +1355,7 @@ impl Controller {
                     peer,
                     role,
                     target,
+                    attempts,
                     call: Some((key, call)),
                     ..
                 } = std::mem::replace(&mut self.session, Session::None)
@@ -1185,12 +1364,20 @@ impl Controller {
                 };
                 if version != PROTOCOL_VERSION {
                     call.close("incompatible version");
-                    self.finish(Some((
-                        NoticeKind::Error,
-                        "The peer's app version changed; call ended".into(),
-                    )));
+                    self.finish_with_reason(
+                        Some((
+                            NoticeKind::Error,
+                            "The peer's app version changed; call ended".into(),
+                        )),
+                        "incompatible version on reconnect",
+                    );
                     return;
                 }
+                self.record_log(LogEvent::Reconnect {
+                    phase: "resumed".into(),
+                    reason: None,
+                    attempt: Some(attempts),
+                });
                 self.activate(key, call, peer, role, target);
                 self.shared.notify(NoticeKind::Info, "Reconnected");
             }
@@ -1206,16 +1393,28 @@ impl Controller {
                     }
                     _ => "The peer".into(),
                 };
-                self.finish(Some((
-                    NoticeKind::Info,
-                    format!("{name} ended the call ({reason})"),
-                )));
+                self.finish_with_reason(
+                    Some((
+                        NoticeKind::Info,
+                        format!("{name} ended the call ({reason})"),
+                    )),
+                    &format!("peer declined reconnect: {reason}"),
+                );
             }
             NetEvent::Closed { reason } => {
                 tracing::info!("redialed connection closed: {reason}");
-                if let Session::Reconnecting { call, .. } = &mut self.session {
-                    *call = None;
-                }
+                let attempts = match &mut self.session {
+                    Session::Reconnecting { call, attempts, .. } => {
+                        *call = None;
+                        Some(*attempts)
+                    }
+                    _ => None,
+                };
+                self.record_log(LogEvent::Reconnect {
+                    phase: "redial_failed".into(),
+                    reason: Some(reason),
+                    attempt: attempts,
+                });
                 self.schedule_redial(REDIAL_BACKOFF);
             }
             NetEvent::Control(_) => {}
@@ -1279,7 +1478,11 @@ impl Controller {
             }
             Session::Reconnecting { deadline, .. } if now >= *deadline => {
                 if let Session::Reconnecting {
-                    redial, call, peer, ..
+                    redial,
+                    call,
+                    peer,
+                    attempts,
+                    ..
                 } = std::mem::replace(&mut self.session, Session::None)
                 {
                     if let Some((_, t)) = redial {
@@ -1289,10 +1492,18 @@ impl Controller {
                         c.close("gave up");
                     }
                     let name = self.peer_name(&peer.id, &peer.name);
-                    self.finish(Some((
-                        NoticeKind::Error,
-                        format!("Lost the connection to {name}"),
-                    )));
+                    self.record_log(LogEvent::Reconnect {
+                        phase: "gave_up".into(),
+                        reason: Some("reconnect window expired".into()),
+                        attempt: Some(attempts),
+                    });
+                    self.finish_with_reason(
+                        Some((
+                            NoticeKind::Error,
+                            format!("Lost the connection to {name}"),
+                        )),
+                        "reconnect timed out",
+                    );
                 }
             }
             Session::Reconnecting {

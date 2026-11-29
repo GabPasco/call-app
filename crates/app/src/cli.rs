@@ -11,6 +11,7 @@ use crossbeam_channel::{RecvTimeoutError, unbounded};
 
 use crate::call::logic::{format_duration, normalize_target, short_id};
 use crate::call::{Command, ControllerHandle, Phase, Shared};
+use crate::call_log::CallLogConfig;
 use crate::config::{Config, ConfigStore};
 
 pub enum Mode {
@@ -30,6 +31,7 @@ pub fn run(
     rt: &tokio::runtime::Handle,
     config: Config,
     store: ConfigStore,
+    log_config: CallLogConfig,
     mode: Mode,
     share: Option<String>,
 ) -> Result<()> {
@@ -65,7 +67,7 @@ pub fn run(
         env!("CARGO_PKG_VERSION"),
         config.display_name
     );
-    let shared = Shared::new(config, store, Arc::new(|| {}));
+    let shared = Shared::new(config, store, log_config, Arc::new(|| {}));
     let ctl = ControllerHandle::spawn(rt, shared.clone());
 
     let (in_tx, in_rx) = unbounded::<Input>();
@@ -113,6 +115,7 @@ fn drive(
     let mut last_stats = Instant::now();
     let mut quitting = false;
     let mut printed_ringing = false;
+    let mut printed_log_path = false;
 
     loop {
         let s = shared.snapshot();
@@ -185,6 +188,12 @@ fn drive(
                 if phase_changed {
                     call_started = true;
                     println!("In call. Type m + Enter to toggle mute, Enter or Ctrl+C to hang up.");
+                }
+                if !printed_log_path
+                    && let Some(path) = s.call.as_ref().and_then(|c| c.log_path.as_ref())
+                {
+                    printed_log_path = true;
+                    println!("Call log: {}", path.display());
                 }
                 if let Some(src) = share_source.take() {
                     println!("Sharing {}", src.name);

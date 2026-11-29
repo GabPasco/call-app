@@ -177,6 +177,8 @@ pub struct Config {
     pub auto_update: bool,
     /// Release channel used when checking for updates.
     pub update_channel: UpdateChannel,
+    /// Save lightweight JSONL diagnostic logs for each call.
+    pub call_logging: bool,
 }
 
 impl Default for Config {
@@ -201,6 +203,7 @@ impl Default for Config {
             show_stats: false,
             auto_update: true,
             update_channel: UpdateChannel::default(),
+            call_logging: true,
         }
     }
 }
@@ -373,7 +376,7 @@ fn file_name(profile: Option<&str>) -> String {
 }
 
 /// Keep profile names safe to use in a file name.
-fn sanitize_profile(p: &str) -> String {
+pub(crate) fn sanitize_profile(p: &str) -> String {
     p.trim()
         .chars()
         .map(|c| {

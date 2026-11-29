@@ -170,6 +170,7 @@ pub(crate) async fn audio_receiver(
     conn: Connection,
     voice_tx: Sender<AudioPacket>,
     share_tx: Sender<AudioPacket>,
+    shared: Arc<Shared>,
 ) {
     loop {
         let datagram = match conn.read_datagram().await {
@@ -186,6 +187,7 @@ pub(crate) async fn audio_receiver(
                     AudioStream::Share => &share_tx,
                 };
                 if tx.try_send(pkt).is_err() {
+                    shared.audio_rx_dropped.fetch_add(1, Ordering::Relaxed);
                     trace!("{stream:?} audio channel full, dropping packet");
                 }
             }
@@ -195,7 +197,11 @@ pub(crate) async fn audio_receiver(
 }
 
 /// Accepts one unidirectional stream per video frame and reads them concurrently.
-pub(crate) async fn video_receiver(conn: Connection, tx: Sender<EncodedFrame>) {
+pub(crate) async fn video_receiver(
+    conn: Connection,
+    tx: Sender<EncodedFrame>,
+    shared: Arc<Shared>,
+) {
     loop {
         let mut recv = match conn.accept_uni().await {
             Ok(r) => r,
@@ -205,17 +211,22 @@ pub(crate) async fn video_receiver(conn: Connection, tx: Sender<EncodedFrame>) {
             }
         };
         let tx = tx.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
             match recv.read_to_end(MAX_VIDEO_FRAME_LEN).await {
                 Ok(buf) => match EncodedFrame::from_bytes(&buf) {
                     Ok(frame) => {
                         if tx.try_send(frame).is_err() {
+                            shared.video_rx_dropped.fetch_add(1, Ordering::Relaxed);
                             debug!("video channel full, dropping frame");
                         }
                     }
                     Err(e) => debug!("bad video frame: {e}"),
                 },
-                Err(ReadToEndError::Read(ReadError::Reset(_))) => trace!("video frame reset by sender"),
+                Err(ReadToEndError::Read(ReadError::Reset(_))) => {
+                    shared.video_rx_reset.fetch_add(1, Ordering::Relaxed);
+                    trace!("video frame reset by sender");
+                }
                 Err(ReadToEndError::TooLong) => {
                     warn!("video frame exceeds {MAX_VIDEO_FRAME_LEN} bytes, ignoring");
                     let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
@@ -314,6 +325,7 @@ pub(crate) async fn video_sender(
         if dropped > 0 {
             trace!(dropped, "dropped queued video frames");
             shared.video_dropped.fetch_add(dropped, Ordering::Relaxed);
+            shared.video_tx_queued_dropped.fetch_add(dropped, Ordering::Relaxed);
         }
         for frame in frames {
             in_flight.retain(|f| !f.task.is_finished());
@@ -331,6 +343,7 @@ pub(crate) async fn video_sender(
                 {
                     trace!(frame_id = old.frame_id, "resetting superseded video frame");
                     shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+                    shared.video_tx_inflight_reset.fetch_add(1, Ordering::Relaxed);
                 }
             }
             in_flight.retain(|f| f.cancel.is_some());

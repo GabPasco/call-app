@@ -1084,7 +1084,12 @@ mod tests {
             update_channel: UpdateChannel::Beta,
             ..Default::default()
         };
-        let shared = Shared::new(cfg, store, Arc::new(|| {}));
+        let log_cfg = crate::call_log::CallLogConfig {
+            dir: dir.join("logs"),
+            profile: None,
+            force_disabled: true,
+        };
+        let shared = Shared::new(cfg, store, log_cfg, Arc::new(|| {}));
         let updater = Updater::new(rt.handle(), shared.clone());
 
         let beta_rel = parse_release(
