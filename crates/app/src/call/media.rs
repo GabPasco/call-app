@@ -21,7 +21,10 @@ use call_video::{
 };
 use crossbeam_channel::{Receiver, Sender, never, select, tick, unbounded};
 
-use super::logic::{kbps, link_sample, loss_pct, video_kbps};
+use super::logic::{
+    ShareUpdateAction, choose_share_codec, decide_share_update, kbps, link_sample, loss_pct,
+    share_bitrate_bounds, video_kbps,
+};
 use super::{NoticeKind, Shared, lock};
 use crate::call_log::{
     AudioSample, CallLogHandle, CallSample, DeviceLogInfo, LogEvent, NetSample,
@@ -30,6 +33,7 @@ use crate::call_log::{
 
 pub enum AudioCmd {
     SetMuted(bool),
+    SetDeafened(bool),
     SetDenoise(bool),
     SetVolume(f32),
     SetShareVolume(f32),
@@ -40,16 +44,22 @@ pub enum AudioCmd {
 }
 
 /// What to share and how.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareRequest {
     pub source: CaptureSource,
     pub settings: ShareSettings,
+    /// Optional preferred codec (`None` = best common).
+    pub codec_pref: Option<VideoCodec>,
+    /// Optional manual bitrate cap in kbps (`None` = automatic).
+    pub max_bitrate_kbps: Option<u32>,
     /// Also send the sound of the window (its process) or screen (everything but us).
     pub audio: bool,
 }
 
 pub enum VideoCmd {
     StartShare(ShareRequest),
+    /// Re-apply share settings to the active share (live audio toggle or clean restart).
+    UpdateShareSettings(ShareRequest),
     /// The codecs the peer can decode (sent once per connection).
     PeerDecoders(Vec<VideoCodec>),
     StopShare,
@@ -65,6 +75,7 @@ pub struct MediaParams {
     pub volume: f32,
     pub share_volume: f32,
     pub muted: bool,
+    pub deafened: bool,
     /// Start sharing right away (resuming a share after a reconnect).
     pub share: Option<ShareRequest>,
     pub call_log: Option<CallLogHandle>,
@@ -108,6 +119,7 @@ impl Media {
                 volume: p.volume,
                 share_volume: p.share_volume,
                 muted: p.muted,
+                deafened: p.deafened,
             };
             let cfg = p.audio;
             spawn_guarded(
@@ -163,6 +175,9 @@ fn spawn_guarded(
                 shared.update_call(|c| {
                     c.share_starting = false;
                     c.sharing = None;
+                    c.sharing_source = None;
+                    c.sharing_resolution = None;
+                    c.sharing_fps = 0;
                     c.sharing_audio = false;
                 });
                 shared.notify(NoticeKind::Error, crash_msg);
@@ -181,6 +196,13 @@ struct Levels {
     volume: f32,
     share_volume: f32,
     muted: bool,
+    deafened: bool,
+}
+
+impl Levels {
+    fn effective_volume(self) -> f32 {
+        if self.deafened { 0.0 } else { self.volume }
+    }
 }
 
 fn start_engine(
@@ -197,7 +219,7 @@ fn start_engine(
     match AudioEngine::start(cfg, on_packet) {
         Ok(engine) => {
             engine.set_muted(l.muted);
-            engine.set_output_volume(l.volume);
+            engine.set_output_volume(l.effective_volume());
             engine.set_share_volume(l.share_volume);
             shared.update_call(|c| c.audio_error = None);
             if let Some(log) = call_log {
@@ -264,10 +286,14 @@ fn audio_thread(
                     levels.muted = m;
                     if let Some(e) = &engine { e.set_muted(m) }
                 }
+                Ok(AudioCmd::SetDeafened(d)) => {
+                    levels.deafened = d;
+                    if let Some(e) = &engine { e.set_output_volume(levels.effective_volume()) }
+                }
                 Ok(AudioCmd::SetDenoise(on)) => if let Some(e) = &engine { e.set_denoise(on) },
                 Ok(AudioCmd::SetVolume(v)) => {
                     levels.volume = v;
-                    if let Some(e) = &engine { e.set_output_volume(v) }
+                    if let Some(e) = &engine { e.set_output_volume(levels.effective_volume()) }
                 }
                 Ok(AudioCmd::SetShareVolume(v)) => {
                     levels.share_volume = v;
@@ -439,12 +465,6 @@ fn start_share_audio(
     }
 }
 
-/// Ceiling of the bitrate controller for hardware-encoded shares. BBR keeps the
-/// queues short at these rates; the controller backs off on loss or RTT rise.
-const HARDWARE_MAX_KBPS: u32 = 50_000;
-/// Hardware shares start no higher than this and ramp up on a clean link.
-const HARDWARE_START_KBPS: u32 = 10_000;
-
 fn start_share(
     call: &Call,
     shared: &Shared,
@@ -454,19 +474,17 @@ fn start_share(
     call_log: Option<&CallLogHandle>,
 ) -> Option<ActiveShare> {
     let src = &req.source;
-    let codec = VideoCodec::best_common(&call_video::encodable_codecs(), peer_decoders);
+    let codec = choose_share_codec(req.codec_pref, &call_video::encodable_codecs(), peer_decoders);
     let hardware = call_video::has_hardware_encoder();
-    // What a busy game scene needs at this size and rate, with headroom; the
-    // software encoder keeps the old, conservative settings.
-    let (start_kbps, max_kbps) = if hardware {
-        let (w, h) = (req.settings.max_width, req.settings.max_height);
-        let want = call_video::suggested_bitrate_kbps(w, h, req.settings.fps, codec);
-        let start = want.min(HARDWARE_START_KBPS).max(req.settings.bitrate_kbps);
-        let max = (want.saturating_mul(3) / 2).clamp(8_000, HARDWARE_MAX_KBPS).max(start);
-        (start, max)
-    } else {
-        (req.settings.bitrate_kbps, 0)
-    };
+    let (start_kbps, max_kbps) = share_bitrate_bounds(
+        hardware,
+        req.settings.max_width,
+        req.settings.max_height,
+        req.settings.fps,
+        codec,
+        req.settings.bitrate_kbps,
+        req.max_bitrate_kbps,
+    );
     let settings = ShareSettings {
         codec,
         bitrate_kbps: start_kbps,
@@ -493,10 +511,15 @@ fn start_share(
     match ScreenSharer::start(src, video_settings, on_frame) {
         Ok(sharer) => {
             let (width, height) = sharer.resolution();
+            let actual_fps = if sharer.is_hardware() {
+                req.settings.fps
+            } else {
+                req.settings.fps.min(call_video::SOFTWARE_MAX_FPS)
+            };
             if let Err(e) = call.send_control(Control::ScreenShareStarted {
                 width,
                 height,
-                fps: req.settings.fps,
+                fps: actual_fps,
                 audio: with_audio,
             }) {
                 tracing::warn!("could not announce screen share: {e:#}");
@@ -505,11 +528,35 @@ fn start_share(
             // by its receiver reset; a fresh keyframe gets it going immediately.
             sharer.request_keyframe();
             tracing::info!(
-                "sharing {} at {width}x{height}, {} via {} (audio: {with_audio})",
+                "sharing {} at {width}x{height}@{actual_fps}, {} via {} (audio: {with_audio})",
                 src.name,
                 sharer.codec().name(),
                 sharer.encoder_name(),
             );
+            let (effective_max_kbps, bitrate) = if sharer.is_hardware() {
+                (max_kbps, BitrateController::with_max_kbps(settings, max_kbps))
+            } else {
+                let (_, sw_max) = share_bitrate_bounds(
+                    false,
+                    req.settings.max_width,
+                    req.settings.max_height,
+                    actual_fps,
+                    VideoCodec::H264,
+                    req.settings.bitrate_kbps,
+                    req.max_bitrate_kbps,
+                );
+                (
+                    sw_max,
+                    BitrateController::with_max_kbps(
+                        ShareSettings {
+                            fps: actual_fps,
+                            bitrate_kbps: settings.bitrate_kbps.min(sw_max),
+                            ..settings
+                        },
+                        sw_max,
+                    ),
+                )
+            };
             if let Some(log) = call_log {
                 let kind = match src.kind {
                     SourceKind::Monitor => "monitor",
@@ -522,7 +569,7 @@ fn start_share(
                     height,
                     requested_fps: req.settings.fps,
                     start_bitrate_kbps: video_settings.bitrate_kbps,
-                    max_bitrate_kbps: if sharer.is_hardware() { max_kbps } else { 6_000 },
+                    max_bitrate_kbps: effective_max_kbps,
                     codec: sharer.codec().name().to_string(),
                     encoder: sharer.encoder_name().to_string(),
                     hardware: sharer.is_hardware(),
@@ -531,19 +578,15 @@ fn start_share(
                 });
             }
             let name = src.name.clone();
+            let source = src.clone();
             shared.update_call(|c| {
                 c.share_starting = false;
                 c.sharing = Some(name);
+                c.sharing_source = Some(source);
+                c.sharing_resolution = Some((width, height));
+                c.sharing_fps = actual_fps;
                 c.sharing_audio = with_audio;
             });
-            let bitrate = if sharer.is_hardware() {
-                BitrateController::with_max_kbps(settings, max_kbps)
-            } else {
-                BitrateController::new(ShareSettings {
-                    fps: settings.fps.min(call_video::SOFTWARE_MAX_FPS),
-                    ..settings
-                })
-            };
             Some(ActiveShare {
                 sharer,
                 bitrate,
@@ -563,6 +606,9 @@ fn start_share(
             shared.update_call(|c| {
                 c.share_starting = false;
                 c.sharing = None;
+                c.sharing_source = None;
+                c.sharing_resolution = None;
+                c.sharing_fps = 0;
                 c.sharing_audio = false;
             });
             shared.notify_detail(
@@ -633,29 +679,112 @@ fn video_thread(
             },
             recv(cmds) -> cmd => match cmd {
                 Ok(VideoCmd::StartShare(req)) => {
+                    let had_share = share.is_some();
                     if let Some(old) = share.take() {
                         old.stop("replaced", call_log.as_ref());
                     }
                     sample_logger.reset_share_tx();
-                    share = start_share(&call, &shared, &counters, &req, &peer_decoders, call_log.as_ref());
-                    last_request = Some(req);
+                    share = start_share(
+                        &call,
+                        &shared,
+                        &counters,
+                        &req,
+                        &peer_decoders,
+                        call_log.as_ref(),
+                    );
+                    if share.is_some() {
+                        last_request = Some(req);
+                    } else {
+                        last_request = None;
+                        if had_share {
+                            let _ = call.send_control(Control::ScreenShareStopped);
+                        }
+                    }
+                }
+                Ok(VideoCmd::UpdateShareSettings(req)) => {
+                    let same_video = last_request.as_ref().is_some_and(|prev| {
+                        prev.source == req.source
+                            && prev.settings == req.settings
+                            && prev.codec_pref == req.codec_pref
+                            && prev.max_bitrate_kbps == req.max_bitrate_kbps
+                    });
+                    if let Some(s) = share.as_mut() {
+                        match decide_share_update(same_video, s.audio.is_some(), req.audio) {
+                            ShareUpdateAction::Noop => {
+                                last_request = Some(req);
+                            }
+                            ShareUpdateAction::ToggleAudio(enable) => {
+                                if enable {
+                                    let (audio, _) = start_share_audio(
+                                        &call,
+                                        &shared,
+                                        &req.source,
+                                        call_log.as_ref(),
+                                    );
+                                    s.audio = audio;
+                                } else if let Some(mut a) = s.audio.take() {
+                                    a.stop();
+                                }
+                                sample_logger.reset_share_tx();
+                                let with_audio = s.audio.is_some();
+                                let video = video_kbps(s.bitrate.bitrate_kbps(), with_audio);
+                                s.sharer.set_bitrate_kbps(video);
+                                shared.update_call(|c| c.sharing_audio = with_audio);
+                                last_request = Some(req);
+                            }
+                            ShareUpdateAction::Restart => {
+                                if let Some(old) = share.take() {
+                                    old.stop("settings_changed", call_log.as_ref());
+                                }
+                                sample_logger.reset_share_tx();
+                                share = start_share(
+                                    &call,
+                                    &shared,
+                                    &counters,
+                                    &req,
+                                    &peer_decoders,
+                                    call_log.as_ref(),
+                                );
+                                if share.is_some() {
+                                    last_request = Some(req);
+                                } else {
+                                    last_request = None;
+                                    let _ = call.send_control(Control::ScreenShareStopped);
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(VideoCmd::PeerDecoders(codecs)) => {
                     peer_decoders = codecs;
                     peer_decoders.push(VideoCodec::H264);
                     // A share started before we knew (resumed after a reconnect) runs in
-                    // H.264: restart it in the better codec.
-                    let best = VideoCodec::best_common(&call_video::encodable_codecs(), &peer_decoders);
-                    if let (Some(s), Some(req)) = (&share, &last_request)
-                        && s.sharer.codec() != best
-                        && s.sharer.is_hardware()
-                    {
-                        tracing::info!("restarting the share in {}", best.name());
-                        if let Some(old) = share.take() {
-                            old.stop("codec_switch", call_log.as_ref());
+                    // H.264: restart it in the preferred/best common codec.
+                    if let (Some(s), Some(req)) = (&share, &last_request) {
+                        let wanted = choose_share_codec(
+                            req.codec_pref,
+                            &call_video::encodable_codecs(),
+                            &peer_decoders,
+                        );
+                        if s.sharer.codec() != wanted && s.sharer.is_hardware() {
+                            tracing::info!("restarting the share in {}", wanted.name());
+                            if let Some(old) = share.take() {
+                                old.stop("codec_switch", call_log.as_ref());
+                            }
+                            sample_logger.reset_share_tx();
+                            share = start_share(
+                                &call,
+                                &shared,
+                                &counters,
+                                req,
+                                &peer_decoders,
+                                call_log.as_ref(),
+                            );
+                            if share.is_none() {
+                                last_request = None;
+                                let _ = call.send_control(Control::ScreenShareStopped);
+                            }
                         }
-                        sample_logger.reset_share_tx();
-                        share = start_share(&call, &shared, &counters, req, &peer_decoders, call_log.as_ref());
                     }
                 }
                 Ok(VideoCmd::StopShare) => {
@@ -667,6 +796,9 @@ fn video_thread(
                     sample_logger.reset_share_tx();
                     shared.update_call(|c| {
                         c.sharing = None;
+                        c.sharing_source = None;
+                        c.sharing_resolution = None;
+                        c.sharing_fps = 0;
                         c.sharing_audio = false;
                         c.share_starting = false;
                     });

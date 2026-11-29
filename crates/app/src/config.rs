@@ -59,6 +59,90 @@ impl ShareResolution {
 /// one the share runs at 60.
 pub const SHARE_FPS_CHOICES: [u32; 7] = [15, 30, 60, 90, 120, 144, 240];
 
+/// Lowest and highest manual bitrate caps accepted for screen sharing (kbps).
+pub const SHARE_MIN_BITRATE_KBPS: u32 = 300;
+pub const SHARE_MAX_BITRATE_KBPS: u32 = 50_000;
+
+/// Bitrate ceiling choices offered in settings (`None` = automatic).
+pub const SHARE_BITRATE_CHOICES: [Option<u32>; 7] = [
+    None,
+    Some(2_000),
+    Some(4_000),
+    Some(8_000),
+    Some(15_000),
+    Some(25_000),
+    Some(50_000),
+];
+
+/// Human-readable label for a bitrate cap choice.
+pub fn share_bitrate_label(kbps: Option<u32>) -> String {
+    match kbps {
+        None => "Auto".into(),
+        Some(k) if k >= 1000 && k.is_multiple_of(1000) => format!("{} Mbps", k / 1000),
+        Some(k) if k >= 1000 => format!("{:.1} Mbps", k as f32 / 1000.0),
+        Some(k) => format!("{k} kbps"),
+    }
+}
+
+/// Preferred video codec for screen sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ShareCodec {
+    /// Pick the best codec supported by both sides (AV1 → HEVC → H.264).
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "av1")]
+    Av1,
+    #[serde(rename = "hevc")]
+    Hevc,
+    #[serde(rename = "h264")]
+    H264,
+}
+
+impl ShareCodec {
+    pub const ALL: [ShareCodec; 4] = [Self::Auto, Self::Av1, Self::Hevc, Self::H264];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (best)",
+            Self::Av1 => "AV1",
+            Self::Hevc => "HEVC",
+            Self::H264 => "H.264",
+        }
+    }
+
+    pub fn video_codec(self) -> Option<call_video::VideoCodec> {
+        match self {
+            Self::Auto => None,
+            Self::Av1 => Some(call_video::VideoCodec::Av1),
+            Self::Hevc => Some(call_video::VideoCodec::Hevc),
+            Self::H264 => Some(call_video::VideoCodec::H264),
+        }
+    }
+}
+
+/// Which GitHub releases the updater installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Only stable releases (`v1.2.3`).
+    #[default]
+    Stable,
+    /// Stable releases and pre-releases (`v1.2.3-beta.1`, etc.).
+    Beta,
+}
+
+impl UpdateChannel {
+    pub const ALL: [UpdateChannel; 2] = [Self::Stable, Self::Beta];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -75,14 +159,24 @@ pub struct Config {
     pub only_contacts_can_call: bool,
     pub share_max_resolution: ShareResolution,
     pub share_fps: u32,
+    /// Preferred video codec when sharing (`Auto` picks the best common codec).
+    pub share_codec: ShareCodec,
+    /// Optional ceiling for screen-share bitrate in kbps (`None` = automatic).
+    pub share_max_bitrate_kbps: Option<u32>,
     /// Send the sound of the shared window or screen along with it.
     pub share_audio: bool,
     /// Gain of the sound the peer shares, 0.0 to 2.0 (on top of `output_volume`).
     pub share_volume: f32,
     /// Use still visuals instead of ripples and transitions.
     pub reduce_motion: bool,
+    /// Keep the app window floating above other windows.
+    pub always_on_top: bool,
+    /// Show the connection stats overlay during calls.
+    pub show_stats: bool,
     /// Download and install new versions in the background.
     pub auto_update: bool,
+    /// Release channel used when checking for updates.
+    pub update_channel: UpdateChannel,
     /// Save lightweight JSONL diagnostic logs for each call.
     pub call_logging: bool,
 }
@@ -100,10 +194,15 @@ impl Default for Config {
             only_contacts_can_call: false,
             share_max_resolution: ShareResolution::default(),
             share_fps: 30,
+            share_codec: ShareCodec::default(),
+            share_max_bitrate_kbps: None,
             share_audio: true,
             share_volume: 1.0,
             reduce_motion: false,
+            always_on_top: false,
+            show_stats: false,
             auto_update: true,
+            update_channel: UpdateChannel::default(),
             call_logging: true,
         }
     }
@@ -130,6 +229,9 @@ impl Config {
         }
         self.share_volume = self.share_volume.clamp(0.0, 2.0);
         self.share_fps = self.share_fps.clamp(1, call_video::HARDWARE_MAX_FPS);
+        if let Some(cap) = self.share_max_bitrate_kbps.as_mut() {
+            *cap = (*cap).clamp(SHARE_MIN_BITRATE_KBPS, SHARE_MAX_BITRATE_KBPS);
+        }
         self.display_name = self.display_name.trim().to_string();
         if self.display_name.is_empty() {
             self.display_name = default_display_name();
@@ -317,6 +419,7 @@ mod tests {
         let cfg = store.load();
         assert_eq!(cfg, Config::default());
         assert!(cfg.output_volume == 1.0 && cfg.share_fps == 30 && cfg.denoise);
+        assert_eq!(cfg.update_channel, UpdateChannel::Stable);
     }
 
     #[test]
@@ -329,11 +432,18 @@ mod tests {
             only_contacts_can_call: true,
             share_max_resolution: ShareResolution::P1440,
             share_fps: 15,
+            share_codec: ShareCodec::Hevc,
+            share_max_bitrate_kbps: Some(8_000),
+            always_on_top: true,
+            show_stats: true,
+            update_channel: UpdateChannel::Beta,
             ..Default::default()
         };
         cfg.set_secret_key(&[7u8; 32]);
         cfg.upsert_contact("Bob", "abc123");
         store.save(&cfg).unwrap();
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(raw.contains("update_channel = \"beta\""));
         let loaded = store.load();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.secret_key_bytes(), Some([7u8; 32]));
@@ -356,10 +466,16 @@ mod tests {
     fn partial_file_fills_defaults_and_sanitizes() {
         let store = temp_store("partial");
         fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        fs::write(store.path(), "output_volume = 9.0\nshare_fps = 0\n").unwrap();
+        fs::write(
+            store.path(),
+            "output_volume = 9.0\nshare_fps = 0\nshare_max_bitrate_kbps = 999999\n",
+        )
+        .unwrap();
         let cfg = store.load();
         assert_eq!(cfg.output_volume, 2.0);
         assert_eq!(cfg.share_fps, 1);
+        assert_eq!(cfg.share_max_bitrate_kbps, Some(SHARE_MAX_BITRATE_KBPS));
+        assert_eq!(cfg.share_codec, ShareCodec::Auto);
         assert!(cfg.denoise);
         let _ = fs::remove_dir_all(store.path().parent().unwrap());
     }

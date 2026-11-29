@@ -5,8 +5,11 @@ use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Shape, Vec2};
 use super::widgets::{Icon, Kind};
 use super::{App, keys, shortcut_text, theme, widgets};
 use crate::call::logic::{normalize_target, short_id};
-use crate::call::{Command, Phase, UiState};
-use crate::config::{Contact, SHARE_FPS_CHOICES, ShareResolution};
+use crate::call::{CallInfo, Command, Phase, UiState};
+use crate::config::{
+    Contact, SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution,
+    share_bitrate_label,
+};
 
 const CONTENT_MAX_WIDTH: f32 = 960.0;
 /// Below this width the home screen uses a single column.
@@ -441,18 +444,30 @@ impl App {
     fn contact_row(&mut self, ui: &mut egui::Ui, c: &Contact, blocker: Option<&str>) {
         let bg = ui.painter().add(Shape::Noop);
         let confirming = self.confirm_remove.as_deref() == Some(c.id.as_str());
+        let renaming = self
+            .rename_contact
+            .as_ref()
+            .is_some_and(|(id, _)| id == &c.id);
         let inner = ui.horizontal(|ui| {
             ui.add_space(6.0);
             widgets::avatar(ui, &c.name, &c.id, 36.0);
-            let actions_w = 150.0;
+            let actions_w = 186.0;
             ui.vertical(|ui| {
                 ui.set_max_width((ui.available_width() - actions_w).max(60.0));
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(1.0);
-                ui.add(
-                    egui::Label::new(RichText::new(&c.name).strong().color(theme::TEXT)).truncate(),
-                )
-                .on_hover_text(&c.name);
+                let name_resp = ui
+                    .add(
+                        egui::Label::new(RichText::new(&c.name).strong().color(theme::TEXT))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(format!("{} (double-click to rename)", c.name));
+                if name_resp.double_clicked() {
+                    self.confirm_remove = None;
+                    self.rename_contact = Some((c.id.clone(), c.name.clone()));
+                    self.rename_focus = true;
+                }
                 ui.label(
                     RichText::new(short_id(&c.id))
                         .monospace()
@@ -462,8 +477,8 @@ impl App {
                 .on_hover_text(&c.id);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if confirming {
-                    // The confirmation gets its own row below.
+                if confirming || renaming {
+                    // The confirmation or rename editor gets its own row below.
                 } else {
                     let remove = widgets::icon_btn(
                         ui,
@@ -472,7 +487,19 @@ impl App {
                         &format!("Remove {}", c.name),
                     );
                     if remove.clicked() {
+                        self.rename_contact = None;
                         self.confirm_remove = Some(c.id.clone());
+                    }
+                    let rename = widgets::icon_btn(
+                        ui,
+                        Kind::Ghost,
+                        Icon::Edit,
+                        &format!("Rename {}", c.name),
+                    );
+                    if rename.clicked() {
+                        self.confirm_remove = None;
+                        self.rename_contact = Some((c.id.clone(), c.name.clone()));
+                        self.rename_focus = true;
                     }
                     let call = ui
                         .add_enabled_ui(blocker.is_none(), |ui| {
@@ -495,7 +522,63 @@ impl App {
             });
         });
         let mut rect = inner.response.rect;
-        if confirming {
+        if renaming {
+            let mut commit = false;
+            let mut cancel = false;
+            let edit_row = ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                if let Some((_, draft)) = self.rename_contact.as_mut() {
+                    let buttons_w = 156.0;
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(draft)
+                            .hint_text("Contact name")
+                            .char_limit(48)
+                            .desired_width((ui.available_width() - buttons_w).max(100.0))
+                            .margin(egui::Margin::symmetric(10, 7)),
+                    );
+                    let text = draft.as_str();
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::text_edit(true, text, text, "Rename contact")
+                    });
+                    if self.rename_focus {
+                        resp.request_focus();
+                        self.rename_focus = false;
+                    }
+                    let valid = !draft.trim().is_empty();
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
+                        commit = true;
+                    }
+                    if ui
+                        .add_enabled_ui(valid, |ui| widgets::btn(ui, Kind::Primary, None, "Save"))
+                        .inner
+                        .on_hover_text("Enter")
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    if widgets::btn(ui, Kind::Secondary, None, "Cancel")
+                        .on_hover_text("Esc")
+                        .clicked()
+                        || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    {
+                        cancel = true;
+                    }
+                }
+            });
+            rect = rect.union(edit_row.response.rect);
+            if commit {
+                if let Some((id, draft)) = self.rename_contact.take() {
+                    let trimmed = draft.trim();
+                    if !trimmed.is_empty() {
+                        self.shared.edit_config(|cfg| {
+                            cfg.upsert_contact(trimmed, &id);
+                        });
+                    }
+                }
+            } else if cancel {
+                self.rename_contact = None;
+            }
+        } else if confirming {
             let confirm = ui.horizontal_wrapped(|ui| {
                 ui.add_space(6.0);
                 ui.label(
@@ -524,7 +607,7 @@ impl App {
         let hovered = ui.rect_contains_pointer(rect);
         let fill = if confirming {
             theme::RED.linear_multiply(0.14)
-        } else if hovered {
+        } else if renaming || hovered {
             theme::SURFACE_HI
         } else {
             egui::Color32::TRANSPARENT
@@ -546,14 +629,56 @@ impl App {
                     widgets::card_title(ui, "Audio");
                     widgets::hint(ui, "Takes effect right away, also during a call.");
                     ui.add_space(4.0);
-                    self.audio_settings(ui);
+                    self.audio_settings(ui, None);
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
                     widgets::card_title(ui, "Screen sharing");
-                    widgets::hint(ui, "Used the next time you start sharing. Lower values help on slow connections.");
+                    widgets::hint(
+                        ui,
+                        "Also configurable during a call. Changes apply live while sharing.",
+                    );
                     ui.add_space(4.0);
-                    self.share_settings(ui);
+                    self.share_settings(ui, None);
+                    ui.add_space(6.0);
+                    let enc_note = if call_video::has_hardware_encoder() {
+                        let names: Vec<&str> = call_video::encodable_codecs()
+                            .into_iter()
+                            .map(|c| c.name())
+                            .collect();
+                        format!("Hardware encoding available on this PC: {}.", names.join(", "))
+                    } else {
+                        format!(
+                            "No hardware video encoder detected — using software H.264 (up to {} fps).",
+                            call_video::SOFTWARE_MAX_FPS
+                        )
+                    };
+                    widgets::hint(ui, &enc_note);
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Window & calls");
+                    let ctx = ui.ctx().clone();
+                    let mut pin = self.always_on_top;
+                    if ui.checkbox(&mut pin, "Always on top").changed() {
+                        self.set_always_on_top(&ctx, pin);
+                    }
+                    widgets::hint(
+                        ui,
+                        "Keeps the window floating above other apps. You can also toggle it from the call bar.",
+                    );
+                    ui.add_space(6.0);
+                    let mut stats = self.show_stats;
+                    if ui
+                        .checkbox(&mut stats, "Show connection stats during calls")
+                        .changed()
+                    {
+                        self.set_show_stats(stats);
+                    }
+                    widgets::hint(
+                        ui,
+                        "Displays path, ping, loss, bitrate and FPS over the call view.",
+                    );
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
@@ -647,13 +772,14 @@ impl App {
                     egui::Grid::new("shortcuts").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                         let rows = [
                             (shortcut_text(&ctx, &keys::MUTE), "Mute or unmute"),
+                            (shortcut_text(&ctx, &keys::DEAFEN), "Deafen or undeafen"),
                             (shortcut_text(&ctx, &keys::SHARE), "Share screen / stop sharing"),
                             (shortcut_text(&ctx, &keys::HANG_UP), "Hang up"),
                             (shortcut_text(&ctx, &keys::STATS), "Show connection stats"),
                             (shortcut_text(&ctx, &keys::FULLSCREEN), "Full screen (while watching a share)"),
                             ("Enter / Esc".to_string(), "Accept / decline an incoming call"),
-                            ("Esc".to_string(), "Cancel an outgoing call, leave full screen"),
-                            (shortcut_text(&ctx, &keys::SETTINGS), "Open or close settings"),
+                            ("Esc".to_string(), "Cancel an outgoing call, close panel, leave full screen"),
+                            (shortcut_text(&ctx, &keys::SETTINGS), "Open or close settings (works in a call too)"),
                         ];
                         for (k, what) in rows {
                             widgets::kbd(ui, &k);
@@ -678,7 +804,7 @@ impl App {
     }
 
     /// Device pickers, noise suppression and volumes. Also used from the in-call menu.
-    pub(super) fn audio_settings(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn audio_settings(&mut self, ui: &mut egui::Ui, call: Option<&CallInfo>) {
         let (mut input, mut output, mut denoise, mut volume, mut share_volume) = {
             let c = self.shared.config();
             (
@@ -689,6 +815,12 @@ impl App {
                 c.share_volume,
             )
         };
+        if volume > 0.01 {
+            self.saved_voice_volume = volume;
+        }
+        if share_volume > 0.01 {
+            self.saved_share_volume = share_volume;
+        }
 
         let (inputs, outputs, error) = match &self.devices.value {
             Some(Ok(d)) => (d.inputs.clone(), d.outputs.clone(), None),
@@ -705,19 +837,61 @@ impl App {
                 devices_changed |=
                     device_combo(ui, "mic_combo", l.id, "Microphone", &mut input, &inputs);
                 ui.end_row();
+                if let Some(info) = call {
+                    ui.label(RichText::new("Mic level").color(theme::TEXT_WEAK));
+                    widgets::level_bar(ui, info.input_level, info.muted).on_hover_text(
+                        if info.muted {
+                            "Live microphone test level (your mic is muted to the peer)."
+                        } else {
+                            "Live microphone input level."
+                        },
+                    );
+                    ui.end_row();
+                }
                 let l = ui.label(RichText::new("Speaker").color(theme::TEXT_WEAK));
                 devices_changed |=
                     device_combo(ui, "speaker_combo", l.id, "Speaker", &mut output, &outputs);
                 ui.end_row();
                 let vol_label = ui.label(RichText::new("Volume").color(theme::TEXT_WEAK));
-                let resp = volume_slider(ui, &mut volume).labelled_by(vol_label.id);
-                self.apply_volume(&resp, |c| c.output_volume = volume);
+                ui.horizontal(|ui| {
+                    let muted = volume <= 0.001;
+                    let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
+                    let tip = if muted {
+                        "Restore call volume"
+                    } else {
+                        "Mute call volume"
+                    };
+                    if widgets::icon_btn(ui, Kind::Ghost, icon, tip).clicked() {
+                        volume = if muted {
+                            self.saved_voice_volume.max(0.1)
+                        } else {
+                            0.0
+                        };
+                        self.shared.edit_config(|c| c.output_volume = volume);
+                        self.send(Command::ApplyAudioSettings);
+                    }
+                    let resp = volume_slider(ui, &mut volume).labelled_by(vol_label.id);
+                    self.apply_volume(&resp, |c| c.output_volume = volume);
+                });
                 ui.end_row();
                 let share_label = ui
                     .label(RichText::new("Screen share sound").color(theme::TEXT_WEAK))
                     .on_hover_text("Volume of the sound a friend shares along with their screen.");
-                let resp = volume_slider(ui, &mut share_volume).labelled_by(share_label.id);
-                self.apply_volume(&resp, |c| c.share_volume = share_volume);
+                ui.horizontal(|ui| {
+                    let muted = share_volume <= 0.001;
+                    let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
+                    let tip = if muted {
+                        "Restore screen share sound"
+                    } else {
+                        "Mute screen share sound"
+                    };
+                    if widgets::icon_btn(ui, Kind::Ghost, icon, tip).clicked() {
+                        self.toggle_share_sound_mute();
+                        share_volume = self.shared.config().share_volume;
+                    }
+                    let resp = volume_slider(ui, &mut share_volume).labelled_by(share_label.id);
+                    self.apply_volume(&resp, |c| c.share_volume = share_volume);
+                });
                 ui.end_row();
                 ui.label("");
                 if ui
@@ -761,8 +935,25 @@ impl App {
         }
     }
 
+    /// One-click mute/unmute for the peer's shared screen audio.
+    pub(super) fn toggle_share_sound_mute(&mut self) {
+        let cur = self.shared.config().share_volume;
+        let next = if cur <= 0.001 {
+            self.saved_share_volume.max(0.1)
+        } else {
+            self.saved_share_volume = cur;
+            0.0
+        };
+        self.shared.edit_config(|c| c.share_volume = next);
+        self.send(Command::ApplyAudioSettings);
+    }
+
     /// Apply a volume slider's value live while it moves; save it once it settles.
-    fn apply_volume(&self, resp: &egui::Response, set: impl Fn(&mut crate::config::Config)) {
+    pub(super) fn apply_volume(
+        &self,
+        resp: &egui::Response,
+        set: impl Fn(&mut crate::config::Config),
+    ) {
         if resp.changed() {
             set(&mut self.shared.config());
             self.send(Command::ApplyAudioSettings);
@@ -772,18 +963,29 @@ impl App {
         }
     }
 
-    fn share_settings(&mut self, ui: &mut egui::Ui) {
-        let (mut res, mut fps, mut audio) = {
+    /// Screen sharing quality and audio settings. Applies live when a share is active.
+    pub(super) fn share_settings(&mut self, ui: &mut egui::Ui, call: Option<&CallInfo>) {
+        let (mut res, mut fps, mut max_bitrate, mut codec, mut audio) = {
             let c = self.shared.config();
-            (c.share_max_resolution, c.share_fps, c.share_audio)
+            (
+                c.share_max_resolution,
+                c.share_fps,
+                c.share_max_bitrate_kbps,
+                c.share_codec,
+                c.share_audio,
+            )
         };
-        let before = (res, fps, audio);
-        egui::Grid::new("share_settings")
+        let before = (res, fps, max_bitrate, codec, audio);
+        let encodable = call_video::encodable_codecs();
+        let hw = call_video::has_hardware_encoder();
+        let peer_decoders = call.map(|c| c.peer_decoders.as_slice());
+
+        egui::Grid::new(ui.scope_id().with("share_settings"))
             .num_columns(2)
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
                 let res_label = ui.label(RichText::new("Max resolution").color(theme::TEXT_WEAK));
-                let combo = egui::ComboBox::from_id_salt("share_res")
+                let combo = egui::ComboBox::from_id_salt(ui.scope_id().with("share_res"))
                     .selected_text(res.label())
                     .show_ui(ui, |ui| {
                         for r in ShareResolution::ALL {
@@ -799,12 +1001,18 @@ impl App {
                     )
                 });
                 ui.end_row();
+
                 let fps_label = ui.label(RichText::new("Frame rate").color(theme::TEXT_WEAK));
-                let combo = egui::ComboBox::from_id_salt("share_fps")
+                let combo = egui::ComboBox::from_id_salt(ui.scope_id().with("share_fps"))
                     .selected_text(format!("{fps} fps"))
                     .show_ui(ui, |ui| {
                         for f in SHARE_FPS_CHOICES {
-                            ui.selectable_value(&mut fps, f, format!("{f} fps"));
+                            let label = if !hw && f > call_video::SOFTWARE_MAX_FPS {
+                                format!("{f} fps (needs GPU encoder)")
+                            } else {
+                                format!("{f} fps")
+                            };
+                            ui.selectable_value(&mut fps, f, label);
                         }
                     });
                 combo.response.labelled_by(fps_label.id).widget_info(|| {
@@ -815,22 +1023,104 @@ impl App {
                     )
                 });
                 ui.end_row();
+
+                let br_label = ui
+                    .label(RichText::new("Max bitrate").color(theme::TEXT_WEAK))
+                    .on_hover_text(
+                        "Upper limit for screen-share bandwidth. Auto adapts to your link.",
+                    );
+                let br_text = share_bitrate_label(max_bitrate);
+                let combo = egui::ComboBox::from_id_salt(ui.scope_id().with("share_bitrate"))
+                    .selected_text(&br_text)
+                    .show_ui(ui, |ui| {
+                        for choice in SHARE_BITRATE_CHOICES {
+                            ui.selectable_value(
+                                &mut max_bitrate,
+                                choice,
+                                share_bitrate_label(choice),
+                            );
+                        }
+                        if let Some(cur) = max_bitrate
+                            && !SHARE_BITRATE_CHOICES.contains(&Some(cur))
+                        {
+                            ui.selectable_value(
+                                &mut max_bitrate,
+                                Some(cur),
+                                share_bitrate_label(Some(cur)),
+                            );
+                        }
+                    });
+                let shown = share_bitrate_label(max_bitrate);
+                combo.response.labelled_by(br_label.id).widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::ComboBox,
+                        true,
+                        format!("Max bitrate: {shown}"),
+                    )
+                });
+                ui.end_row();
+
+                let codec_label = ui
+                    .label(RichText::new("Video codec").color(theme::TEXT_WEAK))
+                    .on_hover_text(
+                        "Auto picks the best codec supported by both devices (AV1 → HEVC → H.264).",
+                    );
+                let combo = egui::ComboBox::from_id_salt(ui.scope_id().with("share_codec"))
+                    .selected_text(codec.label())
+                    .show_ui(ui, |ui| {
+                        for c in ShareCodec::ALL {
+                            let text = codec_choice_label(c, &encodable, peer_decoders);
+                            ui.selectable_value(&mut codec, c, text);
+                        }
+                    });
+                let shown = codec.label();
+                combo.response.labelled_by(codec_label.id).widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::ComboBox,
+                        true,
+                        format!("Video codec: {shown}"),
+                    )
+                });
+                ui.end_row();
+
                 ui.label("");
                 share_audio_checkbox(ui, &mut audio);
                 ui.end_row();
             });
-        if (res, fps, audio) != before {
+        if (res, fps, max_bitrate, codec, audio) != before {
             self.shared.edit_config(|c| {
                 c.share_max_resolution = res;
                 c.share_fps = fps;
+                c.share_max_bitrate_kbps = max_bitrate;
+                c.share_codec = codec;
                 c.share_audio = audio;
             });
+            self.send(Command::ApplyShareSettings);
         }
     }
 }
 
+pub(super) fn codec_choice_label(
+    choice: ShareCodec,
+    encodable: &[call_video::VideoCodec],
+    peer_decoders: Option<&[call_video::VideoCodec]>,
+) -> String {
+    let Some(vc) = choice.video_codec() else {
+        return choice.label().to_string();
+    };
+    if !encodable.contains(&vc) {
+        return format!("{} (not on this PC)", choice.label());
+    }
+    if let Some(peer) = peer_decoders
+        && !peer.contains(&vc)
+    {
+        return format!("{} (peer unsupported)", choice.label());
+    }
+    choice.label().to_string()
+}
+
 /// A 0–200% gain slider.
-fn volume_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
+pub(super) fn volume_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
     ui.add(
         egui::Slider::new(value, 0.0..=2.0)
             .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))

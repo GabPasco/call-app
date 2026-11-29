@@ -3,7 +3,14 @@
 use std::time::Duration;
 
 use call_net::ConnStats;
-use call_video::LinkSample;
+use call_video::{LinkSample, VideoCodec};
+
+use crate::config::{SHARE_MAX_BITRATE_KBPS, SHARE_MIN_BITRATE_KBPS};
+
+/// Hardware shares start no higher than this and ramp up on a clean link.
+pub const HARDWARE_START_KBPS: u32 = 10_000;
+/// Software shares use this default ceiling unless capped lower.
+pub const SOFTWARE_MAX_KBPS: u32 = 6_000;
 
 /// How long a fresh incoming connection has to send its `Hello`.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -168,6 +175,108 @@ pub fn short_id(id: &str) -> String {
         let head: String = id.chars().take(6).collect();
         let tail: String = id.chars().skip(n - 4).collect();
         format!("{head}…{tail}")
+    }
+}
+
+/// Pick the codec for a screen share: honor `preferred` when both sides support it,
+/// otherwise pick the best common codec.
+pub fn choose_share_codec(
+    preferred: Option<VideoCodec>,
+    ours: &[VideoCodec],
+    theirs: &[VideoCodec],
+) -> VideoCodec {
+    if let Some(c) = preferred
+        && ours.contains(&c)
+        && theirs.contains(&c)
+    {
+        return c;
+    }
+    VideoCodec::best_common(ours, theirs)
+}
+
+/// Compute `(start_kbps, max_kbps)` for a screen share given hardware availability,
+/// target dimensions/fps, codec, default base bitrate, and optional manual ceiling.
+pub fn share_bitrate_bounds(
+    hardware: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: VideoCodec,
+    base_kbps: u32,
+    cap_kbps: Option<u32>,
+) -> (u32, u32) {
+    if hardware {
+        let want = call_video::suggested_bitrate_kbps(width, height, fps, codec);
+        match cap_kbps {
+            Some(cap) => {
+                let max = cap.clamp(SHARE_MIN_BITRATE_KBPS, SHARE_MAX_BITRATE_KBPS);
+                let start = want.min(HARDWARE_START_KBPS).max(base_kbps).min(max);
+                (start, max)
+            }
+            None => {
+                let start = want.min(HARDWARE_START_KBPS).max(base_kbps);
+                let max = (want.saturating_mul(3) / 2)
+                    .clamp(8_000, SHARE_MAX_BITRATE_KBPS)
+                    .max(start);
+                (start, max)
+            }
+        }
+    } else {
+        match cap_kbps {
+            Some(cap) => {
+                let max = cap.clamp(SHARE_MIN_BITRATE_KBPS, SOFTWARE_MAX_KBPS);
+                let start = base_kbps.min(max);
+                (start, max)
+            }
+            None => (base_kbps, SOFTWARE_MAX_KBPS),
+        }
+    }
+}
+
+/// What an active screen share should do when the user changes share settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareUpdateAction {
+    /// Video parameters and actual audio capture state already match.
+    Noop,
+    /// Video parameters are unchanged; start (`true`) or stop (`false`) share audio live.
+    ToggleAudio(bool),
+    /// Video parameters (source, resolution, fps, codec, bitrate) changed; restart share.
+    Restart,
+}
+
+/// Decide how to apply updated share settings to an active share.
+/// Compares against *actual* audio capture state (`audio_capturing`) so a failed
+/// initial audio capture can be retried without restarting video.
+pub fn decide_share_update(
+    same_video_params: bool,
+    audio_capturing: bool,
+    want_audio: bool,
+) -> ShareUpdateAction {
+    if !same_video_params {
+        ShareUpdateAction::Restart
+    } else if audio_capturing != want_audio {
+        ShareUpdateAction::ToggleAudio(want_audio)
+    } else {
+        ShareUpdateAction::Noop
+    }
+}
+
+/// State transition for toggling deafen. Deafening also mutes the microphone and
+/// remembers whether it was already muted; undeafening restores that mute state.
+/// Returns `(deafened, muted, muted_before_deafen)`.
+pub fn deafen_transition(
+    was_deafened: bool,
+    was_muted: bool,
+    muted_before_deafen: bool,
+    want_deafen: bool,
+) -> (bool, bool, bool) {
+    if want_deafen == was_deafened {
+        return (was_deafened, was_muted, muted_before_deafen);
+    }
+    if want_deafen {
+        (true, true, was_muted)
+    } else {
+        (false, muted_before_deafen, false)
     }
 }
 
@@ -337,5 +446,80 @@ mod tests {
         assert_eq!(video_kbps(2500, true), 2500 - audio);
         // On a starved link video keeps half rather than vanishing.
         assert_eq!(video_kbps(200, true), 100);
+    }
+
+    #[test]
+    fn codec_preference_honored_when_supported() {
+        let ours = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        let theirs = [VideoCodec::Hevc, VideoCodec::H264];
+        assert_eq!(choose_share_codec(None, &ours, &theirs), VideoCodec::Hevc);
+        assert_eq!(
+            choose_share_codec(Some(VideoCodec::H264), &ours, &theirs),
+            VideoCodec::H264
+        );
+        // Preferred codec not supported by peer → falls back to best common.
+        assert_eq!(
+            choose_share_codec(Some(VideoCodec::Av1), &ours, &theirs),
+            VideoCodec::Hevc
+        );
+    }
+
+    #[test]
+    fn bitrate_bounds_respect_manual_cap() {
+        // Hardware auto vs capped.
+        let (start, max) = share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, None);
+        assert!(start >= 2500 && (8_000..=SHARE_MAX_BITRATE_KBPS).contains(&max));
+        let (start_cap, max_cap) =
+            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, Some(4_000));
+        assert_eq!(max_cap, 4_000);
+        assert!(start_cap <= 4_000);
+        // Software cap below 6 Mbps.
+        let (sw_start, sw_max) =
+            share_bitrate_bounds(false, 1920, 1080, 30, VideoCodec::H264, 2500, Some(1_500));
+        assert_eq!((sw_start, sw_max), (1_500, 1_500));
+        // Software cap above 6 Mbps clamps to software max.
+        let (_, sw_high) =
+            share_bitrate_bounds(false, 1920, 1080, 30, VideoCodec::H264, 2500, Some(25_000));
+        assert_eq!(sw_high, SOFTWARE_MAX_KBPS);
+    }
+
+    #[test]
+    fn deafen_restores_prior_mute_state() {
+        // Unmuted → deafen → mutes, remembers false → undeafen → unmuted.
+        let (d, m, prev) = deafen_transition(false, false, false, true);
+        assert_eq!((d, m, prev), (true, true, false));
+        let (d, m, prev) = deafen_transition(d, m, prev, false);
+        assert_eq!((d, m, prev), (false, false, false));
+
+        // Already muted → deafen → stays muted, remembers true → undeafen → stays muted.
+        let (d, m, prev) = deafen_transition(false, true, false, true);
+        assert_eq!((d, m, prev), (true, true, true));
+        let (d, m, prev) = deafen_transition(d, m, prev, false);
+        assert_eq!((d, m, prev), (false, true, false));
+    }
+
+    #[test]
+    fn share_update_retries_failed_audio_without_restarting_video() {
+        // Initial audio capture failed (audio_capturing=false) while user wanted audio;
+        // clicking "Sound off" requests want_audio=true again → must retry live.
+        assert_eq!(
+            decide_share_update(true, false, true),
+            ShareUpdateAction::ToggleAudio(true)
+        );
+        // Active audio turned off → stop audio live.
+        assert_eq!(
+            decide_share_update(true, true, false),
+            ShareUpdateAction::ToggleAudio(false)
+        );
+        // Already capturing and still wanted → noop.
+        assert_eq!(
+            decide_share_update(true, true, true),
+            ShareUpdateAction::Noop
+        );
+        // Any video parameter changed → restart.
+        assert_eq!(
+            decide_share_update(false, true, true),
+            ShareUpdateAction::Restart
+        );
     }
 }
