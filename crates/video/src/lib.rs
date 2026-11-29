@@ -423,7 +423,7 @@ pub struct LinkSample {
     pub dropped_frames_delta: u64,
 }
 
-/// Simple AIMD bitrate/fps controller (see PLAN.md §4):
+/// Simple AIMD bitrate/fps controller (see `docs/PROTOCOL.md`):
 /// start at 2500 kbps / 30 fps; on loss, rising RTT or heavy frame dropping
 /// multiply the bitrate by 0.8; after 5 clean seconds raise it 10%; clamp 300–6000 kbps.
 /// Reduce fps (30 → 15 → 10) when the bitrate is low, before resolution.

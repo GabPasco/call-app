@@ -1,0 +1,77 @@
+# AGENTS.md — call-app
+
+Read this file first before planning or editing code. Keep changes simple, fast, and aligned with the product vision.
+
+## What this project is
+
+**call-app** is a **performance-first** native Rust peer-to-peer voice and screen-sharing desktop app.
+
+- **Today (shipped):** 1:1 end-to-end encrypted P2P voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 240 fps, with software fallback) and shared app/system audio on Windows, using `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
+- **Vision (North Star):** **Small-group** calls and **multi-platform** support (Windows, Linux, macOS) with **low latency**, **minimal CPU/GPU overhead**, and clean, unobtrusive desktop UX (push-to-talk, global hotkeys, per-app audio, echo cancellation). No mandatory accounts, no heavy browser/Electron shell, no server bloat.
+
+When making design choices, build cleanly for today's scope while keeping crate boundaries and abstractions ready for small groups and multiple OS backends. See [docs/VISION.md](docs/VISION.md).
+
+## Non-negotiable invariants (Performance-First Rules)
+
+1. **Keep system overhead near zero.** Avoid contending with other demanding apps or 3D workloads. On the hardware sending path, screen capture, scaling/color conversion, and encoding stay on the GPU's video engine (no CPU pixel loops, not the 3D render queue); keep the bounded `openh264` software fallback working. On the receiving side, decode to NV12 and convert to RGB in the `wgpu` shader.
+2. **Real-time audio safety.** `cpal` audio callbacks must NEVER allocate, lock mutexes, block, or touch async code. Communicate only through lock-free ring buffers (`ringbuf`) and atomics.
+3. **Voice always beats video.** Audio uses unreliable QUIC datagrams (20 ms Opus frames + PLC, never retransmitted). Video yields bandwidth to voice and shared audio (`SHARE_AUDIO_KBPS`).
+4. **Drop stale video; never build lag.** Each video frame gets its own unidirectional QUIC stream; stale/backlogged frames are reset in flight rather than queued behind a slow link.
+5. **Keep heavy work off the UI and tokio threads.** Audio DSP/coding, video capture/encode, and video decode run on dedicated OS threads. `call_net::Call` methods must stay sync and non-blocking.
+6. **Respect crate boundaries and `CONTRACT:` APIs.** `call-proto`, `call-net`, `call-audio`, and `call-video` expose small, explicit public APIs consumed by `call-app`. Keep OS-specific code isolated behind crate internals (`#[cfg(windows)]`, etc.) so Linux/macOS backends can plug in cleanly.
+7. **Wire compatibility is explicit.** Any incompatible change to `crates/proto` MUST bump `PROTOCOL_VERSION` and update [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Workspace map
+
+| Crate | Path | Responsibility |
+|---|---|---|
+| `call-proto` | `crates/proto` | Wire protocol: `Control` messages, `AudioPacket` (Voice/Share), `EncodedFrame`, `VideoCodec`, constants (`ALPN`, `PROTOCOL_VERSION`). |
+| `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, per-call QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset). |
+| `call-audio` | `crates/audio` | `cpal` mic/speaker I/O, `rubato` resampling to 48 kHz, `nnnoiseless` RNNoise, `opus` encode/decode, adaptive jitter buffer + PLC, WASAPI process loopback (`ShareAudioCapture`). |
+| `call-video` | `crates/video` | Screen/window capture (WGC), GPU pipeline (D3D11 Video Processor + Media Foundation NVENC/AMF/QSV + DXVA decode), CPU `openh264` fallback, `BitrateController`. |
+| `call-app` | `crates/app` | Desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader), call state machine (`call/`), persistent TOML config (`config.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`). |
+
+## Documentation map (read only what your task needs)
+
+- [docs/VISION.md](docs/VISION.md) — Product vision, Today vs Target matrix, UX roadmap, non-goals.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate boundaries, threading model, data pipelines, call lifecycle, UI rendering.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Wire formats, codec negotiation, QUIC stream/datagram rules, congestion & bitrate adaptation.
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — Latency & low-overhead engineering rules, GPU/audio hot-path invariants, profiling & benchmarking.
+- [README.md](README.md) — End-user quick start, build prerequisites, and release instructions.
+
+## Build, test, and local checks (Windows / PowerShell)
+
+```powershell
+# Run full test suite
+cargo test --workspace
+
+# Release build (produces target\release\call-app.exe)
+cargo build --release
+
+# Force software H.264 encoding in ScreenSharer / app / CLI runs (does not disable direct GPU unit tests or MF decoding)
+$env:CALL_VIDEO_SOFTWARE = "1"; cargo run --release -p call-app -- --profile a host --share 0
+Remove-Item Env:CALL_VIDEO_SOFTWARE
+
+# Run two local instances on one PC (isolated identities & configs)
+cargo run --release -p call-app -- --profile a --name Alice
+cargo run --release -p call-app -- --profile b --name Bob
+
+# Headless CLI call + screen share test
+cargo run --release -p call-app -- sources
+cargo run --release -p call-app -- --profile a host --share 0
+cargo run --release -p call-app -- --profile b join <ticket>
+```
+
+Build notes:
+- `Cargo.toml` sets `opt-level = 3` on dependencies, `call-video`, and `call-audio` even in `dev` builds (unoptimized codecs/scaling are unusable). Do not remove those overrides.
+- `.cargo/config.toml` points `CMAKE` at Visual Studio's bundled CMake for `libopus`. CI overrides `CMAKE=cmake`.
+- Set `RUST_LOG=debug` for detailed diagnostics.
+- `crates/net/tests/online.rs` and hardware video tests depend on network/GPU availability; check individual test expectations before assuming a failure is a regression.
+
+## Working rules for agents
+
+- **Stay scoped.** Read only the docs and source files needed for your task. Don't refactor unrelated crates.
+- **Verify your edits.** Run `cargo test --workspace` (or the affected crate tests + `cargo check --workspace`) after code changes. Match the surrounding file's formatting instead of running `cargo fmt --all` across untouched files.
+- **Guard unsafe code.** Every `unsafe` block (Win32/COM/D3D11/MF/WASAPI) must have a clear `// SAFETY:` comment explaining why the invariants hold.
+- **Keep docs truthful.** If your change alters wire protocol, crate APIs, threading, performance invariants, or shipped vs planned status, update the matching file in `docs/` (and `README.md` / `AGENTS.md` if top-level facts changed) in the same PR.
+- **Release rule.** `.github/workflows/release.yml` triggers on `v*` tags, requires the tag to match `[workspace.package].version` in `Cargo.toml`, runs `cargo test -p call-app --release` (not the full workspace — run `cargo test --workspace` locally before tagging), and publishes exact asset names `call-app-windows-x86_64.exe` + `.sha256`.
