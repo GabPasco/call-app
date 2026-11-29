@@ -37,6 +37,7 @@ When making design choices, build cleanly for today's scope while keeping crate 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate boundaries, threading model, data pipelines, call lifecycle, UI rendering.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — Wire formats, codec negotiation, QUIC stream/datagram rules, congestion & bitrate adaptation.
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — Latency & low-overhead engineering rules, GPU/audio hot-path invariants, profiling & benchmarking.
+- [docs/PR_GUIDE.md](docs/PR_GUIDE.md) — Conventional PR titles, size/risk labels, review-focus structure, and pre-PR checklist.
 - [README.md](README.md) — End-user quick start, build prerequisites, and release instructions.
 
 ## Build, test, and local checks (Windows / PowerShell)
@@ -74,4 +75,5 @@ Build notes:
 - **Verify your edits.** Run `cargo test --workspace` (or the affected crate tests + `cargo check --workspace`) after code changes. Match the surrounding file's formatting instead of running `cargo fmt --all` across untouched files.
 - **Guard unsafe code.** Every `unsafe` block (Win32/COM/D3D11/MF/WASAPI) must have a clear `// SAFETY:` comment explaining why the invariants hold.
 - **Keep docs truthful.** If your change alters wire protocol, crate APIs, threading, performance invariants, or shipped vs planned status, update the matching file in `docs/` (and `README.md` / `AGENTS.md` if top-level facts changed) in the same PR.
+- **Follow the PR structure.** Before opening or updating a PR, read [docs/PR_GUIDE.md](docs/PR_GUIDE.md) and fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) with a Conventional PR title, accurate size/risk labels, and a concrete **Review Focus** section.
 - **Release rule.** `.github/workflows/release.yml` triggers on `v*` tags, requires the tag to match `[workspace.package].version` in `Cargo.toml`, runs `cargo test -p call-app --release` (not the full workspace — run `cargo test --workspace` locally before tagging), and publishes exact asset names `call-app-windows-x86_64.exe` + `.sha256`.
