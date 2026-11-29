@@ -38,16 +38,17 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 
 The app updates itself from this repo's [GitHub Releases](../../releases). A few seconds after launch, and then every 6 hours, it checks the latest release. If the release is newer, it downloads the update, checks it against the published SHA-256 and swaps it in. The new version runs the next time you start the app, or right away if you click **Restart now**. Automatic updates wait until a call ends before starting a download, and debug builds never check on their own.
 
-- Turn it off under **Settings → Updates → Install updates automatically**. **Check for updates** still works.
-- From a terminal: `call-app update` installs the latest release, and `call-app update --check` only reports it.
+- Choose **Stable** (default) or **Beta** under **Settings → Updates → Update channel**. Beta includes pre-releases (`vX.Y.Z-beta.1`, etc.) as well as newer stable releases.
+- Turn automatic installs off under **Settings → Updates → Install updates automatically**. **Check for updates** still works.
+- From a terminal: `call-app update` installs the latest release for your configured channel (`--channel stable|beta` overrides it for one run, and `--check` only reports it).
 - Builds check `GabPasco/call-app`. A fork can point elsewhere at build time: `$env:CALL_APP_UPDATE_REPO = "you/call-app"; cargo build --release`.
 
 ### Publishing a release
 
-1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0`) and commit.
-2. Tag and push: `git tag v0.2.0; git push origin v0.2.0`.
+1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0` for stable, or `0.3.0-beta.1` for a beta pre-release) and commit.
+2. Tag and push: `git tag v0.2.0; git push origin v0.2.0` (or `v0.3.0-beta.1`).
 
-The `release` workflow (`.github/workflows/release.yml`) triggers on `v*` tags, checks that the tag matches the version, runs `cargo test -p call-app --release`, builds, and publishes `call-app-windows-x86_64.exe` plus `call-app-windows-x86_64.exe.sha256`. The updater needs exactly those asset names and only installs stable semver (`vX.Y.Z`) releases (drafts, pre-releases, and `-beta` tags are ignored by the updater).
+The `release` workflow (`.github/workflows/release.yml`) triggers on `v*` tags, checks that the tag matches the version, runs `cargo test -p call-app --release`, builds, and publishes `call-app-windows-x86_64.exe` plus `call-app-windows-x86_64.exe.sha256`. Tags with a pre-release suffix (such as `-beta.1`) are automatically marked as GitHub pre-releases: only users on the **Beta** update channel receive them, while users on **Stable** only install stable semver (`vX.Y.Z`) releases (drafts are always ignored).
 
 ## Testing on one PC
 

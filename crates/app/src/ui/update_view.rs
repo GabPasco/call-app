@@ -4,6 +4,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 
 use super::widgets::{Icon, Kind};
 use super::{App, theme, widgets};
+use crate::config::UpdateChannel;
 use crate::update::{Status, current_version};
 
 impl App {
@@ -75,8 +76,55 @@ impl App {
 
     pub(super) fn update_settings(&mut self, ui: &mut egui::Ui) {
         let status = self.updater.status();
-        ui.label(RichText::new(format!("Version {}", current_version())).color(theme::TEXT));
-        ui.add_space(4.0);
+        let current = current_version();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Version {current}")).color(theme::TEXT));
+            if !current.pre.is_empty() {
+                widgets::pill(ui, theme::AMBER, "Beta");
+            }
+        });
+        ui.add_space(6.0);
+
+        let mut channel = self.shared.config().update_channel;
+        let prev_channel = channel;
+        let can_switch = !matches!(status, Status::Downloading { .. });
+        ui.horizontal(|ui| {
+            let label = ui.label(RichText::new("Update channel").color(theme::TEXT_WEAK));
+            ui.add_enabled_ui(can_switch, |ui| {
+                let combo = egui::ComboBox::from_id_salt("update_channel")
+                    .selected_text(channel.label())
+                    .show_ui(ui, |ui| {
+                        for c in UpdateChannel::ALL {
+                            ui.selectable_value(&mut channel, c, c.label());
+                        }
+                    });
+                let shown = channel.label();
+                combo.response.labelled_by(label.id).widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::ComboBox,
+                        can_switch,
+                        format!("Update channel: {shown}"),
+                    )
+                });
+            });
+        });
+        if channel != prev_channel {
+            self.shared.edit_config(|c| c.update_channel = channel);
+            self.update_dismissed = None;
+            self.updater.on_channel_changed();
+        }
+        let channel_hint = match channel {
+            UpdateChannel::Stable if !current.pre.is_empty() => {
+                "Stable releases only. You'll switch back to stable when a newer stable version ships."
+            }
+            UpdateChannel::Stable => "Only stable releases.",
+            UpdateChannel::Beta => {
+                "Includes pre-releases so you can test new changes before they go to stable."
+            }
+        };
+        widgets::hint(ui, channel_hint);
+        ui.add_space(8.0);
+
         let mut auto = self.shared.config().auto_update;
         if ui
             .checkbox(&mut auto, "Install updates automatically")

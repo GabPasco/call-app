@@ -59,6 +59,28 @@ impl ShareResolution {
 /// one the share runs at 60.
 pub const SHARE_FPS_CHOICES: [u32; 7] = [15, 30, 60, 90, 120, 144, 240];
 
+/// Which GitHub releases the updater installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Only stable releases (`v1.2.3`).
+    #[default]
+    Stable,
+    /// Stable releases and pre-releases (`v1.2.3-beta.1`, etc.).
+    Beta,
+}
+
+impl UpdateChannel {
+    pub const ALL: [UpdateChannel; 2] = [Self::Stable, Self::Beta];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -83,6 +105,8 @@ pub struct Config {
     pub reduce_motion: bool,
     /// Download and install new versions in the background.
     pub auto_update: bool,
+    /// Release channel used when checking for updates.
+    pub update_channel: UpdateChannel,
 }
 
 impl Default for Config {
@@ -102,6 +126,7 @@ impl Default for Config {
             share_volume: 1.0,
             reduce_motion: false,
             auto_update: true,
+            update_channel: UpdateChannel::default(),
         }
     }
 }
@@ -314,6 +339,7 @@ mod tests {
         let cfg = store.load();
         assert_eq!(cfg, Config::default());
         assert!(cfg.output_volume == 1.0 && cfg.share_fps == 30 && cfg.denoise);
+        assert_eq!(cfg.update_channel, UpdateChannel::Stable);
     }
 
     #[test]
@@ -326,11 +352,14 @@ mod tests {
             only_contacts_can_call: true,
             share_max_resolution: ShareResolution::P1440,
             share_fps: 15,
+            update_channel: UpdateChannel::Beta,
             ..Default::default()
         };
         cfg.set_secret_key(&[7u8; 32]);
         cfg.upsert_contact("Bob", "abc123");
         store.save(&cfg).unwrap();
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(raw.contains("update_channel = \"beta\""));
         let loaded = store.load();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.secret_key_bytes(), Some([7u8; 32]));

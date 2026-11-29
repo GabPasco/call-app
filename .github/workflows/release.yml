@@ -1,4 +1,6 @@
-# Push a tag like v0.2.0 to build call-app and publish a GitHub release.
+# Push a tag like v0.2.0 (stable) or v0.3.0-beta.1 (pre-release) to build
+# call-app and publish a GitHub release. Tags with a semver pre-release suffix
+# (e.g. `-beta.1`) are published as GitHub pre-releases for the Beta update channel.
 # Running copies of the app find it through the auto updater (crates/app/src/update.rs),
 # which looks for exactly these two asset names.
 name: release
@@ -50,4 +52,9 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME $env:ASSET "$env:ASSET.sha256" --title $env:GITHUB_REF_NAME --generate-notes
+        run: |
+          $releaseArgs = @($env:GITHUB_REF_NAME, $env:ASSET, "$env:ASSET.sha256", "--title", $env:GITHUB_REF_NAME, "--generate-notes")
+          if (($env:GITHUB_REF_NAME -split '\+', 2)[0] -match '-') {
+            $releaseArgs += "--prerelease"
+          }
+          gh release create @releaseArgs
