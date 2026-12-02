@@ -252,6 +252,14 @@ pub struct App {
     /// Where the full-screen controls were last drawn; hovering there keeps them up.
     fs_controls_rect: Option<egui::Rect>,
     show_stats: bool,
+    /// Since when the call has gone through a relay (`None` while direct or unknown).
+    relay_since: Option<Instant>,
+    /// Windows Firewall status for this exe, read once per relayed stretch.
+    firewall_check: Loader<crate::firewall::Status>,
+    /// The elevated "Allow in firewall" fix, while it runs and after.
+    firewall_fix: Loader<crate::firewall::FixOutcome>,
+    /// The firewall hint was closed; stays hidden until the app restarts.
+    firewall_dismissed: bool,
     remote_video: video::RemoteVideo,
     // Notices
     dismissed_notice: Option<Instant>,
@@ -319,6 +327,10 @@ impl App {
             contact_name_edit: None,
             fs_controls_rect: None,
             show_stats,
+            relay_since: None,
+            firewall_check: Loader::default(),
+            firewall_fix: Loader::default(),
+            firewall_dismissed: false,
             remote_video: video::RemoteVideo::new(render_state),
             dismissed_notice: None,
             notice_deadline: None,

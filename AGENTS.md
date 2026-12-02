@@ -29,7 +29,7 @@ When making design choices, build cleanly for today's scope while keeping crate 
 | `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, per-call QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset). |
 | `call-audio` | `crates/audio` | `cpal` mic/speaker I/O, `rubato` resampling to 48 kHz, `nnnoiseless` RNNoise, `opus` encode/decode, adaptive jitter buffer + PLC, WASAPI process loopback (`ShareAudioCapture`). |
 | `call-video` | `crates/video` | Screen/window capture (WGC), GPU pipeline (D3D11 Video Processor + Media Foundation NVENC/AMF/QSV + DXVA decode), CPU `openh264` fallback, `BitrateController`. |
-| `call-app` | `crates/app` | Desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader), call state machine (`call/`), persistent TOML config (`config.rs`), low-overhead JSONL call diagnostic logging (`call_log.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`). |
+| `call-app` | `crates/app` | Desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader), call state machine (`call/`), persistent TOML config (`config.rs`), low-overhead JSONL call diagnostic logging (`call_log.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`), Windows Firewall check + elevated fix for relayed calls (`firewall.rs`). |
 
 ## Documentation map (read only what your task needs)
 
