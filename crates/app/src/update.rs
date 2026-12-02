@@ -128,7 +128,8 @@ pub fn init() {
         .ok();
 }
 
-fn exe_path() -> Result<PathBuf> {
+/// The exe's install path (stable across updates, which swap the file in place).
+pub fn exe_path() -> Result<PathBuf> {
     match EXE_PATH.get() {
         Some(p) => Ok(p.clone()),
         None => std::env::current_exe().context("finding the app's location"),

@@ -8,6 +8,7 @@ mod call;
 mod call_log;
 mod cli;
 mod config;
+mod firewall;
 mod ui;
 mod update;
 
@@ -86,10 +87,20 @@ enum Cmd {
         #[arg(long, value_enum)]
         channel: Option<UpdateChannel>,
     },
+    /// Internal: run elevated by the app to allow its inbound UDP in Windows Firewall.
+    #[command(hide = true)]
+    FirewallAllow,
 }
 
 fn main() {
     let args = Args::parse();
+    if matches!(args.command, Some(Cmd::FirewallAllow)) {
+        // The elevated copy does only this, then exits: no logging, updater, or GUI.
+        let result = std::env::current_exe()
+            .context("finding the app's location")
+            .and_then(|exe| firewall::allow(&exe));
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     if args.command.is_some() {
         attach_console();
     }
@@ -168,7 +179,9 @@ fn run(args: Args) -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Logs { .. } | Cmd::Update { .. }) => unreachable!("handled above"),
+        Some(Cmd::Logs { .. } | Cmd::Update { .. } | Cmd::FirewallAllow) => {
+            unreachable!("handled above")
+        }
         None => {
             let ctx_slot: Arc<std::sync::OnceLock<eframe::egui::Context>> = Arc::default();
             let repaint = {
@@ -289,3 +302,14 @@ fn attach_console() {
 
 #[cfg(not(windows))]
 fn attach_console() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_firewall_command_parses() {
+        let args = Args::try_parse_from(["call-app", firewall::ALLOW_COMMAND]).unwrap();
+        assert!(matches!(args.command, Some(Cmd::FirewallAllow)));
+    }
+}

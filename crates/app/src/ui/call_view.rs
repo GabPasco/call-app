@@ -13,6 +13,7 @@ use super::widgets::{Icon, Kind, ROUND_SLOT, RoundBtn};
 use super::{App, CallSettingsTab, keys, shortcut_text, theme, widgets};
 use crate::call::logic::{format_duration, short_id};
 use crate::call::{CallInfo, Command, NoticeKind, Phase, UiState};
+use crate::firewall::{FixOutcome, Status as FwStatus};
 use crate::config::{
     SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_label,
 };
@@ -83,6 +84,55 @@ fn path_label(path: PathKind) -> Option<(&'static str, egui::Color32)> {
         PathKind::Direct => Some(("Direct", theme::GREEN_TEXT)),
         PathKind::Relay => Some(("Relay", theme::AMBER)),
         PathKind::Unknown => None,
+    }
+}
+
+/// How long a call stays relayed before the firewall hint can show. Calls start on
+/// the relay and usually go direct within a few seconds.
+const FIREWALL_HINT_AFTER: Duration = Duration::from_secs(20);
+
+/// What the in-call firewall hint shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FirewallHint {
+    None,
+    /// Offer the fix; `blocked` when a firewall rule blocks the app outright.
+    Offer { blocked: bool },
+    /// The elevated fix is running (the admin prompt may be up).
+    Fixing,
+    /// The fix worked but the call is still relayed: the cause is elsewhere.
+    AllowedStillRelay,
+    /// A rule the fix couldn't remove (e.g. group policy) still blocks the app.
+    StillBlocked,
+    /// The fix failed; offer to retry.
+    Failed(String),
+}
+
+/// `relayed_long` is false while direct, dismissed, or relayed only briefly.
+fn firewall_hint(
+    relayed_long: bool,
+    check: Option<&Result<FwStatus, String>>,
+    fixing: bool,
+    fix: Option<&Result<FixOutcome, String>>,
+) -> FirewallHint {
+    if !relayed_long {
+        return FirewallHint::None;
+    }
+    if fixing {
+        return FirewallHint::Fixing;
+    }
+    match fix {
+        Some(Ok(FixOutcome::Done(FwStatus::Blocked))) => return FirewallHint::StillBlocked,
+        Some(Ok(FixOutcome::Done(_))) => return FirewallHint::AllowedStillRelay,
+        Some(Err(e)) => return FirewallHint::Failed(e.clone()),
+        // Declined the admin prompt: keep offering.
+        Some(Ok(FixOutcome::Cancelled)) | None => {}
+    }
+    match check {
+        Some(Ok(FwStatus::Blocked)) => FirewallHint::Offer { blocked: true },
+        Some(Ok(FwStatus::NoRule)) => FirewallHint::Offer { blocked: false },
+        // Allowed, firewall off, not Windows, still checking, or unreadable: the
+        // firewall isn't the problem we can fix.
+        _ => FirewallHint::None,
     }
 }
 
@@ -297,6 +347,7 @@ impl App {
             return;
         };
         let reconnecting = matches!(state.phase, Phase::Reconnecting { .. });
+        self.track_relay(&ctx, &info);
         self.update_remote_texture(&ctx, &info);
         let fullscreen = fullscreen && self.remote_video.texture().is_some();
 
@@ -730,6 +781,125 @@ impl App {
             });
             ui.add_space(8.0);
         }
+        self.firewall_banner(ui);
+    }
+
+    /// Follows how long the call has been relayed and, after a while, reads the
+    /// firewall rules in the background (once per relayed stretch).
+    fn track_relay(&mut self, ctx: &egui::Context, info: &CallInfo) {
+        self.firewall_check.poll();
+        self.firewall_fix.poll();
+        if info.stats.path != PathKind::Relay {
+            self.relay_since = None;
+            return;
+        }
+        if self.relay_since.is_none() {
+            self.relay_since = Some(Instant::now());
+            // A new relayed stretch: the rules may have changed since the last check.
+            if !self.firewall_check.loading {
+                self.firewall_check.value = None;
+            }
+            if !self.firewall_fix.loading {
+                self.firewall_fix.value = None;
+            }
+        }
+        if self.relayed_long() && self.firewall_check.value.is_none() && !self.firewall_dismissed {
+            self.firewall_check.start(ctx, || {
+                let exe = crate::update::exe_path().map_err(|e| format!("{e:#}"))?;
+                crate::firewall::status(&exe).map_err(|e| format!("{e:#}"))
+            });
+        }
+    }
+
+    fn relayed_long(&self) -> bool {
+        self.relay_since
+            .is_some_and(|t| t.elapsed() >= FIREWALL_HINT_AFTER)
+    }
+
+    fn firewall_banner(&mut self, ui: &mut egui::Ui) {
+        let hint = firewall_hint(
+            self.relayed_long() && !self.firewall_dismissed,
+            self.firewall_check.value.as_ref(),
+            self.firewall_fix.loading,
+            self.firewall_fix.value.as_ref(),
+        );
+        let (title, detail, action) = match &hint {
+            FirewallHint::None => return,
+            FirewallHint::Offer { blocked: true } => (
+                "Windows Firewall is blocking call-app",
+                "So this call goes through a slower relay server. Allowing it needs \
+                 administrator approval."
+                    .to_string(),
+                Some("Allow in firewall"),
+            ),
+            FirewallHint::Offer { blocked: false } => (
+                "This call is going through a relay server",
+                "That limits screen-share quality. Allowing call-app in Windows Firewall \
+                 can help a direct connection form (needs administrator approval)."
+                    .to_string(),
+                Some("Allow in firewall"),
+            ),
+            FirewallHint::Fixing => (
+                "Updating Windows Firewall…",
+                "Approve the administrator prompt to continue.".to_string(),
+                None,
+            ),
+            FirewallHint::AllowedStillRelay => (
+                "call-app is allowed in Windows Firewall",
+                "If the call stays on the relay, the other person's network or firewall is \
+                 the likely cause."
+                    .to_string(),
+                None,
+            ),
+            FirewallHint::StillBlocked => (
+                "A firewall rule still blocks call-app",
+                "It may be set by your organization or another security app.".to_string(),
+                None,
+            ),
+            FirewallHint::Failed(e) => (
+                "Couldn't update Windows Firewall",
+                e.clone(),
+                Some("Try again"),
+            ),
+        };
+        let ctx = ui.ctx().clone();
+        widgets::banner(ui, theme::AMBER.linear_multiply(0.22), |ui| {
+            ui.horizontal(|ui| {
+                if hint == FirewallHint::Fixing {
+                    widgets::spinner(ui, 16.0, theme::AMBER);
+                } else {
+                    widgets::icon(ui, Icon::Warning, 18.0, theme::AMBER);
+                }
+                let buttons_w = if action.is_some() { 190.0 } else { 44.0 };
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - buttons_w).max(160.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(title).strong().color(theme::TEXT)).wrap(),
+                    );
+                    widgets::hint(ui, &detail);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if hint != FirewallHint::Fixing
+                        && widgets::icon_btn(ui, Kind::Ghost, Icon::Close, "Dismiss").clicked()
+                    {
+                        self.firewall_dismissed = true;
+                    }
+                    if let Some(label) = action
+                        && widgets::btn(ui, Kind::Primary, None, label)
+                            .on_hover_text("Adds an inbound UDP rule for this app only")
+                            .clicked()
+                    {
+                        self.firewall_fix.value = None;
+                        self.firewall_fix.start(&ctx, || {
+                            let exe = crate::update::exe_path().map_err(|e| format!("{e:#}"))?;
+                            crate::firewall::request_allow(&exe).map_err(|e| format!("{e:#}"))
+                        });
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
     }
 
     fn remote_view(&mut self, ui: &mut egui::Ui, info: &CallInfo, fullscreen: bool) {
@@ -1917,6 +2087,52 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firewall_hint_states() {
+        let blocked = Ok(FwStatus::Blocked);
+        let no_rule = Ok(FwStatus::NoRule);
+        let allowed = Ok(FwStatus::Allowed);
+        // Direct, dismissed, or only briefly relayed: nothing.
+        assert_eq!(firewall_hint(false, Some(&blocked), false, None), FirewallHint::None);
+        // Still checking, or the firewall isn't the cause.
+        assert_eq!(firewall_hint(true, None, false, None), FirewallHint::None);
+        assert_eq!(firewall_hint(true, Some(&allowed), false, None), FirewallHint::None);
+        let unreadable = Err("COM error".to_string());
+        assert_eq!(firewall_hint(true, Some(&unreadable), false, None), FirewallHint::None);
+        assert_eq!(
+            firewall_hint(true, Some(&blocked), false, None),
+            FirewallHint::Offer { blocked: true }
+        );
+        assert_eq!(
+            firewall_hint(true, Some(&no_rule), false, None),
+            FirewallHint::Offer { blocked: false }
+        );
+        // While fixing, then after each outcome.
+        assert_eq!(firewall_hint(true, Some(&blocked), true, None), FirewallHint::Fixing);
+        let cancelled = Ok(FixOutcome::Cancelled);
+        assert_eq!(
+            firewall_hint(true, Some(&blocked), false, Some(&cancelled)),
+            FirewallHint::Offer { blocked: true }
+        );
+        let done = Ok(FixOutcome::Done(FwStatus::Allowed));
+        assert_eq!(
+            firewall_hint(true, Some(&blocked), false, Some(&done)),
+            FirewallHint::AllowedStillRelay
+        );
+        let still = Ok(FixOutcome::Done(FwStatus::Blocked));
+        assert_eq!(
+            firewall_hint(true, Some(&blocked), false, Some(&still)),
+            FirewallHint::StillBlocked
+        );
+        let failed = Err("netsh failed".to_string());
+        assert_eq!(
+            firewall_hint(true, Some(&blocked), false, Some(&failed)),
+            FirewallHint::Failed("netsh failed".into())
+        );
+        // Going direct hides everything, even a finished fix.
+        assert_eq!(firewall_hint(false, Some(&blocked), false, Some(&done)), FirewallHint::None);
+    }
 
     #[test]
     fn fit_keeps_aspect() {
