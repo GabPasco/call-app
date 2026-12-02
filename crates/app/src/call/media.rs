@@ -513,6 +513,7 @@ fn start_share(
     let src = &req.source;
     let codec = choose_share_codec(req.codec_pref, &call_video::encodable_codecs(), peer_decoders);
     let hardware = call_video::has_hardware_encoder();
+    let relayed = call.stats().path == call_net::PathKind::Relay;
     let (start_kbps, max_kbps) = share_bitrate_bounds(
         hardware,
         req.settings.max_width,
@@ -521,6 +522,7 @@ fn start_share(
         codec,
         req.settings.bitrate_kbps,
         req.max_bitrate_kbps,
+        relayed,
     );
     let settings = ShareSettings {
         codec,
@@ -581,6 +583,7 @@ fn start_share(
                     VideoCodec::H264,
                     req.settings.bitrate_kbps,
                     req.max_bitrate_kbps,
+                    relayed,
                 );
                 (
                     sw_max,
@@ -594,6 +597,11 @@ fn start_share(
                     ),
                 )
             };
+            // If the initial bitrate already puts the controller on a lower fps step
+            // (e.g. relay start or low manual cap), apply that pacing right away.
+            if bitrate.fps() != actual_fps {
+                sharer.set_fps(bitrate.fps());
+            }
             if let Some(log) = call_log {
                 let kind = match src.kind {
                     SourceKind::Monitor => "monitor",

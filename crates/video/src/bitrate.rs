@@ -7,9 +7,15 @@ pub(crate) const MIN_KBPS: u32 = 300;
 pub(crate) const MAX_KBPS: u32 = 6000;
 /// Multiplicative decrease on congestion.
 const DECREASE: f64 = 0.8;
-/// Additive-ish increase (+10%) after this many clean samples in a row.
+/// Cautious increase (+10%) after this many clean samples in a row.
 const INCREASE: f64 = 1.1;
 const CLEAN_SAMPLES_TO_INCREASE: u32 = 5;
+/// Faster ramp (+15% every 2 clean samples) used on high-ceiling hardware shares before
+/// congestion is observed (or after sustained recovery).
+const FAST_INCREASE: f64 = 1.15;
+const FAST_CLEAN_SAMPLES: u32 = 2;
+/// Consecutive cautious increases without congestion before re-enabling fast ramp.
+const CAUTIOUS_STREAK_TO_REENABLE_FAST: u32 = 3;
 /// Loss ratio above which a sample counts as congested.
 const LOSS_THRESHOLD: f64 = 0.02;
 /// RTT above `baseline * RTT_RISE` (and at least `RTT_MIN_RISE_MS` above it) is congestion.
@@ -17,6 +23,8 @@ const RTT_RISE: f64 = 1.5;
 const RTT_MIN_RISE_MS: f64 = 20.0;
 
 /// fps ladder thresholds (kbps), with hysteresis: drop below `*_DOWN`, climb back at `*_UP`.
+const TO_30_DOWN: u32 = 1800;
+const TO_FULL_UP: u32 = 2200;
 const TO_15_DOWN: u32 = 800;
 const TO_30_UP: u32 = 1000;
 const TO_10_DOWN: u32 = 400;
@@ -26,11 +34,13 @@ const TO_15_UP: u32 = 500;
 pub(crate) struct Controller {
     bitrate_kbps: u32,
     max_kbps: u32,
-    /// Clean samples needed before an increase, and the increase factor.
-    ramp: (u32, f64),
-    /// Index into the fps ladder: 0 = full fps, 1 = 15, 2 = 10.
+    /// Fast ramp is enabled on high-ceiling shares until congestion is hit, then
+    /// switches to cautious probing to avoid sawtoothing on constrained links (e.g. relay).
+    fast_ramp: bool,
+    cautious_increases: u32,
+    /// Index into the fps ladder: 0 = full fps, 1 = 30, 2 = 15, 3 = 10.
     level: usize,
-    ladder: [u32; 3],
+    ladder: [u32; 4],
     clean_samples: u32,
     /// Smoothed "uncongested" RTT in ms; `None` until the first valid sample.
     rtt_baseline: Option<f64>,
@@ -41,19 +51,19 @@ impl Controller {
         Self::with_max(initial, MAX_KBPS)
     }
 
-    /// Like `new`, but up to `max_kbps`. Above the default ceiling the controller also
-    /// ramps faster (+15% every 2 clean seconds), or reaching tens of Mbps would take
-    /// minutes.
+    /// Like `new`, but up to `max_kbps`. Above the default ceiling the controller ramps
+    /// faster (+15% every 2 clean seconds) until congestion is observed, then falls back
+    /// to cautious probing (+10% every 5 clean seconds).
     pub(crate) fn with_max(initial: ShareSettings, max_kbps: u32) -> Self {
         let full = initial.fps.max(1);
         let max_kbps = max_kbps.max(MIN_KBPS);
-        let ramp = if max_kbps > MAX_KBPS { (2, 1.15) } else { (CLEAN_SAMPLES_TO_INCREASE, INCREASE) };
         let mut c = Self {
             bitrate_kbps: initial.bitrate_kbps.clamp(MIN_KBPS, max_kbps),
             max_kbps,
-            ramp,
+            fast_ramp: max_kbps > MAX_KBPS,
+            cautious_increases: 0,
             level: 0,
-            ladder: [full, full.min(15), full.min(10)],
+            ladder: [full, full.min(30), full.min(15), full.min(10)],
             clean_samples: 0,
             rtt_baseline: None,
         };
@@ -74,12 +84,30 @@ impl Controller {
 
         if self.is_congested(&s) {
             self.clean_samples = 0;
+            self.fast_ramp = false;
+            self.cautious_increases = 0;
             self.bitrate_kbps = scale(self.bitrate_kbps, DECREASE, self.max_kbps);
+        } else if s.dropped_frames_delta > 0 {
+            // Mild frame dropping isn't enough to cut bitrate yet, but the link is near
+            // capacity: hold steady instead of ramping higher.
+            self.clean_samples = 0;
         } else {
             self.clean_samples += 1;
-            if self.clean_samples >= self.ramp.0 {
+            let (needed, factor) = if self.fast_ramp {
+                (FAST_CLEAN_SAMPLES, FAST_INCREASE)
+            } else {
+                (CLEAN_SAMPLES_TO_INCREASE, INCREASE)
+            };
+            if self.clean_samples >= needed {
                 self.clean_samples = 0;
-                self.bitrate_kbps = scale(self.bitrate_kbps, self.ramp.1, self.max_kbps);
+                self.bitrate_kbps = scale(self.bitrate_kbps, factor, self.max_kbps);
+                if !self.fast_ramp && self.max_kbps > MAX_KBPS {
+                    self.cautious_increases += 1;
+                    if self.cautious_increases >= CAUTIOUS_STREAK_TO_REENABLE_FAST {
+                        self.fast_ramp = true;
+                        self.cautious_increases = 0;
+                    }
+                }
             }
         }
         self.level = self.next_level();
@@ -108,11 +136,10 @@ impl Controller {
             }
         }
 
-        // The transport drops a frame when a newer one replaced it while it was late or
-        // the link was backlogged. A few of those happen on a healthy link (around
-        // keyframes, short spikes); only a large share (more than half the frames of
-        // the last second) means the link can't keep up.
-        let dropping = s.dropped_frames_delta > u64::from(self.fps()) / 2;
+        // More than ~10% of frames dropped in a second (at least > 2 frames) means the
+        // link can't keep up at this bitrate.
+        let drop_limit = (u64::from(self.fps()) / 10).max(2);
+        let dropping = s.dropped_frames_delta > drop_limit;
 
         loss || rtt_rising || dropping
     }
@@ -121,12 +148,18 @@ impl Controller {
     fn next_level(&self) -> usize {
         let br = self.bitrate_kbps;
         match self.level {
-            0 if br < TO_10_DOWN => 2,
-            0 if br < TO_15_DOWN => 1,
-            1 if br < TO_10_DOWN => 2,
-            1 if br >= TO_30_UP => 0,
-            2 if br >= TO_30_UP => 0,
-            2 if br >= TO_15_UP => 1,
+            0 if br < TO_10_DOWN => 3,
+            0 if br < TO_15_DOWN => 2,
+            0 if br < TO_30_DOWN => 1,
+            1 if br < TO_10_DOWN => 3,
+            1 if br < TO_15_DOWN => 2,
+            1 if br >= TO_FULL_UP => 0,
+            2 if br < TO_10_DOWN => 3,
+            2 if br >= TO_FULL_UP => 0,
+            2 if br >= TO_30_UP => 1,
+            3 if br >= TO_FULL_UP => 0,
+            3 if br >= TO_30_UP => 1,
+            3 if br >= TO_15_UP => 2,
             l => l,
         }
     }
@@ -194,15 +227,62 @@ mod tests {
     #[test]
     fn backs_off_on_dropped_frames_and_rtt_rise() {
         let mut c = ctl();
-        // A few dropped frames are normal and are ignored...
-        assert_eq!(c.update(LinkSample { dropped_frames_delta: 15, ..clean() }), None);
-        // ...but more than half the frame rate is congestion.
-        assert_eq!(c.update(LinkSample { dropped_frames_delta: 16, ..clean() }), Some((2000, 30)));
+        // A few dropped frames (<= 10% of 30 fps = 3) hold steady without backing off
+        // or counting toward a clean ramp-up...
+        for _ in 0..10 {
+            assert_eq!(c.update(LinkSample { dropped_frames_delta: 3, ..clean() }), None);
+        }
+        // ...but more than 10% (> 3 at 30 fps) is congestion.
+        assert_eq!(c.update(LinkSample { dropped_frames_delta: 4, ..clean() }), Some((2000, 30)));
 
         let mut c = ctl();
         assert_eq!(c.update(clean()), None); // baseline 40 ms
         assert_eq!(c.update(LinkSample { rtt_ms: 55, ..clean() }), None); // +37%: fine
         assert_eq!(c.update(LinkSample { rtt_ms: 120, ..clean() }), Some((2000, 30)));
+    }
+
+    #[test]
+    fn congestion_switches_high_ceiling_to_cautious_ramp_then_recovers() {
+        let mut c = Controller::with_max(
+            ShareSettings { bitrate_kbps: 2_000, fps: 60, ..Default::default() },
+            12_000,
+        );
+        // Hit congestion: drops to 1600 kbps / 30 fps and leaves fast ramp.
+        assert_eq!(c.update(lossy()), Some((1600, 30)));
+        // Needs 5 clean seconds (not 2) for the next +10% increase.
+        for _ in 0..4 {
+            assert_eq!(c.update(clean()), None);
+        }
+        assert_eq!(c.update(clean()), Some((1760, 30)));
+        // After 2 more cautious increases (3 total = 15 clean seconds), fast ramp resumes.
+        for _ in 0..10 {
+            c.update(clean());
+        }
+        let after_cautious = c.bitrate_kbps();
+        assert_eq!(c.update(clean()), None);
+        let ramped = c.update(clean()).expect("fast ramp should resume after 2 clean samples");
+        assert!(ramped.0 > after_cautious);
+    }
+
+    #[test]
+    fn sixty_fps_steps_through_30_fps_before_15_fps() {
+        let mut c = Controller::with_max(
+            ShareSettings { bitrate_kbps: 2_500, fps: 60, ..Default::default() },
+            12_000,
+        );
+        assert_eq!(c.fps(), 60);
+        // 2500 -> 2000 (stays 60) -> 1600 (drops to 30, not straight to 15).
+        assert_eq!(c.update(lossy()), Some((2000, 60)));
+        assert_eq!(c.update(lossy()), Some((1600, 30)));
+        // Stays at 30 fps in hysteresis band 1800..2200, returns to 60 at >= 2200.
+        let mut ups = vec![];
+        while c.bitrate_kbps() < 2300 {
+            if let Some(change) = c.update(clean()) {
+                ups.push(change);
+            }
+        }
+        assert!(ups.iter().any(|&(b, f)| (1800..2200).contains(&b) && f == 30), "{ups:?}");
+        assert!(ups.iter().any(|&(b, f)| b >= 2200 && f == 60), "{ups:?}");
     }
 
     #[test]
