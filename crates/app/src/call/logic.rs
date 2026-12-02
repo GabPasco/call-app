@@ -9,6 +9,9 @@ use crate::config::{SHARE_MAX_BITRATE_KBPS, SHARE_MIN_BITRATE_KBPS};
 
 /// Hardware shares start no higher than this and ramp up on a clean link.
 pub const HARDWARE_START_KBPS: u32 = 10_000;
+/// Shares starting on a relayed path begin conservatively to avoid saturating the
+/// relay's buffers on frame 0; the controller can still ramp up to `max_kbps`.
+pub const RELAY_START_KBPS: u32 = 1_500;
 /// Software shares use this default ceiling unless capped lower.
 pub const SOFTWARE_MAX_KBPS: u32 = 6_000;
 
@@ -195,7 +198,9 @@ pub fn choose_share_codec(
 }
 
 /// Compute `(start_kbps, max_kbps)` for a screen share given hardware availability,
-/// target dimensions/fps, codec, default base bitrate, and optional manual ceiling.
+/// target dimensions/fps, codec, default base bitrate, optional manual ceiling, and
+/// whether the call is currently on a relayed path.
+#[allow(clippy::too_many_arguments)]
 pub fn share_bitrate_bounds(
     hardware: bool,
     width: u32,
@@ -204,8 +209,9 @@ pub fn share_bitrate_bounds(
     codec: VideoCodec,
     base_kbps: u32,
     cap_kbps: Option<u32>,
+    relayed: bool,
 ) -> (u32, u32) {
-    if hardware {
+    let (start, max) = if hardware {
         let want = call_video::suggested_bitrate_kbps(width, height, fps, codec);
         match cap_kbps {
             Some(cap) => {
@@ -230,7 +236,13 @@ pub fn share_bitrate_bounds(
             }
             None => (base_kbps, SOFTWARE_MAX_KBPS),
         }
-    }
+    };
+    let start = if relayed {
+        start.min(RELAY_START_KBPS).min(max)
+    } else {
+        start
+    };
+    (start, max)
 }
 
 /// What an active screen share should do when the user changes share settings.
@@ -465,21 +477,63 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_bounds_respect_manual_cap() {
+    fn bitrate_bounds_respect_manual_cap_and_relay() {
         // Hardware auto vs capped.
-        let (start, max) = share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, None);
+        let (start, max) =
+            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, None, false);
         assert!(start >= 2500 && (8_000..=SHARE_MAX_BITRATE_KBPS).contains(&max));
-        let (start_cap, max_cap) =
-            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, Some(4_000));
+        let (start_cap, max_cap) = share_bitrate_bounds(
+            true,
+            1920,
+            1080,
+            60,
+            VideoCodec::Hevc,
+            2500,
+            Some(4_000),
+            false,
+        );
         assert_eq!(max_cap, 4_000);
         assert!(start_cap <= 4_000);
+        // Relayed path starts conservatively while keeping the full ceiling for ramp-up/direct upgrade.
+        let (relay_start, relay_max) =
+            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, None, true);
+        assert_eq!(relay_start, RELAY_START_KBPS);
+        assert_eq!(relay_max, max);
+        // Relayed path still respects a lower manual cap.
+        let (relay_low_start, relay_low_max) = share_bitrate_bounds(
+            true,
+            1920,
+            1080,
+            60,
+            VideoCodec::Hevc,
+            2500,
+            Some(1_000),
+            true,
+        );
+        assert_eq!((relay_low_start, relay_low_max), (1_000, 1_000));
         // Software cap below 6 Mbps.
-        let (sw_start, sw_max) =
-            share_bitrate_bounds(false, 1920, 1080, 30, VideoCodec::H264, 2500, Some(1_500));
+        let (sw_start, sw_max) = share_bitrate_bounds(
+            false,
+            1920,
+            1080,
+            30,
+            VideoCodec::H264,
+            2500,
+            Some(1_500),
+            false,
+        );
         assert_eq!((sw_start, sw_max), (1_500, 1_500));
         // Software cap above 6 Mbps clamps to software max.
-        let (_, sw_high) =
-            share_bitrate_bounds(false, 1920, 1080, 30, VideoCodec::H264, 2500, Some(25_000));
+        let (_, sw_high) = share_bitrate_bounds(
+            false,
+            1920,
+            1080,
+            30,
+            VideoCodec::H264,
+            2500,
+            Some(25_000),
+            false,
+        );
         assert_eq!(sw_high, SOFTWARE_MAX_KBPS);
     }
 

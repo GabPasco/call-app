@@ -43,6 +43,28 @@ use super::vp::nv12_texture;
 const POOL: usize = 6;
 /// Inputs submitted but not yet encoded, at most. Below `POOL`.
 const MAX_IN_FLIGHT: u32 = POOL as u32 - 2;
+/// Minimum VBV/CPB buffer size in bytes so low-bitrate keyframes still have room.
+const MIN_VBV_BYTES: u32 = 16 * 1024;
+/// Upper bound for the fps-scaled CBR target sent to a hardware MFT (100 Mbps).
+/// Keeps extreme `nominal_fps / fps` ratios within hardware MFT limits and `u32`.
+const MAX_ENCODER_BITRATE_BPS: u32 = 100_000_000;
+
+/// VBV/CPB buffer size in bytes for `bitrate_bps`: ~250 ms of the target link rate.
+/// `CODECAPI_AVEncCommonBufferSize` is in bytes for H.264/HEVC/AV1 Media Foundation MFTs.
+fn vbv_buffer_bytes(bitrate_bps: u32) -> u32 {
+    (bitrate_bps / 32).max(MIN_VBV_BYTES)
+}
+
+/// CBR target in bits/s to pass to an MFT whose media type advertises `nominal_fps`
+/// when frames are actually submitted at `fps`. Supports full ladder ratios (e.g.
+/// `240 fps → 30 fps` = `8×` or `→ 10 fps` = `24×`) without overflowing `u32`.
+fn scaled_mean_bitrate_bps(bitrate_kbps: u32, nominal_fps: u32, fps: u32) -> u32 {
+    let link_bits = u64::from(bitrate_kbps.max(100)) * 1000;
+    let nominal = u64::from(nominal_fps.max(1));
+    let actual = u64::from(fps.clamp(1, nominal_fps.max(1)));
+    let scaled = (link_bits.saturating_mul(nominal) + actual / 2) / actual;
+    scaled.min(u64::from(MAX_ENCODER_BITRATE_BPS)) as u32
+}
 
 /// One encoded access unit.
 pub(crate) struct Encoded {
@@ -73,8 +95,12 @@ pub(crate) struct HwEncoder {
     pub(crate) codec: VideoCodec,
     pub(crate) name: String,
     nominal_fps: u32,
-    /// What was last given to the encoder's rate control, in bits/s.
+    /// What was last accepted by the encoder's rate control, in bits/s.
     applied_bitrate: u32,
+    /// What was last accepted by `CODECAPI_AVEncCommonBufferSize`, in bytes.
+    applied_vbv_bytes: u32,
+    /// False if the MFT rejects dynamic `CODECAPI_AVEncCommonBufferSize` updates while streaming.
+    vbv_dynamic: bool,
 }
 
 impl HwEncoder {
@@ -126,7 +152,8 @@ impl HwEncoder {
         name: String,
     ) -> Result<Self> {
         let fps = fps.max(1);
-        let bitrate = bitrate_kbps.max(100) * 1000;
+        let bitrate = bitrate_kbps.max(100).saturating_mul(1000);
+        let vbv_bytes = vbv_buffer_bytes(bitrate);
         // SAFETY: COM calls on objects we own, with valid arguments throughout.
         unsafe {
             let transform: IMFTransform = activate.ActivateObject().context("activate MFT")?;
@@ -156,8 +183,8 @@ impl HwEncoder {
                 set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true), "low-latency mode");
                 set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32), "CBR");
                 set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate), "mean bitrate");
-                // A two-frame VBV: keyframes can't burst far above the link rate.
-                set(&CODECAPI_AVEncCommonBufferSize, VARIANT::from(bitrate / fps * 2), "buffer size");
+                // ~250 ms VBV in bytes: keeps keyframes from bursting far above the link rate.
+                set(&CODECAPI_AVEncCommonBufferSize, VARIANT::from(vbv_bytes), "buffer size");
                 set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32), "B-frame count");
                 // Keyframes only when the receiver asks (loss recovery).
                 set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps * 3600), "GOP size");
@@ -205,6 +232,8 @@ impl HwEncoder {
                 name,
                 nominal_fps: fps,
                 applied_bitrate: bitrate,
+                applied_vbv_bytes: vbv_bytes,
+                vbv_dynamic: true,
             })
         }
     }
@@ -315,21 +344,43 @@ impl HwEncoder {
     }
 
     /// The encoder's rate control assumes `nominal_fps` pictures per second; at fewer
-    /// it would undershoot, so scale the target up to keep the bits per second.
+    /// it would undershoot, so scale the target up to keep the bits per second. The VBV
+    /// buffer tracks the unscaled link bitrate so lowering fps doesn't inflate burst size.
     fn apply_bitrate(&mut self, bitrate_kbps: u32, fps: u32) {
-        let scale = f64::from(self.nominal_fps) / f64::from(fps.clamp(1, self.nominal_fps));
-        let bits = (f64::from(bitrate_kbps.max(100)) * 1000.0 * scale.min(4.0)) as u32;
-        // Ignore changes under 3% (they don't matter and each one costs a call).
-        if bits.abs_diff(self.applied_bitrate) * 33 < self.applied_bitrate {
+        let link_bits = bitrate_kbps.max(100).saturating_mul(1000);
+        let bits = scaled_mean_bitrate_bps(bitrate_kbps, self.nominal_fps, fps);
+        let vbv_bytes = vbv_buffer_bytes(link_bits);
+        // Ignore tiny changes (they don't matter and each one costs a COM call).
+        let update_bitrate =
+            u64::from(bits.abs_diff(self.applied_bitrate)) * 33 >= u64::from(self.applied_bitrate);
+        let update_vbv = self.vbv_dynamic
+            && u64::from(vbv_bytes.abs_diff(self.applied_vbv_bytes)) * 10
+                >= u64::from(self.applied_vbv_bytes);
+        if !update_bitrate && !update_vbv {
             return;
         }
-        if let Some(api) = &self.codec_api {
-            // SAFETY: plain COM call.
-            if let Err(e) = unsafe { api.0.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bits)) } {
-                tracing::debug!("encoder bitrate change failed: {e}");
+        let Some(api) = &self.codec_api else {
+            return;
+        };
+        if update_bitrate {
+            // SAFETY: plain COM call on the live MFT's ICodecAPI.
+            match unsafe { api.0.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bits)) } {
+                Ok(()) => self.applied_bitrate = bits,
+                Err(e) => tracing::debug!("encoder bitrate change failed: {e}"),
             }
         }
-        self.applied_bitrate = bits;
+        if update_vbv {
+            // SAFETY: plain COM call on the live MFT's ICodecAPI.
+            match unsafe { api.0.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes)) } {
+                Ok(()) => self.applied_vbv_bytes = vbv_bytes,
+                Err(e) => {
+                    tracing::debug!("encoder dynamic VBV update unsupported/failed, disabling: {e}");
+                    // Avoid repeating a rejected COM call every frame; leave `applied_vbv_bytes`
+                    // at the last value actually accepted by the encoder.
+                    self.vbv_dynamic = false;
+                }
+            }
+        }
     }
 }
 
@@ -457,6 +508,26 @@ fn nal_types(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vbv_scales_with_link_bitrate_in_bytes() {
+        assert_eq!(vbv_buffer_bytes(300_000), MIN_VBV_BYTES);
+        assert_eq!(vbv_buffer_bytes(800_000), 25_000);
+        assert_eq!(vbv_buffer_bytes(1_500_000), 46_875);
+        assert_eq!(vbv_buffer_bytes(8_000_000), 250_000);
+    }
+
+    #[test]
+    fn bitrate_compensation_handles_240fps_to_relay_30fps_and_caps_safely() {
+        // 240 fps nominal paced at 30 fps on a 1500 kbps relay needs 8× nominal CBR (12 Mbps).
+        assert_eq!(scaled_mean_bitrate_bps(1_500, 240, 30), 12_000_000);
+        // 240 fps → 10 fps at 350 kbps = 24× → 8.4 Mbps.
+        assert_eq!(scaled_mean_bitrate_bps(350, 240, 10), 8_400_000);
+        // 60 fps → 30 fps at 1200 kbps = 2× → 2.4 Mbps.
+        assert_eq!(scaled_mean_bitrate_bps(1_200, 60, 30), 2_400_000);
+        // Extreme input saturates cleanly at MAX_ENCODER_BITRATE_BPS without overflow.
+        assert_eq!(scaled_mean_bitrate_bps(50_000, 240, 1), MAX_ENCODER_BITRATE_BPS);
+    }
 
     #[test]
     fn sequence_headers() {

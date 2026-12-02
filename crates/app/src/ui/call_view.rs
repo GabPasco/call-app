@@ -65,13 +65,26 @@ fn connection_pill(ui: &mut egui::Ui, info: &CallInfo, reconnecting: bool) {
         Quality::Unknown => (theme::TEXT_WEAK, "Measuring connection"),
     };
     let ping_text = ping.map(|p| format!(" · {p} ms")).unwrap_or_default();
+    let path_text = path_label(s.path).map(|(l, _)| format!(" · {l}")).unwrap_or_default();
     let path = match s.path {
         PathKind::Direct => "Direct peer-to-peer connection.",
-        PathKind::Relay => "Going through a relay server. Still end-to-end encrypted, but slower.",
+        PathKind::Relay => {
+            "Going through a relay server. Still end-to-end encrypted, but slower and \
+             with limited bandwidth."
+        }
         PathKind::Unknown => "Finding the best path…",
     };
-    widgets::pill(ui, color, &format!("{word}{ping_text}"))
+    widgets::pill(ui, color, &format!("{word}{ping_text}{path_text}"))
         .on_hover_text(format!("{path}\nPacket loss: {:.1} %", s.loss_pct));
+}
+
+/// Short connection-path label and its color; `None` while the path is still unknown.
+fn path_label(path: PathKind) -> Option<(&'static str, egui::Color32)> {
+    match path {
+        PathKind::Direct => Some(("Direct", theme::GREEN_TEXT)),
+        PathKind::Relay => Some(("Relay", theme::AMBER)),
+        PathKind::Unknown => None,
+    }
 }
 
 /// How long a call stays relayed before the firewall hint can show. Calls start on
@@ -2004,17 +2017,16 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
                 );
             });
             ui.add_space(4.0);
-            let path = match s.path {
-                PathKind::Direct => "direct",
-                PathKind::Relay => "relayed",
-                PathKind::Unknown => "unknown",
+            let (path, path_color) = match s.path {
+                PathKind::Direct => ("Direct (P2P)", theme::GREEN_TEXT),
+                PathKind::Relay => ("Relay server", theme::AMBER),
+                PathKind::Unknown => ("Detecting…", theme::TEXT_WEAK),
             };
             let ping = s
                 .ping_ms
                 .map(|p| format!("{p} ms"))
                 .unwrap_or_else(|| "–".into());
             let rows: Vec<(&str, String)> = vec![
-                ("Path", path.into()),
                 ("RTT (QUIC / ping)", format!("{} ms / {ping}", s.rtt_ms)),
                 ("Packet loss", format!("{:.1} %", s.loss_pct)),
                 (
@@ -2055,6 +2067,11 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
                         .num_columns(2)
                         .spacing([10.0, 3.0])
                         .show(ui, |ui| {
+                            ui.label(RichText::new("Path").size(12.0).color(theme::TEXT_WEAK));
+                            ui.label(
+                                RichText::new(path).size(12.0).monospace().strong().color(path_color),
+                            );
+                            ui.end_row();
                             for (k, v) in rows {
                                 ui.label(RichText::new(k).size(12.0).color(theme::TEXT_WEAK));
                                 ui.label(
