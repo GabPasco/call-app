@@ -56,7 +56,7 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
   - Queued batch coalescing: if multiple frames queue before dispatch, keep only the newest frame (plus the newest keyframe if the newest frame isn't one).
   - In-flight stream reset (`VIDEO_RESET_CODE = 0x10`): if an earlier non-keyframe stream is still unacknowledged when a newer frame arrives, reset it when either:
     1. it has been in flight longer than `RTT + 50 ms` (`SUPERSEDE_SLACK`), OR
-    2. unacknowledged video bytes exceed the congestion window (link is backlogged).
+    2. unacknowledged delta-frame bytes exceed `max(2 × cwnd, 64 KiB)` *and* the frame has been in flight for at least `clamp(RTT, 30 ms, 150 ms)` (shedding oldest deltas first until back within budget, so transient BBRv3 ProbeRTT `cwnd` dips or an in-flight keyframe don't starve the link).
   - Keyframes are allowed to finish unless superseded by a newer keyframe.
   - *Why not reset immediately on next frame?* At 60–240 fps, every frame is still in flight when the next frame arrives whenever RTT > 4–17 ms; resetting prematurely would destroy the decode chain.
 - **Gap recovery (receiver, `crates/video/src/decoder.rs`):**
@@ -70,9 +70,9 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
 Polled ~1× per second using `LinkSample { rtt_ms, lost_delta, sent_delta, dropped_frames_delta }`:
 
 - **Audio budget first:** When sharing audio, video bitrate is reduced by `SHARE_AUDIO_KBPS` (~148 kbps), clamped to at least half the target.
-- **Software path:** Starts at `2500 kbps`, clamped `300–6000 kbps`. On congestion (`loss > 2%`, `RTT > 1.5× baseline` and `> 20 ms` above baseline, or `dropped_frames > fps / 2`), multiply bitrate by `0.8`. After `5` clean seconds, raise by `+10%`.
-- **Hardware GPU path:** Starts from `suggested_bitrate_kbps(w, h, fps, codec)` (~`0.05` bpp AV1, `0.06` HEVC, `0.08` H.264, capped at 10 Mbps start), ramps up faster (`+15%` every `2` clean seconds), ceiling up to `1.5×` suggested (max `50 Mbps`).
-- **FPS before resolution:** Under severe congestion, step down FPS (`→ 15` below `800 kbps`, `→ 10` below `400 kbps`; recover with hysteresis at `≥ 500` / `≥ 1000 kbps`) before sacrificing resolution.
+- **Software path:** Starts at `2500 kbps` (`1500 kbps` on a relayed path), clamped `300–6000 kbps`. On congestion (`loss > 2%`, `RTT > 1.5× baseline` and `> 20 ms` above baseline, or `dropped_frames > max(fps / 10, 2)`), multiply bitrate by `0.8`. Any non-zero frame drop holds the bitrate steady instead of ramping. After `5` clean seconds, raise by `+10%`.
+- **Hardware GPU path:** Starts from `suggested_bitrate_kbps(w, h, fps, codec)` (~`0.05` bpp AV1, `0.06` HEVC, `0.08` H.264, capped at `10 Mbps` direct / `1500 kbps` on a relayed path), ramps up faster (`+15%` every `2` clean seconds) until congestion is observed, then probes cautiously (`+10%` every `5` clean seconds, re-enabling fast ramp after `3` consecutive clean increases), ceiling up to `1.5×` suggested (max `50 Mbps`).
+- **FPS before resolution:** Under congestion, step down FPS (`→ 30` below `1800 kbps`, `→ 15` below `800 kbps`, `→ 10` below `400 kbps`; recover with hysteresis at `≥ 500` / `≥ 1000` / `≥ 2200 kbps`) before sacrificing resolution.
 
 ## Rules for Changing the Protocol
 

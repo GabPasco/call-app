@@ -168,6 +168,51 @@ fn gpu_downscale() {
 }
 
 #[test]
+fn gpu_dynamic_bitrate_and_fps_drop() {
+    let Ok(dev) = Device::new() else {
+        eprintln!("no D3D11 device: skipping");
+        return;
+    };
+    let mut enc = match HwEncoder::open(&dev, VideoCodec::H264, W, H, 60, 6000) {
+        Ok(e) if e.codec == VideoCodec::H264 => e,
+        Ok(_) | Err(_) => {
+            eprintln!("no hardware H.264 encoder: skipping");
+            return;
+        }
+    };
+    let out: Arc<Mutex<Vec<Encoded>>> = Arc::default();
+    let sink = out.clone();
+    enc.start(Box::new(move |e| sink.lock().unwrap().push(e)), Box::new(|| {})).unwrap();
+    let mut conv = Converter::new(&dev, W, H).unwrap();
+
+    // 15 frames at 6000 kbps / 60 fps, then 30 frames dropped to 800 kbps / 30 fps
+    // with a forced mid-stream keyframe to exercise dynamic bitrate + VBV tightening.
+    let total = 45usize;
+    let mut ts_ms = 0u64;
+    for t in 0..total {
+        let tex = bgra_texture(&dev, W, H, &gradient(W, H, t as u32 * 5));
+        conv.convert(&tex, W, H).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || enc.ready()), "encoder stalled at frame {t}");
+        enc.load(conv.output());
+        let (kbps, fps, kf) = if t < 15 { (6000, 60, t == 0) } else { (800, 30, t == 15) };
+        enc.encode(ts_ms, kf, kbps, fps).unwrap();
+        ts_ms += if t < 15 { 16 } else { 33 };
+    }
+    assert!(wait_until(Duration::from_secs(3), || out.lock().unwrap().len() >= total));
+    assert!(!enc.failed());
+    drop(enc);
+
+    let frames = std::mem::take(&mut *out.lock().unwrap());
+    assert!(frames[0].keyframe);
+    assert!(frames[15].keyframe, "forced mid-stream keyframe must be emitted");
+    // Bitrate after the drop (last 20 frames @ 30 fps) should stay well below the initial 6 Mbps.
+    let low_bytes: usize = frames[25..].iter().map(|f| f.data.len()).sum();
+    let low_kbps = low_bytes as f64 * 8.0 / (20.0 / 30.0) / 1000.0;
+    eprintln!("dynamic drop measured bitrate: {low_kbps:.0} kbps (target 800 kbps)");
+    assert!(low_kbps < 2500.0, "expected bitrate to drop well below 6000 kbps, got {low_kbps:.0} kbps");
+}
+
+#[test]
 fn mf_cpu_h264_roundtrip() {
     if !super::decoder::available(VideoCodec::H264) {
         eprintln!("no Media Foundation H.264 decoder: skipping");

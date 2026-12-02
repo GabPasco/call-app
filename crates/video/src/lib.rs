@@ -445,14 +445,15 @@ pub struct LinkSample {
 }
 
 /// Simple AIMD bitrate/fps controller (see `docs/PROTOCOL.md`):
-/// start at 2500 kbps / 30 fps; on loss, rising RTT or heavy frame dropping
+/// start at 2500 kbps / 30 fps; on loss, rising RTT or frame dropping
 /// multiply the bitrate by 0.8; after 5 clean seconds raise it 10%; clamp 300–6000 kbps.
-/// Reduce fps (30 → 15 → 10) when the bitrate is low, before resolution.
+/// Reduce fps (full → 30 → 15 → 10) when the bitrate is low, before resolution.
 ///
 /// Congestion = loss ratio > 2%, RTT > 1.5× (and > 20 ms above) a smoothed
-/// baseline, or more dropped frames per sample than half the current fps
-/// (feed one sample per second). fps drops to 15 below 800 kbps and to 10
-/// below 400 kbps; it climbs back to 15 at ≥ 500 and to full fps at ≥ 1000.
+/// baseline, or dropped frames > max(10% of current fps, 2) per sample
+/// (feed one sample per second); any non-zero drop holds the bitrate steady.
+/// fps drops to 30 below 1800 kbps (returns at ≥ 2200), to 15 below 800 kbps
+/// (returns at ≥ 1000), and to 10 below 400 kbps (returns at ≥ 500).
 pub struct BitrateController {
     inner: bitrate::Controller,
 }
@@ -463,7 +464,9 @@ impl BitrateController {
     }
 
     /// Like [`new`](Self::new) with a different ceiling. Ceilings above 6 Mbps (for
-    /// hardware encoders) also ramp up faster: +15% every 2 clean seconds.
+    /// hardware encoders) ramp up faster (+15% every 2 clean seconds) until congestion
+    /// is observed, then probe cautiously (+10% every 5 clean seconds) to avoid
+    /// sawtoothing on constrained links.
     pub fn with_max_kbps(initial: ShareSettings, max_kbps: u32) -> Self {
         Self { inner: bitrate::Controller::with_max(initial, max_kbps) }
     }

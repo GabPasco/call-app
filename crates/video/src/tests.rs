@@ -381,6 +381,10 @@ fn pipeline_ids_keyframes_scaling() {
     p.request_keyframe();
     sink.push_bgra(&gradient(W, H, 9), W, H, W as usize * 4);
     got.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    // Stop before opening the decoder so slow concurrent MF init can't trigger an
+    // `IDLE_REPEAT` frame before we check the stats below.
+    p.stop();
+    p.stop(); // idempotent
 
     let ids: Vec<u32> = got.iter().map(|f| f.frame_id).collect();
     assert_eq!(ids, [0, 1, 2, 3, 4, 5]);
@@ -400,8 +404,6 @@ fn pipeline_ids_keyframes_scaling() {
     assert_eq!(stats.encoded_frames, 6);
     assert_eq!(stats.keyframes, 2);
     assert_eq!(stats.captured_frames, 6);
-    p.stop();
-    p.stop(); // idempotent
 }
 
 #[test]
