@@ -5,7 +5,7 @@ Performance-first peer-to-peer voice calls and GPU-accelerated screen sharing, w
 - **Direct P2P** over QUIC (BBRv3) using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
 - **Voice**: Opus at 48 kHz (20 ms datagrams), adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
-- **Screen share**: a monitor or a single window up to 4K / 240 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11)
+- **Screen share**: a monitor or a single window up to 4K / 60 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11)
 - **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
 
 See [docs/VISION.md](docs/VISION.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the vision and design (and [AGENTS.md](AGENTS.md) if you are a coding agent working on this repo).

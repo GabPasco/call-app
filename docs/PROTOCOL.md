@@ -8,7 +8,8 @@ Source of truth: `crates/proto/src/lib.rs` and `crates/net/src/`.
 - **ALPN:** `b"call-app/1"` (`call_proto::ALPN`).
 - **Protocol Version:** `3` (`call_proto::PROTOCOL_VERSION`). Exchanged in `Control::Hello`; peers with mismatched versions decline the call.
 - **NAT traversal:** Direct UDP hole punching with automatic fallback to `iroh` relays (public n0 relays by default). Relays only see encrypted QUIC packets.
-- **Congestion control:** **BBRv3** (`noq_proto::congestion::Bbr3Config`) instead of Cubic. BBR paces at measured bottleneck bandwidth and keeps router queues short, avoiding bufferbloat spikes during high-bitrate (20–50 Mbps) screen shares.
+- **Congestion control:** **BBRv3** (`noq_proto::congestion::Bbr3Config`) instead of Cubic. BBR paces at measured bottleneck bandwidth and keeps router queues short, avoiding bufferbloat spikes during screen shares.
+- **Hard send cap: `1.5 Mbps` per call** (`call_net::MAX_SEND_KBPS = 1500`), sized for the public iroh relays. `crates/net/src/rate_cap.rs` wraps BBRv3 and clamps the pacing rate it reports to `187 500 B/s`; the QUIC pacer follows that rate, so the connection never sends faster than the cap on average (bursts stay within the pacer's ~10 ms budget) at any RTT, including keyframe bursts, encoder overshoot and retransmissions. It counts QUIC packet bytes (UDP payload). The app budgets its media below it (see *Bandwidth budget* below), so the pacer is a safety net rather than the thing that decides what gets dropped. `Node::bind_local` (tests only) is left uncapped.
 - **Idle timeout:** `10 s` (`call_net::IDLE_TIMEOUT`).
 - **Connection target:** Either an `EndpointTicket` (NodeId + relay + direct addresses) or a bare `EndpointId` (saved contacts resolved via iroh discovery).
 
@@ -38,7 +39,7 @@ Never retransmitted. Voice enables Opus in-band FEC (recovered when the next pac
 
 - **Wire layout:** `[kind: u8][seq: u16 BE][timestamp: u32 BE][opus bytes…]`
   - `kind = 0x01` (`AudioStream::Voice`): Microphone, 48 kHz mono Opus, 20 ms frames (`960` samples), ~32 kbps.
-  - `kind = 0x02` (`AudioStream::Share`): Screen-share audio, 48 kHz stereo Opus (music mode), 20 ms frames, ~128 kbps (`SHARE_AUDIO_KBPS = 148` including packet overhead).
+  - `kind = 0x02` (`AudioStream::Share`): Screen-share audio, 48 kHz stereo Opus (music mode), 20 ms frames, ~96 kbps (`SHARE_AUDIO_KBPS = 116` including packet overhead).
 - Voice and Share each have independent `seq` and `timestamp` spaces and independent jitter buffers on the receiver.
 - **Silence continuity:** WASAPI loopback emits nothing during silence, so `ShareAudioCapture` pads silence as tiny Opus frames to keep the stream continuous.
 - Oversized datagrams (exceeding `conn.max_datagram_size()`) or send failures are dropped immediately; `send_audio` / `send_share_audio` never block.
@@ -58,7 +59,7 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
     1. it has been in flight longer than `RTT + 50 ms` (`SUPERSEDE_SLACK`), OR
     2. unacknowledged delta-frame bytes exceed `max(2 × cwnd, 64 KiB)` *and* the frame has been in flight for at least `clamp(RTT, 30 ms, 150 ms)` (shedding oldest deltas first until back within budget, so transient BBRv3 ProbeRTT `cwnd` dips or an in-flight keyframe don't starve the link).
   - Keyframes are allowed to finish unless superseded by a newer keyframe.
-  - *Why not reset immediately on next frame?* At 60–240 fps, every frame is still in flight when the next frame arrives whenever RTT > 4–17 ms; resetting prematurely would destroy the decode chain.
+  - *Why not reset immediately on next frame?* At 30–60 fps, every frame is still in flight when the next frame arrives whenever RTT > 4–17 ms; resetting prematurely would destroy the decode chain.
 - **Gap recovery (receiver, `crates/video/src/decoder.rs`):**
   - Drops frames at or before the last decoded `frame_id`; newer keyframes decode immediately (preserving a same-codec decoder when in order, resetting reference state on discontinuity/recovery, and recreating the decoder when the codec changes).
   - Resets receiver generation on `ScreenShareStarted` (`VideoReceiver::reset`) so queued frames from an older share are discarded cleanly.
@@ -69,10 +70,12 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
 
 Polled ~1× per second using `LinkSample { rtt_ms, lost_delta, sent_delta, dropped_frames_delta }`:
 
-- **Audio budget first:** When sharing audio, video bitrate is reduced by `SHARE_AUDIO_KBPS` (~148 kbps), clamped to at least half the target.
-- **Software path:** Starts at `2500 kbps` (`1500 kbps` on a relayed path), clamped `300–6000 kbps`. On congestion (`loss > 2%`, `RTT > 1.5× baseline` and `> 20 ms` above baseline, or `dropped_frames > max(fps / 10, 2)`), multiply bitrate by `0.8`. Any non-zero frame drop holds the bitrate steady instead of ramping. After `5` clean seconds, raise by `+10%`.
-- **Hardware GPU path:** Starts from `suggested_bitrate_kbps(w, h, fps, codec)` (~`0.05` bpp AV1, `0.06` HEVC, `0.08` H.264, capped at `10 Mbps` direct / `1500 kbps` on a relayed path), ramps up faster (`+15%` every `2` clean seconds) until congestion is observed, then probes cautiously (`+10%` every `5` clean seconds, re-enabling fast ramp after `3` consecutive clean increases), ceiling up to `1.5×` suggested (max `50 Mbps`).
-- **FPS before resolution:** Under congestion, step down FPS (`→ 30` below `1800 kbps`, `→ 15` below `800 kbps`, `→ 10` below `400 kbps`; recover with hysteresis at `≥ 500` / `≥ 1000` / `≥ 2200 kbps`) before sacrificing resolution.
+- **Bandwidth budget (`1.5 Mbps` total, `crates/app/src/config.rs`):** voice `VOICE_KBPS = 52` (32 kbps Opus + packet overhead) + screen share (video and its sound) up to `SHARE_MAX_BITRATE_KBPS = 1300` + ~8% QUIC packet overhead ≈ `1.45 Mbps`, under the transport cap. A compile-time assert keeps the share ceiling, voice and overhead within `MAX_SEND_KBPS`.
+- **Audio budget first:** When sharing audio, video bitrate is reduced by `SHARE_AUDIO_KBPS` (~116 kbps), clamped to at least half the target; at the top of the budget video gets ~1184 kbps.
+- **Ceiling (`share_bitrate_bounds`):** a manual cap (`500 kbps` / `750 kbps` / `1 Mbps` / `1.3 Mbps`) is clamped to `300–1300 kbps`. *Auto* uses `1.5× suggested_bitrate_kbps(w, h, fps, codec)` (~`0.05` bpp AV1, `0.06` HEVC, `0.08` H.264; software always H.264) clamped to `800–1300 kbps`, so small, slow shares don't spend bandwidth they can't use.
+- **Start:** at the ceiling on a direct path; at `min(ceiling, 1000 kbps)` on a relayed path so frame 0 doesn't fill the relay's buffers, then ramp.
+- **AIMD:** On congestion (`loss > 2%`, `RTT > 1.5× baseline` and `> 20 ms` above baseline, or `dropped_frames > max(fps / 10, 2)`), multiply bitrate by `0.8`. Any non-zero frame drop holds the bitrate steady instead of ramping. After `5` clean seconds, raise by `+10%`, never below `300 kbps` or above the ceiling. (Ceilings above `6 Mbps` would ramp faster, `+15%` every `2` clean seconds until congestion; no share ceiling reaches that under the cap.)
+- **FPS before resolution:** Shares run at up to `60 fps` (`HARDWARE_MAX_FPS`; the software fallback also tops out at 60). Under congestion, step down FPS (`→ 30` below `800 kbps`, `→ 15` below `450 kbps`, `→ 10` below `330 kbps`; recover with hysteresis at `≥ 380` / `≥ 550` / `≥ 1000 kbps`) before sacrificing resolution. The full rate runs from `1 Mbps`, so a `60 fps` share holds 60 at the top of the budget.
 
 ## Rules for Changing the Protocol
 

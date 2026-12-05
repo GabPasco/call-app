@@ -6,8 +6,10 @@ use opus::{Application, Bitrate, Channels};
 
 /// Target bitrate for voice.
 pub const BITRATE: i32 = 32_000;
-/// Target bitrate for shared (stereo) audio: music and game sound stay clean at this rate.
-pub const SHARE_BITRATE: i32 = 128_000;
+/// Target bitrate for shared (stereo) audio. Opus is close to transparent for music
+/// and game sound at 96 kbps stereo, and the 32 kbps saved over 128 kbps goes to the
+/// video under the call's bandwidth cap.
+pub const SHARE_BITRATE: i32 = 96_000;
 /// Loss rate the encoder plans its in-band FEC for.
 pub const EXPECTED_LOSS_PERC: i32 = 10;
 /// Largest Opus packet we produce (libopus recommends 4000 bytes).

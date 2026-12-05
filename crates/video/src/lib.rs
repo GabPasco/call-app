@@ -5,7 +5,7 @@
 //! * **GPU** (Windows, the default): Windows.Graphics.Capture into GPU textures → D3D11
 //!   video processor (scale + BGRA→NV12) → hardware encoder (NVENC/AMF/Quick Sync)
 //!   in AV1, HEVC or H.264. The CPU never touches pixels, so a game running
-//!   alongside keeps its CPU, and 120+ fps at tens of Mbps is cheap.
+//!   alongside keeps its CPU, and 4K at 60 fps is cheap.
 //! * **CPU** fallback (no hardware encoder, e.g. in a VM): capture with readback →
 //!   scale → BGRA→I420 → openh264 (H.264), up to 60 fps.
 //!
@@ -92,13 +92,15 @@ pub struct ShareSettings {
 
 impl Default for ShareSettings {
     fn default() -> Self {
-        Self { max_width: 1920, max_height: 1080, fps: 30, bitrate_kbps: 2500, codec: VideoCodec::H264 }
+        Self { max_width: 1920, max_height: 1080, fps: 30, bitrate_kbps: 1000, codec: VideoCodec::H264 }
     }
 }
 
 /// Highest frame rate a share can run at with a hardware encoder (the software
-/// fallback is capped at [`SOFTWARE_MAX_FPS`]).
-pub const HARDWARE_MAX_FPS: u32 = 240;
+/// fallback is capped at [`SOFTWARE_MAX_FPS`]). Shares are budgeted at about 1.3 Mbps
+/// (the call is capped at 1.5 Mbps for the relays), where more than 60 frames a second
+/// would only starve each frame of bits.
+pub const HARDWARE_MAX_FPS: u32 = 60;
 
 /// Highest frame rate of the software (openh264) fallback.
 pub const SOFTWARE_MAX_FPS: u32 = sharer::CPU_MAX_FPS;
@@ -445,15 +447,16 @@ pub struct LinkSample {
 }
 
 /// Simple AIMD bitrate/fps controller (see `docs/PROTOCOL.md`):
-/// start at 2500 kbps / 30 fps; on loss, rising RTT or frame dropping
-/// multiply the bitrate by 0.8; after 5 clean seconds raise it 10%; clamp 300–6000 kbps.
+/// start at 1000 kbps / 30 fps by default; on loss, rising RTT or frame dropping
+/// multiply the bitrate by 0.8; after 5 clean seconds raise it 10%; clamp 300–1300 kbps
+/// by default (the share's slice of the call's 1.5 Mbps cap).
 /// Reduce fps (full → 30 → 15 → 10) when the bitrate is low, before resolution.
 ///
 /// Congestion = loss ratio > 2%, RTT > 1.5× (and > 20 ms above) a smoothed
 /// baseline, or dropped frames > max(10% of current fps, 2) per sample
 /// (feed one sample per second); any non-zero drop holds the bitrate steady.
-/// fps drops to 30 below 1800 kbps (returns at ≥ 2200), to 15 below 800 kbps
-/// (returns at ≥ 1000), and to 10 below 400 kbps (returns at ≥ 500).
+/// fps drops to 30 below 800 kbps (returns at ≥ 1000), to 15 below 450 kbps
+/// (returns at ≥ 550), and to 10 below 330 kbps (returns at ≥ 380).
 pub struct BitrateController {
     inner: bitrate::Controller,
 }
@@ -463,8 +466,8 @@ impl BitrateController {
         Self { inner: bitrate::Controller::new(initial) }
     }
 
-    /// Like [`new`](Self::new) with a different ceiling. Ceilings above 6 Mbps (for
-    /// hardware encoders) ramp up faster (+15% every 2 clean seconds) until congestion
+    /// Like [`new`](Self::new) with a different ceiling. Ceilings above 6 Mbps
+    /// ramp up faster (+15% every 2 clean seconds) until congestion
     /// is observed, then probe cautiously (+10% every 5 clean seconds) to avoid
     /// sawtoothing on constrained links.
     pub fn with_max_kbps(initial: ShareSettings, max_kbps: u32) -> Self {

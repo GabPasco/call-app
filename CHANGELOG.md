@@ -2,6 +2,14 @@
 
 All notable changes to `call-app` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Calls are capped at 1.5 Mbps** so they keep working over the bandwidth-limited iroh relays. The QUIC connection's BBRv3 pacing rate is clamped to `call_net::MAX_SEND_KBPS = 1500`, so nothing a call sends (voice, shared audio, video, retransmissions) can exceed it, at any RTT.
+- **Screen sharing is budgeted under the cap:** a share (video and its sound) gets up to 1.3 Mbps next to voice. It starts at that ceiling on a direct path (1 Mbps on a relay), and the frame-rate ladder is retuned so 60 fps holds from 1 Mbps, stepping to 30 / 15 / 10 fps as the link degrades. Manual bitrate choices are now Auto, 500 kbps, 750 kbps, 1 Mbps and 1.3 Mbps.
+- **Frame rates above 60 fps were removed** (90 / 120 / 144 / 240). 4K / 60 fps is the highest share setting. Saved settings above the new limits are clamped on load.
+- Shared audio is encoded at 96 kbps stereo Opus (was 128 kbps), leaving more of the budget for video.
+
 ## [v0.3.0] - 2026-11-29
 
 ### Breaking / Protocol

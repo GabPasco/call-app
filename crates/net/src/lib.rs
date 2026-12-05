@@ -13,6 +13,7 @@
 //! immediately writes the 4-byte [`CONTROL_PREAMBLE`] so the acceptor's `accept_bi`
 //! returns; after that both directions carry length-prefixed [`Control`] messages.
 
+mod rate_cap;
 mod tasks;
 
 use std::str::FromStr;
@@ -40,6 +41,12 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for [`Node::ticket`] waiting on address discovery.
 pub const TICKET_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard ceiling on what one call sends, in kbps of QUIC packets (voice, shared audio,
+/// video, control and retransmissions together). Sized for the public relays, which
+/// carry about 1.5 Mbps. The app budgets its media below this (see `call-app`); the
+/// transport enforces it by capping BBRv3's pacing rate, so even a keyframe burst or
+/// an encoder overshoot cannot exceed it.
+pub const MAX_SEND_KBPS: u32 = 1_500;
 
 /// Capacity of the incoming audio channel (packets). About 1.3 s of 20 ms frames.
 const AUDIO_CHANNEL_CAP: usize = 64;
@@ -121,15 +128,19 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// QUIC settings for a call.
 ///
 /// Congestion control is BBRv3 instead of the default Cubic. Cubic grows its window until
-/// packets are lost, so it fills router buffers first: with a 20-50 Mbps screen share that
-/// adds tens of milliseconds of queueing delay before it backs off, and the loss it causes
-/// lands on video frames. BBR paces at the measured bottleneck bandwidth and keeps queues
-/// short, which is what interactive video needs.
+/// packets are lost, so it fills router buffers first: that adds queueing delay before it
+/// backs off, and the loss it causes lands on video frames. BBR paces at the measured
+/// bottleneck bandwidth and keeps queues short, which is what interactive video needs.
+/// Its pacing rate is capped at [`MAX_SEND_KBPS`], so a call never sends more than that.
 fn call_transport_config() -> iroh::endpoint::QuicTransportConfig {
+    call_transport_config_with_cap(MAX_SEND_KBPS)
+}
+
+fn call_transport_config_with_cap(max_kbps: u32) -> iroh::endpoint::QuicTransportConfig {
     let idle = iroh::endpoint::IdleTimeout::try_from(IDLE_TIMEOUT).expect("10 s fits in a VarInt");
     iroh::endpoint::QuicTransportConfig::builder()
         .max_idle_timeout(Some(idle))
-        .congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .congestion_controller_factory(Arc::new(rate_cap::CappedBbr3Config::new(max_kbps)))
         .build()
 }
 
@@ -159,8 +170,22 @@ impl Node {
     /// Like [`Node::bind`] but fully offline: no relays, no address lookup, bound to
     /// `127.0.0.1` only. Peers must dial it with a [`Node::ticket`] (which then holds
     /// the loopback address). Meant for tests and local experiments.
+    ///
+    /// Unlike [`Node::bind`], the send rate is not capped at [`MAX_SEND_KBPS`], so local
+    /// tests can move large frames quickly.
     pub async fn bind_local(secret_key: Option<[u8; 32]>) -> Result<Node> {
-        let endpoint = Endpoint::builder(presets::Minimal)
+        Self::bind_local_with(secret_key, None).await
+    }
+
+    async fn bind_local_with(
+        secret_key: Option<[u8; 32]>,
+        transport: Option<iroh::endpoint::QuicTransportConfig>,
+    ) -> Result<Node> {
+        let mut builder = Endpoint::builder(presets::Minimal);
+        if let Some(transport) = transport {
+            builder = builder.transport_config(transport);
+        }
+        let endpoint = builder
             .alpns(vec![call_proto::ALPN.to_vec()])
             .secret_key(make_key(secret_key))
             .clear_ip_transports()
@@ -564,5 +589,70 @@ impl Call {
         self.inner.shared.closing.load(Ordering::SeqCst)
             || self.inner.shared.closed.load(Ordering::SeqCst)
             || self.inner.conn.close_reason().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(id: u32, len: usize) -> EncodedFrame {
+        EncodedFrame {
+            frame_id: id,
+            timestamp_ms: id * 16,
+            keyframe: id == 0,
+            codec: Default::default(),
+            data: vec![id as u8; len],
+        }
+    }
+
+    /// A call that tries to send ~25 Mbps of video plus voice is held to the cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn send_rate_is_capped() {
+        const CAP_KBPS: u32 = 1_500;
+        let host = Node::bind_local_with(None, Some(call_transport_config_with_cap(CAP_KBPS)))
+            .await
+            .unwrap();
+        let guest = Node::bind_local_with(None, Some(call_transport_config_with_cap(CAP_KBPS)))
+            .await
+            .unwrap();
+        let ticket = host.ticket().await.unwrap();
+        let accept = tokio::spawn({
+            let host = host.clone();
+            async move { host.accept().await }
+        });
+        let call = guest.dial(&ticket).await.unwrap();
+        let peer = accept.await.unwrap().unwrap().unwrap();
+        let rx = peer.video_rx();
+        let voice_rx = peer.audio_rx();
+
+        // 60 fps of 50 KB frames (~24 Mbps) plus a voice packet per frame, for 3 s;
+        // measure the last 2 s so the handshake and BBR startup are out of the way.
+        let mut start = None;
+        let mut voice = 0;
+        for i in 0..180u32 {
+            if i == 60 {
+                start = Some((std::time::Instant::now(), call.stats().sent_bytes));
+            }
+            call.send_video(frame(i, 50_000));
+            call.send_audio(&AudioPacket { seq: i as u16, timestamp: i * 960, data: vec![1; 80] });
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            voice += voice_rx.try_iter().count();
+        }
+        let (t0, b0) = start.unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let kbps = (call.stats().sent_bytes - b0) as f64 * 8.0 / 1000.0 / secs;
+        // UDP payload is counted; allow a little for UDP-level accounting and timer slack.
+        assert!(kbps <= f64::from(CAP_KBPS) * 1.1, "sent {kbps:.0} kbps over {secs:.2} s");
+        // The link is still used, not starved.
+        assert!(kbps >= f64::from(CAP_KBPS) * 0.5, "only sent {kbps:.0} kbps");
+        eprintln!("capped at {CAP_KBPS} kbps: sent {kbps:.0} kbps over {secs:.2} s");
+        // Voice keeps flowing under the cap (datagrams go out ahead of video) and
+        // frames still arrive.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        voice += voice_rx.try_iter().count();
+        assert!(voice >= 170, "only {voice} of 180 voice packets arrived");
+        assert!(rx.try_iter().count() > 0, "no video frames arrived");
+        call.close("done");
     }
 }

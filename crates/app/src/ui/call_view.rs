@@ -2199,7 +2199,7 @@ mod tests {
     fn picker_draft_only_commits_when_applied() {
         let mut cfg = crate::config::Config::default();
         let mut draft = super::super::PickerDraft::from_config(&cfg);
-        draft.fps = 120;
+        draft.fps = 60;
         draft.resolution = ShareResolution::P1440;
         draft.audio = !cfg.share_audio;
         // Cancelling drops the draft without modifying config.
@@ -2207,7 +2207,7 @@ mod tests {
         assert_eq!(cfg.share_max_resolution, ShareResolution::P1080);
         // Confirming applies the draft to config.
         draft.apply_to(&mut cfg);
-        assert_eq!(cfg.share_fps, 120);
+        assert_eq!(cfg.share_fps, 60);
         assert_eq!(cfg.share_max_resolution, ShareResolution::P1440);
         assert_eq!(cfg.share_audio, draft.audio);
     }

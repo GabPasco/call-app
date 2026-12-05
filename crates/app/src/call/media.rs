@@ -520,7 +520,6 @@ fn start_share(
         req.settings.max_height,
         req.settings.fps,
         codec,
-        req.settings.bitrate_kbps,
         req.max_bitrate_kbps,
         relayed,
     );
@@ -581,7 +580,6 @@ fn start_share(
                     req.settings.max_height,
                     actual_fps,
                     VideoCodec::H264,
-                    req.settings.bitrate_kbps,
                     req.max_bitrate_kbps,
                     relayed,
                 );

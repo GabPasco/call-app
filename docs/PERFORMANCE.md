@@ -18,7 +18,7 @@ Treat the rules below as hard engineering constraints.
    - Only read/write lock-free `ringbuf` queues, update atomics (`Ordering::Relaxed`), and unpark `audio-worker`.
 2. **Fixed internal format:**
    - Resample all devices to **48 kHz** on `audio-worker` via `rubato` (avoids 44.1 vs 48 kHz distortion).
-   - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 128 kbps Opus music mode.
+   - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 96 kbps Opus music mode.
 3. **Bounded queues & latency drain:**
    - Capture backlog capped (`MAX_CAPTURE_BACKLOG = 10` frames); excess captured audio is dropped instead of adding permanent delay.
    - Incoming packet queue bounded (`INCOMING_QUEUE = 256`).
@@ -27,6 +27,7 @@ Treat the rules below as hard engineering constraints.
 4. **Voice priority:**
    - Audio travels over unreliable QUIC datagrams independent of video streams.
    - Shared audio bitrate (`SHARE_AUDIO_KBPS`) is subtracted from video's target budget, never from voice.
+   - Under the call's `1.5 Mbps` send cap, QUIC packs datagrams ahead of stream data, so voice still goes out first when the pacer is the bottleneck.
 
 ## 3. GPU Video Hot-Path Rules (`crates/video/src/win/`, `crates/app/src/ui/video.rs`)
 
@@ -37,7 +38,7 @@ Windows.Graphics.Capture (free-threaded frame pool, BGRA D3D11 texture)
   → D3D11 Video Processor (dedicated GPU video engine — NOT the 3D queue!)
       scales, letterboxes, converts BGRA → NV12 (limited-range BT.601)
   → Async Media Foundation Hardware MFT (NVENC / AMF / Quick Sync)
-      low-latency, CBR, 0 B-frames, IDR on demand, AV1 / HEVC / H.264, up to 240 fps
+      low-latency, CBR, 0 B-frames, IDR on demand, AV1 / HEVC / H.264, up to 4K / 60 fps
 ```
 
 Critical invariants:
@@ -58,7 +59,8 @@ Critical invariants:
 
 ## 4. Network & Build Performance Rules
 
-- **QUIC BBRv3:** Keep `Bbr3Config` enabled on `call_net`'s transport config. Do not revert to Cubic (Cubic fills router buffers and causes latency spikes on high-bitrate shares).
+- **QUIC BBRv3:** Keep `Bbr3Config` enabled on `call_net`'s transport config. Do not revert to Cubic (Cubic fills router buffers and causes latency spikes on screen shares).
+- **`1.5 Mbps` send cap:** Every call is capped at `call_net::MAX_SEND_KBPS` by clamping BBRv3's pacing rate (`crates/net/src/rate_cap.rs`). Keep media budgets (`VOICE_KBPS` + `SHARE_MAX_BITRATE_KBPS` + ~8% overhead) under it so encoders, not the pacer, decide what is dropped; a compile-time assert in `crates/app/src/config.rs` enforces this.
 - **Keep `noq-proto` version aligned with `iroh`** in `crates/net/Cargo.toml` so `ControllerFactory` matches.
 - **Dev profile optimization (`Cargo.toml`):** `[profile.dev.package."*"]`, `call-video`, and `call-audio` MUST remain `opt-level = 3`. Without this, software scaling/codecs take hundreds of milliseconds per frame in debug builds.
 - **Release LTO:** `[profile.release]` uses `lto = "thin"` for fast binaries without slow full-LTO compile times.

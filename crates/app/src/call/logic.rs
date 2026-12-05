@@ -7,13 +7,13 @@ use call_video::{LinkSample, VideoCodec};
 
 use crate::config::{SHARE_MAX_BITRATE_KBPS, SHARE_MIN_BITRATE_KBPS};
 
-/// Hardware shares start no higher than this and ramp up on a clean link.
-pub const HARDWARE_START_KBPS: u32 = 10_000;
-/// Shares starting on a relayed path begin conservatively to avoid saturating the
-/// relay's buffers on frame 0; the controller can still ramp up to `max_kbps`.
-pub const RELAY_START_KBPS: u32 = 1_500;
-/// Software shares use this default ceiling unless capped lower.
-pub const SOFTWARE_MAX_KBPS: u32 = 6_000;
+/// Shares starting on a relayed path begin below the ceiling so frame 0 doesn't fill
+/// the relay's buffers; the controller then ramps up to `max_kbps`. On a direct path
+/// a share starts at its ceiling: at most [`SHARE_MAX_BITRATE_KBPS`], which any direct
+/// link carries.
+pub const RELAY_START_KBPS: u32 = 1_000;
+/// The automatic ceiling never goes below this, even for small, slow shares.
+pub const AUTO_MIN_MAX_KBPS: u32 = 800;
 
 /// How long a fresh incoming connection has to send its `Hello`.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -197,51 +197,30 @@ pub fn choose_share_codec(
     VideoCodec::best_common(ours, theirs)
 }
 
-/// Compute `(start_kbps, max_kbps)` for a screen share given hardware availability,
-/// target dimensions/fps, codec, default base bitrate, optional manual ceiling, and
-/// whether the call is currently on a relayed path.
-#[allow(clippy::too_many_arguments)]
+/// Compute `(start_kbps, max_kbps)` for a screen share (video and its sound together)
+/// given hardware availability, target dimensions/fps, codec, optional manual ceiling,
+/// and whether the call is currently on a relayed path.
+///
+/// Every ceiling stays within [`SHARE_MAX_BITRATE_KBPS`], the share's slice of the
+/// call's 1.5 Mbps cap. Automatic mode asks for 1.5× what a busy scene needs at this
+/// size, so small, slow shares don't spend bandwidth they can't use.
 pub fn share_bitrate_bounds(
     hardware: bool,
     width: u32,
     height: u32,
     fps: u32,
     codec: VideoCodec,
-    base_kbps: u32,
     cap_kbps: Option<u32>,
     relayed: bool,
 ) -> (u32, u32) {
-    let (start, max) = if hardware {
-        let want = call_video::suggested_bitrate_kbps(width, height, fps, codec);
-        match cap_kbps {
-            Some(cap) => {
-                let max = cap.clamp(SHARE_MIN_BITRATE_KBPS, SHARE_MAX_BITRATE_KBPS);
-                let start = want.min(HARDWARE_START_KBPS).max(base_kbps).min(max);
-                (start, max)
-            }
-            None => {
-                let start = want.min(HARDWARE_START_KBPS).max(base_kbps);
-                let max = (want.saturating_mul(3) / 2)
-                    .clamp(8_000, SHARE_MAX_BITRATE_KBPS)
-                    .max(start);
-                (start, max)
-            }
-        }
-    } else {
-        match cap_kbps {
-            Some(cap) => {
-                let max = cap.clamp(SHARE_MIN_BITRATE_KBPS, SOFTWARE_MAX_KBPS);
-                let start = base_kbps.min(max);
-                (start, max)
-            }
-            None => (base_kbps, SOFTWARE_MAX_KBPS),
-        }
+    // The software fallback only encodes H.264.
+    let codec = if hardware { codec } else { VideoCodec::H264 };
+    let max = match cap_kbps {
+        Some(cap) => cap.clamp(SHARE_MIN_BITRATE_KBPS, SHARE_MAX_BITRATE_KBPS),
+        None => (call_video::suggested_bitrate_kbps(width, height, fps, codec).saturating_mul(3) / 2)
+            .clamp(AUTO_MIN_MAX_KBPS, SHARE_MAX_BITRATE_KBPS),
     };
-    let start = if relayed {
-        start.min(RELAY_START_KBPS).min(max)
-    } else {
-        start
-    };
+    let start = if relayed { max.min(RELAY_START_KBPS) } else { max };
     (start, max)
 }
 
@@ -477,64 +456,50 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_bounds_respect_manual_cap_and_relay() {
-        // Hardware auto vs capped.
+    fn bitrate_bounds_stay_within_the_call_budget() {
+        // Auto: big or fast shares get the whole share budget and start there on a
+        // direct path.
+        for (w, h, fps) in [(1920, 1080, 60), (3840, 2160, 60), (1920, 1080, 30)] {
+            let (start, max) =
+                share_bitrate_bounds(true, w, h, fps, VideoCodec::Av1, None, false);
+            assert_eq!((start, max), (SHARE_MAX_BITRATE_KBPS, SHARE_MAX_BITRATE_KBPS));
+        }
+        // A small, slow AV1 share doesn't need it all: 720p15 ≈ 691 kbps × 1.5.
+        let (start, max) = share_bitrate_bounds(true, 1280, 720, 15, VideoCodec::Av1, None, false);
+        assert_eq!((start, max), (1_036, 1_036));
+        // ...but never less than the auto floor.
+        let (_, max) = share_bitrate_bounds(true, 640, 360, 15, VideoCodec::Av1, None, false);
+        assert_eq!(max, AUTO_MIN_MAX_KBPS);
+        // Software encodes H.264, which needs more for the same picture.
+        let (_, sw) = share_bitrate_bounds(false, 1280, 720, 15, VideoCodec::Av1, None, false);
+        assert_eq!(sw, SHARE_MAX_BITRATE_KBPS);
+
+        // A manual cap is honored, and clamped to the budget.
+        let capped = share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, Some(750), false);
+        assert_eq!(capped, (750, 750));
+        let (_, high) =
+            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, Some(50_000), false);
+        assert_eq!(high, SHARE_MAX_BITRATE_KBPS);
+        let (_, low) = share_bitrate_bounds(false, 1920, 1080, 30, VideoCodec::H264, Some(10), false);
+        assert_eq!(low, SHARE_MIN_BITRATE_KBPS);
+
+        // Relayed: start below the ceiling, keep the ceiling for the ramp-up.
         let (start, max) =
-            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, None, false);
-        assert!(start >= 2500 && (8_000..=SHARE_MAX_BITRATE_KBPS).contains(&max));
-        let (start_cap, max_cap) = share_bitrate_bounds(
-            true,
-            1920,
-            1080,
-            60,
-            VideoCodec::Hevc,
-            2500,
-            Some(4_000),
-            false,
-        );
-        assert_eq!(max_cap, 4_000);
-        assert!(start_cap <= 4_000);
-        // Relayed path starts conservatively while keeping the full ceiling for ramp-up/direct upgrade.
-        let (relay_start, relay_max) =
-            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, 2500, None, true);
-        assert_eq!(relay_start, RELAY_START_KBPS);
-        assert_eq!(relay_max, max);
-        // Relayed path still respects a lower manual cap.
-        let (relay_low_start, relay_low_max) = share_bitrate_bounds(
-            true,
-            1920,
-            1080,
-            60,
-            VideoCodec::Hevc,
-            2500,
-            Some(1_000),
-            true,
-        );
-        assert_eq!((relay_low_start, relay_low_max), (1_000, 1_000));
-        // Software cap below 6 Mbps.
-        let (sw_start, sw_max) = share_bitrate_bounds(
-            false,
-            1920,
-            1080,
-            30,
-            VideoCodec::H264,
-            2500,
-            Some(1_500),
-            false,
-        );
-        assert_eq!((sw_start, sw_max), (1_500, 1_500));
-        // Software cap above 6 Mbps clamps to software max.
-        let (_, sw_high) = share_bitrate_bounds(
-            false,
-            1920,
-            1080,
-            30,
-            VideoCodec::H264,
-            2500,
-            Some(25_000),
-            false,
-        );
-        assert_eq!(sw_high, SOFTWARE_MAX_KBPS);
+            share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, None, true);
+        assert_eq!((start, max), (RELAY_START_KBPS, SHARE_MAX_BITRATE_KBPS));
+        // A manual cap below the relay start wins.
+        let low_relay = share_bitrate_bounds(true, 1920, 1080, 60, VideoCodec::Hevc, Some(500), true);
+        assert_eq!(low_relay, (500, 500));
+    }
+
+    #[test]
+    fn share_and_voice_fit_under_the_transport_cap() {
+        // Everything a call sends at the top of its budget, plus ~8% for packet
+        // overhead, stays under the hard cap the transport enforces.
+        let top = SHARE_MAX_BITRATE_KBPS + call_audio::VOICE_KBPS;
+        assert!(top * 108 / 100 <= call_net::MAX_SEND_KBPS, "{top} kbps");
+        // With shared sound on, video still gets most of the share budget.
+        assert!(video_kbps(SHARE_MAX_BITRATE_KBPS, true) >= 1_150);
     }
 
     #[test]
