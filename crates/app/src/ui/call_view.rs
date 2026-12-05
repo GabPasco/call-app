@@ -15,7 +15,8 @@ use crate::call::logic::{format_duration, short_id};
 use crate::call::{CallInfo, Command, NoticeKind, Phase, UiState};
 use crate::firewall::{FixOutcome, Status as FwStatus};
 use crate::config::{
-    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_label,
+    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_hint,
+    share_bitrate_label,
 };
 
 /// Incoming calls ignore Enter this long after appearing, so a keypress meant for
@@ -1851,7 +1852,8 @@ impl App {
                         RichText::new("Bitrate")
                             .size(theme::SIZE_SMALL)
                             .color(theme::TEXT_WEAK),
-                    );
+                    )
+                    .on_hover_text(share_bitrate_hint());
                     egui::ComboBox::from_id_salt("picker_br")
                         .width(86.0)
                         .selected_text(share_bitrate_label(draft.max_bitrate_kbps))

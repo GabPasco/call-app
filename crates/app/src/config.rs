@@ -82,6 +82,17 @@ pub const SHARE_BITRATE_CHOICES: [Option<u32>; 5] = [
     Some(SHARE_MAX_BITRATE_KBPS),
 ];
 
+/// Tooltip for the bitrate setting: what the cap is and why.
+pub fn share_bitrate_hint() -> String {
+    format!(
+        "Upper limit for screen-share bandwidth (video and its sound). Auto adapts to your \
+         link. A call never sends more than {}, what relay servers carry, so a share gets \
+         up to {}.",
+        share_bitrate_label(Some(call_net::MAX_SEND_KBPS)),
+        share_bitrate_label(Some(SHARE_MAX_BITRATE_KBPS)),
+    )
+}
+
 /// Human-readable label for a bitrate cap choice.
 pub fn share_bitrate_label(kbps: Option<u32>) -> String {
     match kbps {
@@ -508,6 +519,8 @@ mod tests {
         assert_eq!(share_bitrate_label(Some(750)), "750 kbps");
         assert_eq!(share_bitrate_label(Some(1_000)), "1 Mbps");
         assert_eq!(share_bitrate_label(Some(SHARE_MAX_BITRATE_KBPS)), "1.3 Mbps");
+        let hint = share_bitrate_hint();
+        assert!(hint.contains("1.5 Mbps") && hint.contains("1.3 Mbps"), "{hint}");
     }
 
     #[test]
