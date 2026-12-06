@@ -131,6 +131,9 @@ impl Controller for CappedController {
         // Without a rate of its own the pacer would derive one from window / RTT, which
         // is unbounded at LAN RTTs: always report a capped rate.
         m.pacing_rate = Some(m.pacing_rate.map_or(self.max_bytes_per_sec, |r| r.min(self.max_bytes_per_sec)));
+        // Nothing gets through faster than the cap: report the path's usable rate
+        // (call-net sizes its video reset rules from it).
+        m.bandwidth_estimate = m.bandwidth_estimate.map(|bps| bps.min(self.max_bytes_per_sec * 8));
         m
     }
 

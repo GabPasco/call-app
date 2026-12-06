@@ -3,6 +3,7 @@
 //! encoder or Media Foundation decoder isn't available, e.g. CI VMs or machines
 //! without the optional HEVC/AV1 Video Extensions.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,9 @@ use super::d3d::Device;
 use super::decoder::MfDecoder;
 use super::encoder::{Encoded, HwEncoder};
 use super::vp::Converter;
+use crate::decoder::DecoderChoice;
+use crate::quality::scene::SceneKind;
+use crate::quality::sim::{self, SimConfig, SimEncoder, Source};
 
 const W: u32 = 640;
 const H: u32 = 360;
@@ -335,4 +339,118 @@ fn bench_1440p() {
             frames.len(),
         );
     }
+}
+
+/// The hardware sending path for the quality harness (`crate::quality`): the video
+/// processor and a hardware encoder, one picture at a time. Each encode waits for its
+/// output, so the simulated clock stays in step with the encoder.
+struct HardwareShare {
+    dev: Device,
+    enc: HwEncoder,
+    conv: Converter,
+    out: Arc<Mutex<VecDeque<Encoded>>>,
+    width: u32,
+    height: u32,
+}
+
+impl HardwareShare {
+    fn open(codec: VideoCodec, width: u32, height: u32, fps: u32, kbps: u32) -> Option<Self> {
+        let dev = Device::new().ok()?;
+        let mut enc = HwEncoder::open(&dev, codec, width, height, fps, kbps).ok().filter(|e| e.codec == codec)?;
+        let out: Arc<Mutex<VecDeque<Encoded>>> = Arc::default();
+        let sink = out.clone();
+        enc.start(Box::new(move |e| sink.lock().unwrap().push_back(e)), Box::new(|| {})).ok()?;
+        let conv = Converter::new(&dev, width, height).ok()?;
+        Some(Self { dev, enc, conv, out, width, height })
+    }
+}
+
+impl SimEncoder for HardwareShare {
+    fn label(&self) -> String {
+        self.enc.name.clone()
+    }
+
+    fn codec(&self) -> VideoCodec {
+        self.enc.codec
+    }
+
+    fn encode(
+        &mut self,
+        src: &Source,
+        ts_ms: u64,
+        keyframe: bool,
+        new_picture: bool,
+        kbps: u32,
+        fps: u32,
+    ) -> Option<(Vec<u8>, bool)> {
+        assert!(wait_until(Duration::from_secs(2), || self.enc.ready()), "encoder never asked for input");
+        // A repeat re-encodes the loaded picture, as the share worker does.
+        if new_picture || !self.enc.has_picture() {
+            let tex = bgra_texture(&self.dev, self.width, self.height, &src.bgra.px);
+            self.conv.convert(&tex, self.width, self.height).expect("convert");
+            self.enc.load(self.conv.output());
+        }
+        self.enc.encode(ts_ms, keyframe, kbps, fps).expect("encode");
+        assert!(!self.enc.failed(), "encoder failed");
+        if !wait_until(Duration::from_secs(2), || !self.out.lock().unwrap().is_empty()) {
+            return None;
+        }
+        self.out.lock().unwrap().pop_front().map(|e| (e.data, e.keyframe))
+    }
+}
+
+/// The quality harness through every hardware encoder present (AV1, HEVC, H.264) and
+/// the platform decoders. Same axes and variants as `quality_matrix`, e.g.
+/// `$env:QUALITY_SCENES = "video,editor-pages"; $env:QUALITY_SIZES = "1920x1080"`.
+#[test]
+#[ignore = "prints the hardware share quality matrix; needs a GPU"]
+fn hardware_share_quality() {
+    let (scenes, sizes, fpss) = crate::quality::matrix_axes();
+    let variants =
+        crate::quality::env_list("QUALITY_VARIANTS").unwrap_or_else(|| vec!["legacy".into(), "default".into()]);
+    println!("{}", sim::Report::header());
+    for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+        if !super::decoder::available(codec) {
+            eprintln!("no Media Foundation {} decoder: skipping", codec.name());
+            continue;
+        }
+        for &(w, h) in &sizes {
+            for &fps in &fpss {
+                for &kind in &scenes {
+                    for v in &variants {
+                        let cfg = crate::quality::variant(SimConfig::capped(kind, w, h, fps), v);
+                        let Some(mut hw) = HardwareShare::open(codec, w, h, fps, cfg.start_kbps) else {
+                            eprintln!("no hardware {} encoder: skipping", codec.name());
+                            break;
+                        };
+                        let mut r = sim::run(&cfg, &mut hw, DecoderChoice::Auto);
+                        r.label = format!("{v} {}", codec.name());
+                        println!("{}", r.row());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast check that the hardware path gets through the harness's hardest case (a video
+/// playing, under the call cap) without stalling: most pictures shown, none of the
+/// keyframe churn the harness found before its fixes.
+#[test]
+fn hardware_share_keeps_video_moving_under_the_cap() {
+    let Some(mut hw) = HardwareShare::open(VideoCodec::H264, 960, 540, 30, 1300) else {
+        eprintln!("no hardware H.264 encoder: skipping");
+        return;
+    };
+    if !super::decoder::available(VideoCodec::H264) {
+        eprintln!("no Media Foundation H.264 decoder: skipping");
+        return;
+    }
+    let r = sim::run(&SimConfig::capped(SceneKind::Video, 960, 540, 30), &mut hw, DecoderChoice::Auto);
+    println!("{}\n{}", sim::Report::header(), r.row());
+    // Loose bounds: encoders and decoders that hold a frame shift the scoring by one
+    // picture.
+    assert!(r.shown_ratio > 0.5, "{r:?}");
+    assert!(r.keyframe_requests <= 2, "{r:?}");
+    assert!(r.psnr > 25.0, "{r:?}");
 }

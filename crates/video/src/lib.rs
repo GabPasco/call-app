@@ -29,6 +29,8 @@ mod convert;
 mod decoder;
 mod encoder;
 mod geometry;
+#[cfg(test)]
+mod quality;
 mod sharer;
 #[cfg(windows)]
 mod win;
@@ -291,7 +293,12 @@ impl ScreenSharer {
         }
     }
 
-    /// Make the next encoded frame an IDR keyframe.
+    /// Make the next encoded frame an IDR keyframe, unless the last keyframe is still
+    /// on its way over the link (or finished less than 200 ms ago): a request then was
+    /// sent before the viewer could have it, and a new keyframe would replace it in
+    /// flight (call-net resets everything older), so under the call's bandwidth cap no
+    /// keyframe would ever get through. Such requests are dropped; the viewer asks again
+    /// if it still needs one.
     pub fn request_keyframe(&self) {
         match &self.inner {
             #[cfg(windows)]

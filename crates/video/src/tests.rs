@@ -8,7 +8,7 @@ use openh264::formats::YUVBuffer;
 use crate::convert::bgra_to_i420;
 use crate::decoder::{DecodeState, DecoderChoice, KEYFRAME_REQUEST_INTERVAL, Outcome, REORDER_WAIT};
 use crate::encoder::H264Encoder;
-use crate::sharer::{IDLE_REPEAT, Pipeline};
+use crate::sharer::{IDLE_REPEAT, KEYFRAME_REQUEST_SLACK, Pipeline, REFINE};
 use crate::{DecodedFrame, EncodedFrame, VideoCodec, VideoReceiver};
 
 const W: u32 = 320;
@@ -377,31 +377,49 @@ fn pipeline_ids_keyframes_scaling() {
         }
         sink.push_bgra(&padded, sw, sh, pitch);
         got.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        if t == 0 {
+            // A keyframe request right after a keyframe went out is redundant (the
+            // peer sent it before that keyframe arrived): ignored.
+            p.request_keyframe();
+        }
     }
+    // One sent later is served.
+    std::thread::sleep(KEYFRAME_REQUEST_SLACK + Duration::from_millis(100));
     p.request_keyframe();
     sink.push_bgra(&gradient(W, H, 9), W, H, W as usize * 4);
-    got.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    // Refinement repeats of the last picture come first; take up to the keyframe.
+    loop {
+        let f = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let key = f.keyframe;
+        got.push(f);
+        if key {
+            break;
+        }
+    }
     // Stop before opening the decoder so slow concurrent MF init can't trigger an
     // `IDLE_REPEAT` frame before we check the stats below.
     p.stop();
     p.stop(); // idempotent
+    got.extend(rx.try_iter()); // a refinement repeat encoded before the stop
 
+    // Refinement repeats can land between the pictures: they get ids too.
     let ids: Vec<u32> = got.iter().map(|f| f.frame_id).collect();
-    assert_eq!(ids, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(ids, (0..got.len() as u32).collect::<Vec<_>>());
     let kf: Vec<bool> = got.iter().map(|f| f.keyframe).collect();
-    assert_eq!(kf, [true, false, false, false, false, true]);
-    assert!(got.windows(2).all(|w| w[0].timestamp_ms <= w[1].timestamp_ms));
+    assert!(kf[0], "{kf:?}");
+    assert_eq!(kf.iter().filter(|k| **k).count(), 2, "{kf:?}");
+    assert!(got.windows(2).all(|w| w[0].timestamp_ms < w[1].timestamp_ms), "timestamps increase");
 
     // Decodes at the fixed output size.
     let mut st = DecodeState::new().unwrap();
     let decoded = decode_all(&mut st, &got);
-    assert_eq!(decoded.len(), 6);
+    assert_eq!(decoded.len(), got.len());
     assert!(decoded.iter().all(|d| (d.width, d.height) == (W, H)));
     // Downscaled 2x gradient ≈ gradient at output size.
-    assert!(mean_abs_diff(&decoded[4].to_rgba(), &gradient(W, H, 4)) < 10.0);
+    assert!(decoded.iter().any(|d| mean_abs_diff(&d.to_rgba(), &gradient(W, H, 4)) < 10.0));
 
     let stats = p.stats();
-    assert_eq!(stats.encoded_frames, 6);
+    assert_eq!(stats.encoded_frames, got.len() as u64);
     assert_eq!(stats.keyframes, 2);
     assert_eq!(stats.captured_frames, 6);
 }
@@ -414,16 +432,25 @@ fn pipeline_repeats_static_frame_and_paces_fps() {
     sink.push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(first.keyframe && first.frame_id == 0);
-    // Static screen: one repeat after ~1 s, as a normal (non-key) frame.
+    // Refinement: the new picture is re-encoded at the frame rate for `REFINE`, as
+    // normal (non-key) frames, so the encoder sharpens it.
+    let refine = (REFINE.as_secs_f64() * 10.0).round() as u32;
+    for id in 1..=refine {
+        let f = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!f.keyframe && f.frame_id == id, "{id}: {f:?}");
+    }
+    assert!(start.elapsed() >= REFINE - Duration::from_millis(150), "paced: {:?}", start.elapsed());
+    // Then a static screen: one repeat after ~1 s.
+    let refined = Instant::now();
     let rep = rx.recv_timeout(IDLE_REPEAT * 3).unwrap();
-    assert_eq!(rep.frame_id, 1);
-    assert!(start.elapsed() >= IDLE_REPEAT - Duration::from_millis(50));
+    assert_eq!(rep.frame_id, refine + 1);
+    assert!(refined.elapsed() >= IDLE_REPEAT - Duration::from_millis(150), "{:?}", refined.elapsed());
 
     // Keyframe request on a static screen is served without waiting for the idle repeat.
     let t = Instant::now();
     p.request_keyframe();
     let kf = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(kf.keyframe && kf.frame_id == 2);
+    assert!(kf.keyframe && kf.frame_id == refine + 2);
     assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
 
     // Frames pushed faster than 10 fps are paced/dropped: 20 frames over ~200 ms → only a few encodes.

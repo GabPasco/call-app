@@ -50,6 +50,8 @@ The transport and media crate headers mark their public API with `CONTRACT:` (an
 
 Everything a call sends shares one QUIC connection whose pacing rate is capped at `1.5 Mbps` (`call_net::MAX_SEND_KBPS`, `crates/net/src/rate_cap.rs`). Media is budgeted below the cap: voice (~52 kbps) + screen share video and sound (≤ 1.3 Mbps, `SHARE_MAX_BITRATE_KBPS`) + packet overhead. Shares run at up to 4K / 60 fps.
 
+Under the cap a frame takes a while to send (a keyframe or a page of text ≈ 0.5 s), so video is paced end to end: the share worker (`sharer.rs` `Pacing`) holds encodes while more than 150 ms of video is waiting for the link and refines each new picture for a second; call-net sends frames whole and in order and resets only frames that are late against the path's rate (see [PROTOCOL.md](PROTOCOL.md)). The quality harness in `crates/video/src/quality/` measures the result end to end (see [PERFORMANCE.md](PERFORMANCE.md)).
+
 ## Threading Model
 
 Keeping latency low and the UI and foreground apps smooth depends on strict thread separation:
