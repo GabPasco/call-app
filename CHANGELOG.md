@@ -2,23 +2,30 @@
 
 All notable changes to `call-app` are documented in this file.
 
-## [Unreleased]
+## [v0.4.0-beta.1] - 2026-12-06
 
 ### Changed
-- **Calls are capped at 1.5 Mbps** so they keep working over the bandwidth-limited iroh relays. The QUIC connection's BBRv3 pacing rate is clamped to `call_net::MAX_SEND_KBPS = 1500`, so nothing a call sends (voice, shared audio, video, retransmissions) can exceed it, at any RTT.
-- **Screen sharing is budgeted under the cap:** a share (video and its sound) gets up to 1.3 Mbps next to voice. It starts at that ceiling on a direct path (1 Mbps on a relay), and the frame-rate ladder is retuned so 60 fps holds from 1 Mbps, stepping to 30 / 15 / 10 fps as the link degrades. Manual bitrate choices are now Auto, 500 kbps, 750 kbps, 1 Mbps and 1.3 Mbps.
-- **Frame rates above 60 fps were removed** (90 / 120 / 144 / 240). 4K / 60 fps is the highest share setting. Saved settings above the new limits are clamped on load.
-- Shared audio is encoded at 96 kbps stereo Opus (was 128 kbps), leaving more of the budget for video.
-- **Screen sharing holds up under the cap.** A new quality harness (below) showed that at 1.3 Mbps a video or a scroll stalled: keyframes took ~0.5 s to send, later frames overtook them, the viewer asked for a new keyframe, and that one reset the keyframe already on its way, over and over. Fixes, measured with the harness (software encoder, 1080p30, before → after):
-  - call-net sends frames whole and in order (each frame's stream gets a lower priority than the one before) and judges in-flight frames by when they should have been sent at the path's rate, not by age alone, so frames on schedule are no longer reset.
+- **Calls are capped at 1.5 Mbps** so they keep working over the bandwidth-limited iroh relays. The QUIC connection's BBRv3 pacing rate is clamped to `call_net::MAX_SEND_KBPS = 1500`, so nothing a call sends (voice, shared audio, video, retransmissions) can exceed it, at any RTT. (#11)
+- **Screen sharing is budgeted under the cap:** a share (video and its sound) gets up to 1.3 Mbps next to voice. It starts at that ceiling on a direct path (1 Mbps on a relay), and the frame-rate ladder is retuned so 60 fps holds from 1 Mbps, stepping to 30 / 15 / 10 fps as the link degrades. Manual bitrate choices are now Auto, 500 kbps, 750 kbps, 1 Mbps and 1.3 Mbps. (#11)
+- **Frame rates above 60 fps were removed** (90 / 120 / 144 / 240). 4K / 60 fps is the highest share setting. Saved settings above the new limits are clamped on load. (#11)
+- Shared audio is encoded at 96 kbps stereo Opus (was 128 kbps), leaving more of the budget for video. (#11)
+- **Screen sharing holds up under the cap.** A new quality harness (below) showed that at 1.3 Mbps a video or a scroll stalled: keyframes took ~0.5 s to send, later frames overtook them, the viewer asked for a new keyframe, and that one reset the keyframe already on its way, over and over. Fixes, measured with the harness (software encoder, 1080p30, before → after): (#11)
+  - call-net sends frames whole and in order (each frame's stream gets a lower priority than the one before) and judges in-flight frames by when they should have been sent at the path's rate (bounded by remaining in-flight bytes), not by age alone, so frames on schedule are no longer reset.
   - The share worker holds encodes while more than 150 ms of video is waiting for the link (a leaky bucket at the target bitrate), so a big frame is followed by fewer frames, not a queue that gets reset.
   - Keyframe requests that arrive while the last keyframe is still on its way are ignored.
-  - A new picture is re-encoded at the frame rate for 1 s, so a still screen sharpens to near-lossless instead of keeping its first, bitrate-starved encode. openh264 now uses timestamp rate control (frames no longer come at a fixed rate).
+  - A new picture (or recovery keyframe) is re-encoded at the frame rate for 1 s, so a still screen sharpens to near-lossless instead of keeping its first, bitrate-starved encode. openh264 now uses timestamp rate control (frames no longer come at a fixed rate).
   - A video in a window: 3% → 76% of frames shown, 31.8 → 34.0 dB, 464 → 86 ms latency, 11 → 0 keyframe requests. Typing: 30% → 96% of keystrokes shown, 38.0 → 47.1 dB. Code and documents settle at 51.6 / 37.8 dB (was 34.9 / 30.5 dB, never sharpening).
   - Trade-off: with the software encoder, a page flip at 1080p now takes ~1 s to appear (was ~0.2 s, but blurred for good), because it comes out sharp in one large frame. The hardware encoders' rate control caps a frame at ~250 ms of the link.
 
 ### Added
-- **Screen-share quality harness** (`crates/video/src/quality/`): synthetic desktop content (code editor and document page flips, typing, scrolling, a video in a window) shared end to end on a simulated clock through the real encoder, pacing, bitrate controller and decoder over a link with the call's budget and call-net's reset and ordering rules. Every displayed picture is scored against what was captured (PSNR, SSIM and its 1st-percentile window for blurred text), with settle times, latency and the share of pictures shown. Fast regression tests run with the normal suite; `quality_matrix` compares configurations, and `hardware_share_quality` runs the scenes through the Windows GPU encoders and decoders.
+- **Direct vs relay path indicator:** Shows whether the active call is using a direct P2P path or a relay in the call pill and stats overlay. (#10)
+- **One-click Windows Firewall allow:** When a call stays relayed for 20 s and Windows Firewall blocks (or has no rule for) `call-app`, the call screen offers **Allow in firewall** to add an inbound UDP allow rule for this executable. (#9)
+- **Screen-share quality harness** (`crates/video/src/quality/`): synthetic desktop content (code editor and document page flips, typing, scrolling, a video in a window) shared end to end on a simulated clock through the real encoder, pacing, bitrate controller and decoder over a link with the call's budget and call-net's reset and ordering rules. Every displayed picture is scored against what was captured (PSNR, SSIM and its 1st-percentile window for blurred text), with settle times, latency and the share of pictures shown. Fast regression tests run with the normal suite; `quality_matrix` compares configurations, and `hardware_share_quality` runs the scenes through the Windows GPU encoders and decoders. (#11)
+
+### Fixed
+- Stabilized screen-share bitrate adaptation, hardware VBV sizing, and QUIC reset behavior under constrained links. (#8)
+
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.3.0...v0.4.0-beta.1
 
 ## [v0.3.0] - 2026-11-29
 
