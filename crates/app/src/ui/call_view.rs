@@ -15,7 +15,8 @@ use crate::call::logic::{format_duration, short_id};
 use crate::call::{CallInfo, Command, NoticeKind, Phase, UiState};
 use crate::firewall::{FixOutcome, Status as FwStatus};
 use crate::config::{
-    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_label,
+    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_hint,
+    share_bitrate_label,
 };
 
 /// Incoming calls ignore Enter this long after appearing, so a keypress meant for
@@ -1851,7 +1852,8 @@ impl App {
                         RichText::new("Bitrate")
                             .size(theme::SIZE_SMALL)
                             .color(theme::TEXT_WEAK),
-                    );
+                    )
+                    .on_hover_text(share_bitrate_hint());
                     egui::ComboBox::from_id_salt("picker_br")
                         .width(86.0)
                         .selected_text(share_bitrate_label(draft.max_bitrate_kbps))
@@ -2199,7 +2201,7 @@ mod tests {
     fn picker_draft_only_commits_when_applied() {
         let mut cfg = crate::config::Config::default();
         let mut draft = super::super::PickerDraft::from_config(&cfg);
-        draft.fps = 120;
+        draft.fps = 60;
         draft.resolution = ShareResolution::P1440;
         draft.audio = !cfg.share_audio;
         // Cancelling drops the draft without modifying config.
@@ -2207,7 +2209,7 @@ mod tests {
         assert_eq!(cfg.share_max_resolution, ShareResolution::P1080);
         // Confirming applies the draft to config.
         draft.apply_to(&mut cfg);
-        assert_eq!(cfg.share_fps, 120);
+        assert_eq!(cfg.share_fps, 60);
         assert_eq!(cfg.share_max_resolution, ShareResolution::P1440);
         assert_eq!(cfg.share_audio, draft.audio);
     }

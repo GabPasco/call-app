@@ -520,7 +520,6 @@ fn start_share(
         req.settings.max_height,
         req.settings.fps,
         codec,
-        req.settings.bitrate_kbps,
         req.max_bitrate_kbps,
         relayed,
     );
@@ -564,7 +563,10 @@ fn start_share(
                 tracing::warn!("could not announce screen share: {e:#}");
             }
             // Frames encoded before the peer saw the announcement may be discarded
-            // by its receiver reset; a fresh keyframe gets it going immediately.
+            // by its receiver reset; a fresh keyframe gets it going immediately. (The
+            // sharer ignores this if its first keyframe is already on the way: the
+            // small announcement on the higher-priority control stream gets there
+            // first, and the peer asks again if it didn't.)
             sharer.request_keyframe();
             tracing::info!(
                 "sharing {} at {width}x{height}@{actual_fps}, {} via {} (audio: {with_audio})",
@@ -581,7 +583,6 @@ fn start_share(
                     req.settings.max_height,
                     actual_fps,
                     VideoCodec::H264,
-                    req.settings.bitrate_kbps,
                     req.max_bitrate_kbps,
                     relayed,
                 );

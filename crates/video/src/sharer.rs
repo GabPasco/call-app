@@ -22,11 +22,16 @@ use crate::{EncodedFrame, ShareStats};
 
 /// Re-encode the last picture this often when the screen is static.
 pub(crate) const IDLE_REPEAT: Duration = Duration::from_secs(1);
+/// After a new picture, keep re-encoding it at the share's frame rate for this long
+/// (counted in frames, so time the link holds frames back doesn't count) so the
+/// encoder sharpens it: see [`Pacing`]. Zero turns refinement off.
+pub(crate) const REFINE: Duration = Duration::from_secs(1);
 /// The software encoder can't keep up with more than this.
 pub(crate) const CPU_MAX_FPS: u32 = 60;
 
 /// Something captured, waiting in the slot for the encoder.
 pub(crate) trait Captured: Send + 'static {
+    #[allow(dead_code)]
     fn captured_at(&self) -> Instant;
 }
 
@@ -177,7 +182,9 @@ impl Delivery {
         c.encoded.fetch_add(1, Ordering::Relaxed);
         c.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         if frame.keyframe {
-            c.keyframes.fetch_add(1, Ordering::Relaxed);
+            // Release pairs with Acquire in `Worker::fold_output` so observing a new
+            // keyframe guarantees its bytes are already counted in `c.bytes`.
+            c.keyframes.fetch_add(1, Ordering::Release);
         }
         (self.on_frame)(frame);
     }
@@ -356,43 +363,193 @@ enum Job<F> {
     Repeat,
 }
 
+/// Encoded bytes allowed to wait for the link before the worker holds off new frames
+/// (see [`Pacing`]), as time at the target bitrate.
+pub(crate) const MAX_BACKLOG: Duration = Duration::from_millis(150);
+/// A keyframe request that arrives before the last keyframe is through, or within
+/// this long after, was sent before that keyframe reached the viewer: it is dropped.
+pub(crate) const KEYFRAME_REQUEST_SLACK: Duration = Duration::from_millis(200);
+
+/// When the worker encodes: new pictures paced to the target fps, and the current
+/// picture again when nothing new arrives (a keyframe request, refinement, or the
+/// idle repeat on a static screen). Pure: the caller passes the time, so the
+/// quality harness drives exactly this logic with a simulated clock.
+///
+/// It also keeps a leaky bucket of encoded bytes drained at the target bitrate (the
+/// rate the link was budgeted for) and holds off encoding while more than
+/// [`MAX_BACKLOG`] is waiting. A 1080p keyframe at 1.2 Mbps takes about half a second
+/// to send; frames encoded behind it would only wait, go stale and be reset in flight
+/// by call-net, breaking the decode chain and costing another keyframe. Not encoding
+/// them keeps every sent frame decodable and lets the frame rate follow what the link
+/// can carry (WebRTC's frame dropper does the same).
+#[derive(Debug, Clone)]
+pub(crate) struct Pacing {
+    /// Pacing grid: earliest time the next frame may be encoded. Advanced by exactly
+    /// one interval per frame, so timer overshoot (Windows waits round up to the
+    /// timer tick) doesn't accumulate into a lower frame rate.
+    next_due: Option<Instant>,
+    last_encode: Option<Instant>,
+    /// Re-encodes of the current picture still to do at the full frame rate.
+    refine_left: u32,
+    refine: Duration,
+    /// Encoded bytes not yet drained, as of `backlog_at`.
+    backlog_bytes: f64,
+    backlog_at: Option<Instant>,
+    /// When the bucket will have drained the last keyframe.
+    keyframe_through: Option<Instant>,
+    max_backlog: Duration,
+    /// `None`: honor every keyframe request.
+    keyframe_slack: Option<Duration>,
+}
+
+fn bytes_per_sec(kbps: u32) -> f64 {
+    f64::from(kbps.max(1)) * 125.0
+}
+
+impl Pacing {
+    pub(crate) fn new() -> Self {
+        Self::tuned(REFINE, MAX_BACKLOG, Some(KEYFRAME_REQUEST_SLACK))
+    }
+
+    /// With other limits than the shipped ones (`Duration::MAX` turns the backlog
+    /// gate off), for the quality harness to compare.
+    pub(crate) fn tuned(refine: Duration, max_backlog: Duration, keyframe_slack: Option<Duration>) -> Self {
+        Self {
+            next_due: None,
+            last_encode: None,
+            refine_left: 0,
+            refine,
+            backlog_bytes: 0.0,
+            backlog_at: None,
+            keyframe_through: None,
+            max_backlog,
+            keyframe_slack,
+        }
+    }
+
+    fn backlog_at(&self, now: Instant, kbps: u32) -> f64 {
+        let elapsed = self.backlog_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+        (self.backlog_bytes - elapsed * bytes_per_sec(kbps)).max(0.0)
+    }
+
+    /// Earliest time to encode next, or `None` to wait for the first capture.
+    /// `new_frame`: a captured picture is waiting; `keyframe`: one was requested.
+    pub(crate) fn due(
+        &self,
+        now: Instant,
+        fps: u32,
+        kbps: u32,
+        new_frame: bool,
+        have_picture: bool,
+        keyframe: bool,
+    ) -> Option<Instant> {
+        let interval = Duration::from_secs(1) / fps.max(1);
+        // Accept a frame slightly early: capture runs at the same rate, and its
+        // frames land just before or after the grid points.
+        let due = self.next_due.map_or(now, |t| t.checked_sub(interval / 8).unwrap_or(t));
+        let wanted = if new_frame {
+            due
+        } else if !have_picture {
+            return None;
+        } else if keyframe || self.refine_left > 0 {
+            due
+        } else {
+            self.last_encode.map_or(now, |t| t + IDLE_REPEAT)
+        };
+        // Hold off while the link is backlogged.
+        let excess = self.backlog_at(now, kbps) - self.max_backlog.as_secs_f64() * bytes_per_sec(kbps);
+        let clear = if excess > 0.0 { now + Duration::from_secs_f64(excess / bytes_per_sec(kbps)) } else { now };
+        Some(wanted.max(clear))
+    }
+
+    /// Record an encode at `now`; `new_picture` if it carried a newly captured picture,
+    /// `keyframe` if an IDR was requested.
+    pub(crate) fn on_encode(&mut self, now: Instant, fps: u32, new_picture: bool, keyframe: bool) {
+        let is_first = self.last_encode.is_none();
+        self.last_encode = Some(now);
+        let interval = Duration::from_secs(1) / fps.max(1);
+        // Stay on the grid; when running late, allow at most half an interval of catch-up.
+        let floor = now.checked_sub(interval / 2).unwrap_or(now);
+        self.next_due = Some(self.next_due.map_or(now, |t| t.max(floor)) + interval);
+        self.refine_left = if new_picture || keyframe {
+            (self.refine.as_secs_f64() * f64::from(fps.max(1))).round() as u32
+        } else {
+            self.refine_left.saturating_sub(1)
+        };
+        // Suppress redundant keyframe requests while an async hardware encoder is still
+        // encoding the first frame or a requested IDR; `on_output` replaces this with
+        // the exact drain time once the bitstream arrives.
+        if is_first || keyframe {
+            self.keyframe_through = Some(self.keyframe_through.map_or(now, |t| t.max(now)));
+        }
+    }
+
+    /// Record encoder output (hardware encoders deliver it asynchronously).
+    pub(crate) fn on_output(&mut self, now: Instant, bytes: u64, keyframe: bool, kbps: u32) {
+        self.backlog_bytes = self.backlog_at(now, kbps) + bytes as f64;
+        self.backlog_at = Some(now);
+        if keyframe {
+            self.keyframe_through = Some(now + Duration::from_secs_f64(self.backlog_bytes / bytes_per_sec(kbps)));
+        }
+    }
+
+    /// Whether a keyframe request arriving now can still be news to the viewer: not
+    /// if the last keyframe is still on its way (or only just arrived). Resetting it
+    /// for a new one would mean no keyframe ever gets through a slow link.
+    pub(crate) fn keyframe_request_useful(&self, now: Instant) -> bool {
+        match (self.keyframe_slack, self.keyframe_through) {
+            (Some(slack), Some(t)) => now >= t + slack,
+            _ => true,
+        }
+    }
+}
+
 struct Worker<B: Backend> {
     shared: Arc<Shared<B::Frame>>,
     backend: B,
     start: Instant,
     have_picture: bool,
-    last_encode: Option<Instant>,
-    /// Pacing grid: earliest time the next frame may be encoded. Advanced by exactly
-    /// one interval per frame, so timer overshoot (Windows waits round up to the
-    /// timer tick) doesn't accumulate into a lower frame rate.
-    next_due: Option<Instant>,
+    pacing: Pacing,
+    /// Encoder output already folded into `pacing` (bytes, keyframes).
+    seen_output: (u64, u64),
+    /// Timestamp of the last encoded picture, ms.
+    last_ts: Option<u64>,
 }
 
 impl<B: Backend> Worker<B> {
     fn new(shared: Arc<Shared<B::Frame>>, backend: B) -> Self {
-        Self { shared, backend, start: Instant::now(), have_picture: false, last_encode: None, next_due: None }
+        Self {
+            shared,
+            backend,
+            start: Instant::now(),
+            have_picture: false,
+            pacing: Pacing::new(),
+            seen_output: (0, 0),
+            last_ts: None,
+        }
     }
 
     fn run(&mut self) {
-        while let Some(job) = self.next_job() {
-            let captured_at = match &job {
-                Job::New(f) => f.captured_at(),
-                Job::Repeat => Instant::now(),
-            };
+        while let Some((job, keyframe)) = self.next_job() {
+            let new_picture = matches!(job, Job::New(_));
             if let Job::New(frame) = job {
                 if !self.backend.load(frame, &self.shared) {
+                    if keyframe {
+                        self.shared.keyframe_requested.store(true, Ordering::Release);
+                    }
                     continue;
                 }
                 self.have_picture = true;
             }
-            self.encode(captured_at);
+            self.encode(new_picture, keyframe);
         }
     }
 
     /// Block until there is something to encode and the backend can take it: a new
     /// frame once the fps pacing allows it, a repeat of the last picture (static
-    /// screen or keyframe request), or `None` on stop.
-    fn next_job(&mut self) -> Option<Job<B::Frame>> {
+    /// screen or keyframe request), or `None` on stop. Also returns whether a
+    /// validated keyframe request was consumed for this encode.
+    fn next_job(&mut self) -> Option<(Job<B::Frame>, bool)> {
         let shared = self.shared.clone();
         let mut slot = shared.lock();
         loop {
@@ -406,24 +563,27 @@ impl<B: Backend> Worker<B> {
             }
             let now = Instant::now();
             let fps = shared.fps.load(Ordering::Acquire).max(1);
-            let interval = Duration::from_secs(1) / fps;
-            // Accept a frame slightly early: capture runs at the same rate, and its
-            // frames land just before or after the grid points.
-            let due = self.next_due.map_or(now, |t| t.checked_sub(interval / 8).unwrap_or(t));
-
-            let wait_until = if slot.latest.is_some() {
-                due
-            } else if self.have_picture {
-                let keyframe = shared.keyframe_requested.load(Ordering::Acquire);
-                if keyframe { due } else { self.last_encode.map_or(now, |t| t + IDLE_REPEAT) }
-            } else {
+            let kbps = shared.bitrate_kbps.load(Ordering::Acquire);
+            self.fold_output(now, kbps);
+            let useful = self.pacing.keyframe_request_useful(now);
+            let mut keyframe = shared.keyframe_requested.load(Ordering::Acquire);
+            if keyframe && !useful {
+                tracing::debug!("keyframe request while the last keyframe is still in flight; ignored");
+                shared.keyframe_requested.store(false, Ordering::Release);
+                keyframe = false;
+            }
+            let Some(wait_until) =
+                self.pacing.due(now, fps, kbps, slot.latest.is_some(), self.have_picture, keyframe)
+            else {
                 // Nothing captured yet: wait for the first frame.
                 slot = shared.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             if now >= wait_until {
                 if self.backend.ready() {
-                    return Some(slot.latest.take().map_or(Job::Repeat, Job::New));
+                    let consume_keyframe =
+                        if useful { shared.keyframe_requested.swap(false, Ordering::AcqRel) } else { false };
+                    return Some((slot.latest.take().map_or(Job::Repeat, Job::New), consume_keyframe));
                 }
                 // The encoder is busy; it wakes us when it wants input. The timeout
                 // is only a safety net.
@@ -434,16 +594,32 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    fn encode(&mut self, captured_at: Instant) {
+    /// Fold encoder output since the last call into the pacing backlog.
+    fn fold_output(&mut self, now: Instant, kbps: u32) {
+        let c = &self.shared.counters;
+        // Load keyframes (Acquire) before bytes so a keyframe is never observed
+        // ahead of its byte count (pairs with Release in `Delivery::deliver`).
+        let keyframes = c.keyframes.load(Ordering::Acquire);
+        let bytes = c.bytes.load(Ordering::Relaxed);
+        let seen = (bytes, keyframes);
+        if seen != self.seen_output {
+            let (bytes, keyframes) = (seen.0 - self.seen_output.0, seen.1 - self.seen_output.1);
+            self.pacing.on_output(now, bytes, keyframes > 0, kbps);
+            self.seen_output = seen;
+        }
+    }
+
+    fn encode(&mut self, new_picture: bool, keyframe: bool) {
         let now = Instant::now();
-        self.last_encode = Some(now);
         let fps = self.shared.fps.load(Ordering::Acquire).max(1);
-        let interval = Duration::from_secs(1) / fps;
-        // Stay on the grid; when running late, allow at most half an interval of catch-up.
-        let floor = now.checked_sub(interval / 2).unwrap_or(now);
-        self.next_due = Some(self.next_due.map_or(now, |t| t.max(floor)) + interval);
-        let keyframe = self.shared.keyframe_requested.swap(false, Ordering::AcqRel);
-        let ts = captured_at.saturating_duration_since(self.start).as_millis() as u64;
+        self.pacing.on_encode(now, fps, new_picture, keyframe);
+        // Stamp with the encode time (strictly increasing) so timestamp-based rate
+        // control (openh264 `RateControlMode::Timestamp`) and Media Foundation sample
+        // times see actual inter-encode intervals rather than a stale capture time from
+        // before a backlog hold-off.
+        let ts = now.saturating_duration_since(self.start).as_millis() as u64;
+        let ts = self.last_ts.map_or(ts, |last| ts.max(last + 1));
+        self.last_ts = Some(ts);
         self.backend.encode(ts, keyframe, self.shared.bitrate_kbps.load(Ordering::Acquire), fps);
     }
 }
@@ -490,5 +666,87 @@ impl Backend for CpuBackend {
                 self.encoder.request_keyframe();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn close(a: Instant, b: Instant) -> bool {
+        a.max(b) - a.min(b) <= MS
+    }
+
+    #[test]
+    fn a_new_picture_is_refined_at_the_frame_rate_then_repeated_once_a_second() {
+        let mut p = Pacing::new();
+        let t0 = Instant::now();
+        assert_eq!(p.due(t0, 30, 1000, false, false, false), None, "nothing captured yet");
+        assert_eq!(p.due(t0, 30, 1000, true, false, false), Some(t0));
+        p.on_encode(t0, 30, true, false);
+        let interval = Duration::from_secs(1) / 30;
+        let refine = (REFINE.as_secs_f64() * 30.0).round() as u32;
+        let mut now = t0;
+        for i in 1..=refine {
+            let due = p.due(now, 30, 1000, false, true, false).unwrap();
+            // On the grid (a little early is accepted).
+            assert!(due > now && due <= t0 + interval * i, "{i}: {:?}", due - t0);
+            now = due;
+            p.on_encode(now, 30, false, false);
+        }
+        // Refined: a static screen is repeated after IDLE_REPEAT.
+        assert_eq!(p.due(now, 30, 1000, false, true, false), Some(now + IDLE_REPEAT));
+        // A keyframe request or a new picture doesn't wait for that.
+        assert!(p.due(now, 30, 1000, false, true, true).unwrap() <= now + interval);
+        assert!(p.due(now, 30, 1000, true, true, false).unwrap() <= now + interval);
+        // A recovery keyframe on a static screen re-triggers refinement at the frame rate.
+        p.on_encode(now + interval, 30, false, true);
+        assert!(p.due(now + interval, 30, 1000, false, true, false).unwrap() <= now + interval * 2);
+    }
+
+    #[test]
+    fn encoding_waits_while_the_link_is_backlogged() {
+        let mut p = Pacing::new();
+        let t0 = Instant::now();
+        // 1000 kbps drains 125 000 B/s; up to MAX_BACKLOG of that may be waiting.
+        p.on_encode(t0, 30, true, false);
+        p.on_output(t0, 60_000, false, 1000);
+        let allowed = MAX_BACKLOG.as_secs_f64() * 125_000.0;
+        let clear = t0 + Duration::from_secs_f64((60_000.0 - allowed) / 125_000.0);
+        let later = t0 + 10 * MS;
+        assert!(close(p.due(later, 30, 1000, true, true, false).unwrap(), clear));
+        // Drains at the current bitrate: twice as fast at 2000 kbps.
+        let clear2 = t0 + Duration::from_secs_f64((60_000.0 - 2.0 * allowed) / 250_000.0);
+        assert!(close(p.due(later, 30, 2000, true, true, false).unwrap(), clear2));
+        // Off: only the frame grid applies.
+        let mut off = Pacing::tuned(REFINE, Duration::MAX, None);
+        off.on_encode(t0, 30, true, false);
+        off.on_output(t0, 60_000, false, 1000);
+        assert!(off.due(later, 30, 1000, true, true, false).unwrap() <= t0 + Duration::from_secs(1) / 30);
+    }
+
+    #[test]
+    fn keyframe_requests_are_ignored_until_the_last_keyframe_had_time_to_arrive() {
+        let mut p = Pacing::new();
+        let t0 = Instant::now();
+        assert!(p.keyframe_request_useful(t0));
+        p.on_encode(t0, 30, true, false);
+        // Even before async encoder output arrives, a duplicate request for frame 0 is suppressed.
+        assert!(!p.keyframe_request_useful(t0 + 10 * MS));
+        // 62 500 B at 1000 kbps: through at +0.5 s.
+        p.on_output(t0, 62_500, true, 1000);
+        let through = t0 + Duration::from_millis(500);
+        assert!(!p.keyframe_request_useful(through));
+        assert!(!p.keyframe_request_useful(through + KEYFRAME_REQUEST_SLACK - MS));
+        assert!(p.keyframe_request_useful(through + KEYFRAME_REQUEST_SLACK + MS));
+        // Deltas don't move it.
+        p.on_output(t0 + 100 * MS, 10_000, false, 1000);
+        assert!(p.keyframe_request_useful(through + KEYFRAME_REQUEST_SLACK + MS));
+        // Without slack, every request is honored.
+        let mut all = Pacing::tuned(REFINE, MAX_BACKLOG, None);
+        all.on_output(t0, 62_500, true, 1000);
+        assert!(all.keyframe_request_useful(t0));
     }
 }

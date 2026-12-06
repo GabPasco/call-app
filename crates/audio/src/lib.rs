@@ -33,6 +33,10 @@ mod share;
 /// plus packet overhead (50 datagrams a second). Budget it out of the video bitrate.
 pub const SHARE_AUDIO_KBPS: u32 = codec::SHARE_BITRATE as u32 / 1000 + 20;
 
+/// Bandwidth voice uses on the wire while unmuted, kbps: the Opus target plus packet
+/// overhead (50 datagrams a second). The app budgets screen sharing around it.
+pub const VOICE_KBPS: u32 = codec::BITRATE as u32 / 1000 + 20;
+
 /// Which devices to use. `None` means the system default.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioConfig {

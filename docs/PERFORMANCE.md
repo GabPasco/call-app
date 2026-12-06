@@ -18,7 +18,7 @@ Treat the rules below as hard engineering constraints.
    - Only read/write lock-free `ringbuf` queues, update atomics (`Ordering::Relaxed`), and unpark `audio-worker`.
 2. **Fixed internal format:**
    - Resample all devices to **48 kHz** on `audio-worker` via `rubato` (avoids 44.1 vs 48 kHz distortion).
-   - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 128 kbps Opus music mode.
+   - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 96 kbps Opus music mode.
 3. **Bounded queues & latency drain:**
    - Capture backlog capped (`MAX_CAPTURE_BACKLOG = 10` frames); excess captured audio is dropped instead of adding permanent delay.
    - Incoming packet queue bounded (`INCOMING_QUEUE = 256`).
@@ -27,6 +27,7 @@ Treat the rules below as hard engineering constraints.
 4. **Voice priority:**
    - Audio travels over unreliable QUIC datagrams independent of video streams.
    - Shared audio bitrate (`SHARE_AUDIO_KBPS`) is subtracted from video's target budget, never from voice.
+   - Under the call's `1.5 Mbps` send cap, QUIC packs datagrams ahead of stream data, so voice still goes out first when the pacer is the bottleneck.
 
 ## 3. GPU Video Hot-Path Rules (`crates/video/src/win/`, `crates/app/src/ui/video.rs`)
 
@@ -37,7 +38,7 @@ Windows.Graphics.Capture (free-threaded frame pool, BGRA D3D11 texture)
   → D3D11 Video Processor (dedicated GPU video engine — NOT the 3D queue!)
       scales, letterboxes, converts BGRA → NV12 (limited-range BT.601)
   → Async Media Foundation Hardware MFT (NVENC / AMF / Quick Sync)
-      low-latency, CBR, 0 B-frames, IDR on demand, AV1 / HEVC / H.264, up to 240 fps
+      low-latency, CBR, 0 B-frames, IDR on demand, AV1 / HEVC / H.264, up to 4K / 60 fps
 ```
 
 Critical invariants:
@@ -45,6 +46,7 @@ Critical invariants:
 - **Stay on the D3D11 Video Processor**, not 3D compute/pixel shaders, so we don't contend with foreground apps on the 3D queue.
 - **Async MFT credit flow:** Hardware MFTs are asynchronous (`METransformNeedInput` / `METransformHaveOutput`). Cycle through a small texture pool (`POOL = 6`, `MAX_IN_FLIGHT = 4`) so we never overwrite a surface still being read by the hardware encoder.
 - **Freshness, pacing & static screens (`sharer.rs`, `capture.rs`):** Capture overwrites a single latest-frame slot (never queues stale frames). The worker paces on a frame grid (bounded catch-up, no burst overshoot), waits for encoder readiness, raises Windows timer resolution (`timeBeginPeriod(1)` so 60+ fps waits don't quantize to 15.6 ms ticks), and repeats static frames every `1 s` (or immediately on keyframe request).
+- **Encoder pacing under the call cap (`sharer.rs` `Pacing`):** the worker models the link as a leaky bucket draining at the target bitrate and holds the next encode while more than `MAX_BACKLOG = 150 ms` of encoded bytes are waiting (WebRTC's frame dropper does the same), so a big frame (a page of text, a keyframe) is followed by fewer frames instead of a queue that call-net then resets. Each new picture is then re-encoded at the frame rate for `REFINE = 1 s` (counted in frames, so time held by the gate doesn't count): a static screen sharpens to near-lossless within a second instead of keeping the first, bitrate-starved encode. Keyframe requests that arrive while the last keyframe is still draining are ignored (see `docs/PROTOCOL.md`). openh264 runs in timestamp rate control (`RC_TIMESTAMP_MODE`) because frames don't come at a fixed rate; encoder timestamps are strictly increasing.
 - **Win32/COM traps (`win/mod.rs`, `win/decoder.rs`):** `Agile<T>` is only sound for the multithread-protected D3D11 objects and free-threaded MF transforms it wraps — never generalize it to arbitrary COM interfaces. Mapped NV12 decode surfaces have driver row pitch, coded padding, and visible cropping; always pack through `copy_planes`.
 - **Probe by opening (`probe_encoders`):** Always probe hardware encoders by actually opening them on the D3D11 device (done once on the `codec-probe` startup thread and cached in `OnceLock`), because registered MFTs can still refuse the GPU.
 - **CPU fallback (`openh264`):** Only when no hardware encoder exists or `CALL_VIDEO_SOFTWARE=1` is set. Capped at `SOFTWARE_MAX_FPS` (60 fps). Keep it working and tested!
@@ -58,7 +60,8 @@ Critical invariants:
 
 ## 4. Network & Build Performance Rules
 
-- **QUIC BBRv3:** Keep `Bbr3Config` enabled on `call_net`'s transport config. Do not revert to Cubic (Cubic fills router buffers and causes latency spikes on high-bitrate shares).
+- **QUIC BBRv3:** Keep `Bbr3Config` enabled on `call_net`'s transport config. Do not revert to Cubic (Cubic fills router buffers and causes latency spikes on screen shares).
+- **`1.5 Mbps` send cap:** Every call is capped at `call_net::MAX_SEND_KBPS` by clamping BBRv3's pacing rate (`crates/net/src/rate_cap.rs`). Keep media budgets (`VOICE_KBPS` + `SHARE_MAX_BITRATE_KBPS` + ~8% overhead) under it so encoders, not the pacer, decide what is dropped; a compile-time assert in `crates/app/src/config.rs` enforces this.
 - **Keep `noq-proto` version aligned with `iroh`** in `crates/net/Cargo.toml` so `ControllerFactory` matches.
 - **Dev profile optimization (`Cargo.toml`):** `[profile.dev.package."*"]`, `call-video`, and `call-audio` MUST remain `opt-level = 3`. Without this, software scaling/codecs take hundreds of milliseconds per frame in debug builds.
 - **Release LTO:** `[profile.release]` uses `lto = "thin"` for fast binaries without slow full-LTO compile times.
@@ -80,15 +83,25 @@ Before shipping changes to audio, video, or networking hot paths:
    $env:CALL_VIDEO_SOFTWARE = "1"; cargo run --release -p call-app -- --profile a host --share 0
    Remove-Item Env:CALL_VIDEO_SOFTWARE
    ```
-3. **Use built-in component checks & stats overlay:**
+3. **Run the screen-share quality harness (`crates/video/src/quality/`)** after changing pacing, rate control, encoder settings or call-net's video sending. It shares synthetic desktop content (code editor and document page flips, typing, scrolling, a video in a window) end to end on a simulated clock, through the real openh264 encoder, `Pacing`, bitrate controller and decoder over a link with the call's 1.5 Mbps budget and call-net's reset and ordering rules, and scores every displayed picture against what was captured (PSNR and SSIM on luma, plus the 1st-percentile SSIM window that catches blurred text), with settle time after changes, capture-to-display latency and the share of pictures shown. Fast regression tests run with the normal suite; the matrix compares variants (`legacy` = before the harness, `default` = shipped, plus knobs such as `gate100`, `refine500`, `rcbr`, `cxmed`; see `quality::variant`):
+   ```powershell
+   cargo test -p call-video --release quality_matrix -- --ignored --nocapture
+   $env:QUALITY_SCENES = "video,scroll"; $env:QUALITY_SIZES = "1920x1080"; $env:QUALITY_FPS = "30"
+   $env:QUALITY_VARIANTS = "legacy,default,gate100"
+   cargo test -p call-video --release quality_matrix -- --ignored --nocapture
+   # One run with a per-frame trace (encodes, resets, arrivals, controller)
+   $env:QUALITY_TRACE = "1"; cargo test -p call-video --release quality_trace -- --ignored --nocapture
+   ```
+   On Windows, `hardware_share_quality` runs the same scenes through the GPU converter, hardware encoder and Media Foundation decoder.
+4. **Use built-in component checks & stats overlay:**
    ```powershell
    cargo run --release -p call-audio --example loopback
    cargo run --release -p call-audio --example share_audio -- --pid <pid> --play
    cargo run --release -p call-video --example capture_test
    ```
-4. **Watch live call stats & inspect JSONL call logs** (in-call stats overlay, CLI `--share` stats, or `call-app logs`):
+5. **Watch live call stats & inspect JSONL call logs** (in-call stats overlay, CLI `--share` stats, or `call-app logs`):
    - Path (`direct` vs `relay`), RTT / ping, packet loss %, cwnd
    - Audio jitter buffer (buffered/target/ring ms), lost/late/dropped packets, FEC/PLC/silence/compressed frames, cpal input overruns & output underruns, shared audio TX/RX health
    - Video encoder (`AV1 / HEVC / H.264` hardware vs `openh264`), send/recv fps, target vs actual kbps, capture/queue/in-flight dropped frames, decoder errors & keyframe requests
    - Inspect saved per-call JSONL logs via `call-app logs` (or `call-app logs --latest`) — logging runs on a dedicated `call-log` thread fed by a bounded non-blocking `try_send` channel (zero allocations/locks on `cpal` callbacks and zero disk I/O on media/UI/Tokio threads).
-5. **Check GPU/CPU impact alongside a heavy 3D workload** whenever changing capture, D3D11/MF, or `wgpu` shader code.
+6. **Check GPU/CPU impact alongside a heavy 3D workload** whenever changing capture, D3D11/MF, or `wgpu` shader code.

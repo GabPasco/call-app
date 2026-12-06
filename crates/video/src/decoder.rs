@@ -386,6 +386,12 @@ impl DecodeState {
         !self.pending.is_empty()
     }
 
+    /// The next frame id decodable without a gap (the last decoded id + 1).
+    #[cfg(test)]
+    pub(crate) fn next_expected(&self) -> Option<u32> {
+        self.expected
+    }
+
     pub(crate) fn handle(&mut self, f: &EncodedFrame, now: Instant) -> Vec<Outcome> {
         let mut out = Vec::new();
         if let Some(exp) = self.expected

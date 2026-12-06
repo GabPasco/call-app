@@ -6,7 +6,7 @@ Read this file first before planning or editing code. Keep changes simple, fast,
 
 **call-app** is a **performance-first** native Rust peer-to-peer voice and screen-sharing desktop app.
 
-- **Today (shipped):** 1:1 end-to-end encrypted P2P voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 240 fps, with software fallback) and shared app/system audio on Windows, using `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
+- **Today (shipped):** 1:1 end-to-end encrypted P2P voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 4K / 60 fps, with software fallback) and shared app/system audio on Windows, using `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
 - **Vision (North Star):** **Small-group** calls and **multi-platform** support (Windows, Linux, macOS) with **low latency**, **minimal CPU/GPU overhead**, and clean, unobtrusive desktop UX (push-to-talk, global hotkeys, per-app audio, echo cancellation). No mandatory accounts, no heavy browser/Electron shell, no server bloat.
 
 When making design choices, build cleanly for today's scope while keeping crate boundaries and abstractions ready for small groups and multiple OS backends. See [docs/VISION.md](docs/VISION.md).
@@ -16,10 +16,11 @@ When making design choices, build cleanly for today's scope while keeping crate 
 1. **Keep system overhead near zero.** Avoid contending with other demanding apps or 3D workloads. On the hardware sending path, screen capture, scaling/color conversion, and encoding stay on the GPU's video engine (no CPU pixel loops, not the 3D render queue); keep the bounded `openh264` software fallback working. On the receiving side, decode to NV12 and convert to RGB in the `wgpu` shader.
 2. **Real-time audio safety.** `cpal` audio callbacks must NEVER allocate, lock mutexes, block, or touch async code. Communicate only through lock-free ring buffers (`ringbuf`) and atomics.
 3. **Voice always beats video.** Audio uses unreliable QUIC datagrams (20 ms Opus frames + PLC, never retransmitted). Video yields bandwidth to voice and shared audio (`SHARE_AUDIO_KBPS`).
-4. **Drop stale video; never build lag.** Each video frame gets its own unidirectional QUIC stream; stale/backlogged frames are reset in flight rather than queued behind a slow link.
+4. **Drop stale video; never build lag.** Each video frame gets its own unidirectional QUIC stream, sent in order; frames that are late against the link's rate, or backlogged, are reset in flight rather than queued behind a slow link. Frames still on schedule are never reset (that costs a keyframe), and the share worker stops encoding while the link is backlogged.
 5. **Keep heavy work off the UI and tokio threads.** Audio DSP/coding, video capture/encode, and video decode run on dedicated OS threads. `call_net::Call` methods must stay sync and non-blocking.
 6. **Respect crate boundaries and `CONTRACT:` APIs.** `call-proto`, `call-net`, `call-audio`, and `call-video` expose small, explicit public APIs consumed by `call-app`. Keep OS-specific code isolated behind crate internals (`#[cfg(windows)]`, etc.) so Linux/macOS backends can plug in cleanly.
 7. **Wire compatibility is explicit.** Any incompatible change to `crates/proto` MUST bump `PROTOCOL_VERSION` and update [docs/PROTOCOL.md](docs/PROTOCOL.md).
+8. **Stay under the 1.5 Mbps call cap.** Each call sends at most `call_net::MAX_SEND_KBPS` (BBRv3's pacing rate is clamped, sized for the public relays). New traffic must fit the budget in `crates/app/src/config.rs` (voice + `SHARE_MAX_BITRATE_KBPS` + overhead); don't raise share ceilings or add >60 fps options without revisiting it.
 
 ## Workspace map
 
@@ -72,6 +73,7 @@ Build notes:
 - `.cargo/config.toml` points `CMAKE` at Visual Studio's bundled CMake for `libopus`. CI overrides `CMAKE=cmake`.
 - Set `RUST_LOG=debug` for detailed diagnostics.
 - `crates/net/tests/online.rs` and hardware video tests depend on network/GPU availability; check individual test expectations before assuming a failure is a regression.
+- Changes to video pacing, rate control, encoder settings or call-net's video sending must be checked with the screen-share quality harness (`crates/video/src/quality/`, see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)): its fast regression tests run with `cargo test -p call-video`; compare before/after with `cargo test -p call-video --release quality_matrix -- --ignored --nocapture`.
 
 ## Working rules for agents
 

@@ -55,24 +55,43 @@ impl ShareResolution {
     }
 }
 
-/// Frame rates offered in settings. Above 60 needs a hardware encoder; without
-/// one the share runs at 60.
-pub const SHARE_FPS_CHOICES: [u32; 7] = [15, 30, 60, 90, 120, 144, 240];
+/// Frame rates offered in settings. 60 fps is the most a share runs at
+/// ([`call_video::HARDWARE_MAX_FPS`]).
+pub const SHARE_FPS_CHOICES: [u32; 3] = [15, 30, 60];
 
-/// Lowest and highest manual bitrate caps accepted for screen sharing (kbps).
+/// Lowest and highest manual bitrate caps accepted for screen sharing (kbps), video
+/// and its sound together. The highest is the share's slice of the call's hard cap
+/// ([`call_net::MAX_SEND_KBPS`], 1.5 Mbps, what the relays carry) once voice and
+/// QUIC packet overhead are set aside.
 pub const SHARE_MIN_BITRATE_KBPS: u32 = 300;
-pub const SHARE_MAX_BITRATE_KBPS: u32 = 50_000;
+pub const SHARE_MAX_BITRATE_KBPS: u32 = 1_300;
+
+// Share + voice + ~8% packet overhead must fit under the transport cap, so the
+// encoders, not the pacer, decide what gets dropped.
+const _: () = assert!(
+    SHARE_MAX_BITRATE_KBPS + call_audio::VOICE_KBPS + call_net::MAX_SEND_KBPS / 12
+        <= call_net::MAX_SEND_KBPS
+);
 
 /// Bitrate ceiling choices offered in settings (`None` = automatic).
-pub const SHARE_BITRATE_CHOICES: [Option<u32>; 7] = [
+pub const SHARE_BITRATE_CHOICES: [Option<u32>; 5] = [
     None,
-    Some(2_000),
-    Some(4_000),
-    Some(8_000),
-    Some(15_000),
-    Some(25_000),
-    Some(50_000),
+    Some(500),
+    Some(750),
+    Some(1_000),
+    Some(SHARE_MAX_BITRATE_KBPS),
 ];
+
+/// Tooltip for the bitrate setting: what the cap is and why.
+pub fn share_bitrate_hint() -> String {
+    format!(
+        "Upper limit for screen-share bandwidth (video and its sound). Auto adapts to your \
+         link. A call never sends more than {}, what relay servers carry, so a share gets \
+         up to {}.",
+        share_bitrate_label(Some(call_net::MAX_SEND_KBPS)),
+        share_bitrate_label(Some(SHARE_MAX_BITRATE_KBPS)),
+    )
+}
 
 /// Human-readable label for a bitrate cap choice.
 pub fn share_bitrate_label(kbps: Option<u32>) -> String {
@@ -433,7 +452,7 @@ mod tests {
             share_max_resolution: ShareResolution::P1440,
             share_fps: 15,
             share_codec: ShareCodec::Hevc,
-            share_max_bitrate_kbps: Some(8_000),
+            share_max_bitrate_kbps: Some(1_000),
             always_on_top: true,
             show_stats: true,
             update_channel: UpdateChannel::Beta,
@@ -478,6 +497,30 @@ mod tests {
         assert_eq!(cfg.share_codec, ShareCodec::Auto);
         assert!(cfg.denoise);
         let _ = fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn old_high_share_settings_are_brought_under_the_cap() {
+        let store = temp_store("old-share");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), "share_fps = 240\nshare_max_bitrate_kbps = 50000\n").unwrap();
+        let cfg = store.load();
+        assert_eq!(cfg.share_fps, 60);
+        assert_eq!(cfg.share_max_bitrate_kbps, Some(SHARE_MAX_BITRATE_KBPS));
+        let _ = fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn bitrate_choices_fit_the_budget() {
+        assert_eq!(*SHARE_FPS_CHOICES.last().unwrap(), call_video::HARDWARE_MAX_FPS);
+        for kbps in SHARE_BITRATE_CHOICES.iter().flatten() {
+            assert!((SHARE_MIN_BITRATE_KBPS..=SHARE_MAX_BITRATE_KBPS).contains(kbps));
+        }
+        assert_eq!(share_bitrate_label(Some(750)), "750 kbps");
+        assert_eq!(share_bitrate_label(Some(1_000)), "1 Mbps");
+        assert_eq!(share_bitrate_label(Some(SHARE_MAX_BITRATE_KBPS)), "1.3 Mbps");
+        let hint = share_bitrate_hint();
+        assert!(hint.contains("1.5 Mbps") && hint.contains("1.3 Mbps"), "{hint}");
     }
 
     #[test]

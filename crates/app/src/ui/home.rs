@@ -8,7 +8,7 @@ use crate::call::logic::{normalize_target, short_id};
 use crate::call::{CallInfo, Command, Phase, UiState};
 use crate::config::{
     Contact, SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution,
-    share_bitrate_label,
+    share_bitrate_hint, share_bitrate_label,
 };
 
 const CONTENT_MAX_WIDTH: f32 = 960.0;
@@ -1026,9 +1026,7 @@ impl App {
 
                 let br_label = ui
                     .label(RichText::new("Max bitrate").color(theme::TEXT_WEAK))
-                    .on_hover_text(
-                        "Upper limit for screen-share bandwidth. Auto adapts to your link.",
-                    );
+                    .on_hover_text(share_bitrate_hint());
                 let br_text = share_bitrate_label(max_bitrate);
                 let combo = egui::ComboBox::from_id_salt(ui.scope_id().with("share_bitrate"))
                     .selected_text(&br_text)

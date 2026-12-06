@@ -5,7 +5,7 @@ Performance-first peer-to-peer voice calls and GPU-accelerated screen sharing, w
 - **Direct P2P** over QUIC (BBRv3) using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
 - **Voice**: Opus at 48 kHz (20 ms datagrams), adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
-- **Screen share**: a monitor or a single window up to 4K / 240 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11)
+- **Screen share**: a monitor or a single window up to 4K / 60 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11)
 - **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
 
 See [docs/VISION.md](docs/VISION.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the vision and design (and [AGENTS.md](AGENTS.md) if you are a coding agent working on this repo).
@@ -126,6 +126,6 @@ Set `RUST_LOG=debug` for detailed logs.
 - A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the caller retries for up to 30 s
 - If you both call each other at the same moment, both calls are declined as busy. One of you should call again.
 - Uses the public n0 relay servers for discovery and fallback. You can self-host [`iroh-relay`](https://github.com/n0-computer/iroh) instead.
-- Relayed calls have much less bandwidth than direct ones. If a call stays relayed for 20 s and Windows Firewall blocks (or has no rule for) call-app, the call screen offers **Allow in firewall**: one administrator prompt adds an inbound UDP allow rule for this exe only and disables (doesn't delete) any rule that blocks its UDP, so you can undo it in Windows Firewall's settings. It can't help when the other side's network (CGNAT, symmetric NAT, VPN) prevents a direct path.
+- Calls are capped at 1.5 Mbps so they work over relays, but relayed calls still add latency and can suffer relay contention. If a call stays relayed for 20 s and Windows Firewall blocks (or has no rule for) call-app, the call screen offers **Allow in firewall**: one administrator prompt adds an inbound UDP allow rule for this exe only and disables (doesn't delete) any rule that blocks its UDP, so you can undo it in Windows Firewall's settings. It can't help when the other side's network (CGNAT, symmetric NAT, VPN) prevents a direct path.
 - Sharing a screen's or window's sound needs Windows 11 (WASAPI process loopback, build 20348+). Otherwise the share goes on without sound and a notice says so.
 - A window's sound is the sound of its app (its process and child processes). Sharing one browser window sends the sound of all of that browser's tabs. Sharing a whole screen sends every app's sound except call-app's own, so the call doesn't echo back.

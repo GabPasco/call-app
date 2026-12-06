@@ -18,8 +18,8 @@ use crate::capture::TimerResolution;
 use crate::sharer::{Backend, Captured, Pipeline, PipelineConfig, Shared};
 use crate::{EncodedFrame, ShareSettings, ShareStats};
 
-/// Hardware encoders handle this; the receiver's display usually is the limit.
-pub(crate) const GPU_MAX_FPS: u32 = 240;
+/// Highest rate the GPU path runs at (see [`crate::HARDWARE_MAX_FPS`]).
+pub(crate) const GPU_MAX_FPS: u32 = crate::HARDWARE_MAX_FPS;
 
 /// Hardware encoders that actually open on the GPU shares run on, best codec
 /// first, with their names. Opening (not just enumerating) weeds out MFTs that are
