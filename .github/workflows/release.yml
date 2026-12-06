@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     env:
       # .cargo/config.toml points CMAKE at a local Visual Studio install; the runner
       # has CMake on PATH, and an existing env var wins over [env] there.
