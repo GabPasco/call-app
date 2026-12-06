@@ -409,7 +409,7 @@ fn hardware_share_quality() {
     let variants =
         crate::quality::env_list("QUALITY_VARIANTS").unwrap_or_else(|| vec!["legacy".into(), "default".into()]);
     println!("{}", sim::Report::header());
-    for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+    'codec: for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
         if !super::decoder::available(codec) {
             eprintln!("no Media Foundation {} decoder: skipping", codec.name());
             continue;
@@ -421,7 +421,7 @@ fn hardware_share_quality() {
                         let cfg = crate::quality::variant(SimConfig::capped(kind, w, h, fps), v);
                         let Some(mut hw) = HardwareShare::open(codec, w, h, fps, cfg.start_kbps) else {
                             eprintln!("no hardware {} encoder: skipping", codec.name());
-                            break;
+                            continue 'codec;
                         };
                         let mut r = sim::run(&cfg, &mut hw, DecoderChoice::Auto);
                         r.label = format!("{v} {}", codec.name());

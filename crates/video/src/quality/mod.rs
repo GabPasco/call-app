@@ -139,6 +139,7 @@ pub(crate) fn variant(base: SimConfig, spec: &str) -> SimConfig {
             c.rtt_ms = ms as u32;
         } else if let Some(k) = num("link") {
             c.link_kbps = k as u32;
+            c.path_kbps = (k as u32 * 5 / 4).max(k as u32);
         } else if let Some(d) = num("rdiv") {
             c.repeat_divisor = d as u32;
         } else if let Some(d) = num("cut") {
@@ -222,6 +223,7 @@ mod tests {
         cfg.max_kbps = 20_000;
         cfg.start_kbps = 20_000;
         cfg.link_kbps = 100_000;
+        cfg.path_kbps = 100_000;
         let r = run_software(&cfg, "lossless");
         assert!(r.ssim > 0.97 && r.psnr > 38.0, "{r:?}");
         assert_eq!(r.link_drops, 0, "{r:?}");

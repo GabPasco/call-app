@@ -229,7 +229,6 @@ struct Origin {
     y: Arc<Vec<u8>>,
     version: u64,
     captured_us: u64,
-    new_picture: bool,
 }
 
 /// One decoded picture as the viewer saw it.
@@ -328,8 +327,8 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 bgra_to_i420(&src.bgra.px, w, h, &mut src.yuv);
                 current = Some((Arc::new(src.yuv.y().to_vec()), v, captured));
             }
-            pacing.on_encode(at(t), fps, new_picture);
             let keyframe = std::mem::take(&mut keyframe_requested);
+            pacing.on_encode(at(t), fps, new_picture, keyframe);
             if let Some((data, is_key)) = encoder.encode(&src, t / 1000, keyframe, new_picture, kbps, fps) {
                 pacing.on_output(at(t), data.len() as u64, is_key, kbps);
                 let (y, version, captured_us) = current.clone().expect("picture");
@@ -345,13 +344,14 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 keyframes += usize::from(is_key);
                 bytes_total += frame.data.len() as u64;
                 sent_log.push((t, frame.data.len()));
-                viewer.origins.insert(frame.frame_id, Origin { y, version, captured_us, new_picture });
+                viewer.origins.insert(frame.frame_id, Origin { y, version, captured_us });
                 // call-net: a keyframe resets everything in flight; a delta resets
                 // late deltas, or old ones while the link is backlogged. A frame whose
                 // bytes were all sent still arrives, but counts as dropped.
                 queue.retain(|q| q.sent_us.is_none_or(|s| s + rtt_us > t));
                 // call-net counts on 80% of BBR's estimate for video (`VIDEO_RATE_SHARE`).
                 let rate = cfg.rate_aware_resets.then(|| f64::from(cfg.path_kbps) * 125.0 * 0.8);
+                cap_queue_done_us(&mut queue, t, rate);
                 let resets = inflight_resets(&queue, is_key, t, rtt_us, rate);
                 let before = queue.len();
                 let mut i = 0;
@@ -363,6 +363,7 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                     }
                     !reset
                 });
+                cap_queue_done_us(&mut queue, t, rate);
                 let dropped = before - queue.len();
                 if trace {
                     println!(
@@ -471,6 +472,19 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
     report
 }
 
+/// Mirrors `cap_inflight_done_at` in `crates/net/src/tasks.rs`.
+fn cap_queue_done_us(queue: &mut VecDeque<Queued>, t: u64, rate: Option<f64>) {
+    let Some(r) = rate else { return };
+    let mut prefix = 0.0;
+    for q in queue {
+        prefix += q.bytes;
+        let cap = t as f64 + prefix / r * 1e6;
+        if q.done_us > cap {
+            q.done_us = cap;
+        }
+    }
+}
+
 /// Mirrors `select_inflight_resets` in `crates/net/src/tasks.rs`: which in-flight
 /// frames (oldest first) a new frame resets. `rate`: the path's send rate estimate in
 /// bytes/s, from which each frame's unsent bytes follow (`None`: all of them).
@@ -532,7 +546,7 @@ impl Viewer {
                         ssim_p1: s.p1,
                         version: origin.version,
                     });
-                    if origin.new_picture && self.versions_shown.insert(origin.version) {
+                    if self.versions_shown.insert(origin.version) {
                         self.latencies.push((t - origin.captured_us) as f64 / 1000.0);
                     }
                 }

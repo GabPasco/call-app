@@ -31,6 +31,7 @@ pub(crate) const CPU_MAX_FPS: u32 = 60;
 
 /// Something captured, waiting in the slot for the encoder.
 pub(crate) trait Captured: Send + 'static {
+    #[allow(dead_code)]
     fn captured_at(&self) -> Instant;
 }
 
@@ -181,7 +182,9 @@ impl Delivery {
         c.encoded.fetch_add(1, Ordering::Relaxed);
         c.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         if frame.keyframe {
-            c.keyframes.fetch_add(1, Ordering::Relaxed);
+            // Release pairs with Acquire in `Worker::fold_output` so observing a new
+            // keyframe guarantees its bytes are already counted in `c.bytes`.
+            c.keyframes.fetch_add(1, Ordering::Release);
         }
         (self.on_frame)(frame);
     }
@@ -459,18 +462,26 @@ impl Pacing {
         Some(wanted.max(clear))
     }
 
-    /// Record an encode at `now`; `new_picture` if it carried a newly captured picture.
-    pub(crate) fn on_encode(&mut self, now: Instant, fps: u32, new_picture: bool) {
+    /// Record an encode at `now`; `new_picture` if it carried a newly captured picture,
+    /// `keyframe` if an IDR was requested.
+    pub(crate) fn on_encode(&mut self, now: Instant, fps: u32, new_picture: bool, keyframe: bool) {
+        let is_first = self.last_encode.is_none();
         self.last_encode = Some(now);
         let interval = Duration::from_secs(1) / fps.max(1);
         // Stay on the grid; when running late, allow at most half an interval of catch-up.
         let floor = now.checked_sub(interval / 2).unwrap_or(now);
         self.next_due = Some(self.next_due.map_or(now, |t| t.max(floor)) + interval);
-        self.refine_left = if new_picture {
+        self.refine_left = if new_picture || keyframe {
             (self.refine.as_secs_f64() * f64::from(fps.max(1))).round() as u32
         } else {
             self.refine_left.saturating_sub(1)
         };
+        // Suppress redundant keyframe requests while an async hardware encoder is still
+        // encoding the first frame or a requested IDR; `on_output` replaces this with
+        // the exact drain time once the bitstream arrives.
+        if is_first || keyframe {
+            self.keyframe_through = Some(self.keyframe_through.map_or(now, |t| t.max(now)));
+        }
     }
 
     /// Record encoder output (hardware encoders deliver it asynchronously).
@@ -519,26 +530,26 @@ impl<B: Backend> Worker<B> {
     }
 
     fn run(&mut self) {
-        while let Some(job) = self.next_job() {
-            let captured_at = match &job {
-                Job::New(f) => f.captured_at(),
-                Job::Repeat => Instant::now(),
-            };
+        while let Some((job, keyframe)) = self.next_job() {
             let new_picture = matches!(job, Job::New(_));
             if let Job::New(frame) = job {
                 if !self.backend.load(frame, &self.shared) {
+                    if keyframe {
+                        self.shared.keyframe_requested.store(true, Ordering::Release);
+                    }
                     continue;
                 }
                 self.have_picture = true;
             }
-            self.encode(captured_at, new_picture);
+            self.encode(new_picture, keyframe);
         }
     }
 
     /// Block until there is something to encode and the backend can take it: a new
     /// frame once the fps pacing allows it, a repeat of the last picture (static
-    /// screen or keyframe request), or `None` on stop.
-    fn next_job(&mut self) -> Option<Job<B::Frame>> {
+    /// screen or keyframe request), or `None` on stop. Also returns whether a
+    /// validated keyframe request was consumed for this encode.
+    fn next_job(&mut self) -> Option<(Job<B::Frame>, bool)> {
         let shared = self.shared.clone();
         let mut slot = shared.lock();
         loop {
@@ -554,8 +565,9 @@ impl<B: Backend> Worker<B> {
             let fps = shared.fps.load(Ordering::Acquire).max(1);
             let kbps = shared.bitrate_kbps.load(Ordering::Acquire);
             self.fold_output(now, kbps);
+            let useful = self.pacing.keyframe_request_useful(now);
             let mut keyframe = shared.keyframe_requested.load(Ordering::Acquire);
-            if keyframe && !self.pacing.keyframe_request_useful(now) {
+            if keyframe && !useful {
                 tracing::debug!("keyframe request while the last keyframe is still in flight; ignored");
                 shared.keyframe_requested.store(false, Ordering::Release);
                 keyframe = false;
@@ -569,7 +581,9 @@ impl<B: Backend> Worker<B> {
             };
             if now >= wait_until {
                 if self.backend.ready() {
-                    return Some(slot.latest.take().map_or(Job::Repeat, Job::New));
+                    let consume_keyframe =
+                        if useful { shared.keyframe_requested.swap(false, Ordering::AcqRel) } else { false };
+                    return Some((slot.latest.take().map_or(Job::Repeat, Job::New), consume_keyframe));
                 }
                 // The encoder is busy; it wakes us when it wants input. The timeout
                 // is only a safety net.
@@ -583,7 +597,11 @@ impl<B: Backend> Worker<B> {
     /// Fold encoder output since the last call into the pacing backlog.
     fn fold_output(&mut self, now: Instant, kbps: u32) {
         let c = &self.shared.counters;
-        let seen = (c.bytes.load(Ordering::Relaxed), c.keyframes.load(Ordering::Relaxed));
+        // Load keyframes (Acquire) before bytes so a keyframe is never observed
+        // ahead of its byte count (pairs with Release in `Delivery::deliver`).
+        let keyframes = c.keyframes.load(Ordering::Acquire);
+        let bytes = c.bytes.load(Ordering::Relaxed);
+        let seen = (bytes, keyframes);
         if seen != self.seen_output {
             let (bytes, keyframes) = (seen.0 - self.seen_output.0, seen.1 - self.seen_output.1);
             self.pacing.on_output(now, bytes, keyframes > 0, kbps);
@@ -591,15 +609,15 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    fn encode(&mut self, captured_at: Instant, new_picture: bool) {
+    fn encode(&mut self, new_picture: bool, keyframe: bool) {
         let now = Instant::now();
         let fps = self.shared.fps.load(Ordering::Acquire).max(1);
-        self.pacing.on_encode(now, fps, new_picture);
-        let keyframe = self.shared.keyframe_requested.swap(false, Ordering::AcqRel);
-        // Repeats are stamped "now" and a new picture with its capture time, which can
-        // be earlier: keep timestamps increasing (rate control and Media Foundation
-        // sample times expect that).
-        let ts = captured_at.saturating_duration_since(self.start).as_millis() as u64;
+        self.pacing.on_encode(now, fps, new_picture, keyframe);
+        // Stamp with the encode time (strictly increasing) so timestamp-based rate
+        // control (openh264 `RateControlMode::Timestamp`) and Media Foundation sample
+        // times see actual inter-encode intervals rather than a stale capture time from
+        // before a backlog hold-off.
+        let ts = now.saturating_duration_since(self.start).as_millis() as u64;
         let ts = self.last_ts.map_or(ts, |last| ts.max(last + 1));
         self.last_ts = Some(ts);
         self.backend.encode(ts, keyframe, self.shared.bitrate_kbps.load(Ordering::Acquire), fps);
@@ -667,7 +685,7 @@ mod pacing_tests {
         let t0 = Instant::now();
         assert_eq!(p.due(t0, 30, 1000, false, false, false), None, "nothing captured yet");
         assert_eq!(p.due(t0, 30, 1000, true, false, false), Some(t0));
-        p.on_encode(t0, 30, true);
+        p.on_encode(t0, 30, true, false);
         let interval = Duration::from_secs(1) / 30;
         let refine = (REFINE.as_secs_f64() * 30.0).round() as u32;
         let mut now = t0;
@@ -676,13 +694,16 @@ mod pacing_tests {
             // On the grid (a little early is accepted).
             assert!(due > now && due <= t0 + interval * i, "{i}: {:?}", due - t0);
             now = due;
-            p.on_encode(now, 30, false);
+            p.on_encode(now, 30, false, false);
         }
         // Refined: a static screen is repeated after IDLE_REPEAT.
         assert_eq!(p.due(now, 30, 1000, false, true, false), Some(now + IDLE_REPEAT));
         // A keyframe request or a new picture doesn't wait for that.
         assert!(p.due(now, 30, 1000, false, true, true).unwrap() <= now + interval);
         assert!(p.due(now, 30, 1000, true, true, false).unwrap() <= now + interval);
+        // A recovery keyframe on a static screen re-triggers refinement at the frame rate.
+        p.on_encode(now + interval, 30, false, true);
+        assert!(p.due(now + interval, 30, 1000, false, true, false).unwrap() <= now + interval * 2);
     }
 
     #[test]
@@ -690,7 +711,7 @@ mod pacing_tests {
         let mut p = Pacing::new();
         let t0 = Instant::now();
         // 1000 kbps drains 125 000 B/s; up to MAX_BACKLOG of that may be waiting.
-        p.on_encode(t0, 30, true);
+        p.on_encode(t0, 30, true, false);
         p.on_output(t0, 60_000, false, 1000);
         let allowed = MAX_BACKLOG.as_secs_f64() * 125_000.0;
         let clear = t0 + Duration::from_secs_f64((60_000.0 - allowed) / 125_000.0);
@@ -701,7 +722,7 @@ mod pacing_tests {
         assert!(close(p.due(later, 30, 2000, true, true, false).unwrap(), clear2));
         // Off: only the frame grid applies.
         let mut off = Pacing::tuned(REFINE, Duration::MAX, None);
-        off.on_encode(t0, 30, true);
+        off.on_encode(t0, 30, true, false);
         off.on_output(t0, 60_000, false, 1000);
         assert!(off.due(later, 30, 1000, true, true, false).unwrap() <= t0 + Duration::from_secs(1) / 30);
     }
@@ -711,7 +732,9 @@ mod pacing_tests {
         let mut p = Pacing::new();
         let t0 = Instant::now();
         assert!(p.keyframe_request_useful(t0));
-        p.on_encode(t0, 30, true);
+        p.on_encode(t0, 30, true, false);
+        // Even before async encoder output arrives, a duplicate request for frame 0 is suppressed.
+        assert!(!p.keyframe_request_useful(t0 + 10 * MS));
         // 62 500 B at 1000 kbps: through at +0.5 s.
         p.on_output(t0, 62_500, true, 1000);
         let through = t0 + Duration::from_millis(500);

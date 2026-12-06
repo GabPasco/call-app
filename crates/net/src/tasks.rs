@@ -360,10 +360,32 @@ fn expected_done(after: Option<Instant>, sent_at: Instant, bytes: u64, rate: Opt
     }
 }
 
+/// Upper-bound each in-flight frame's `done_at` by the time to drain the frames still
+/// present in `in_flight` starting from `now`. Everything ahead of `in_flight[0]` has
+/// already been acknowledged or reset, so no remaining frame can legitimately finish
+/// later than `now + prefix_bytes / rate`. This prevents unbounded drift when video
+/// encodes above `VIDEO_RATE_SHARE × bandwidth_estimate`, clears stale startup rates
+/// once BBR converges, and removes phantom delay after resets, while leaving frames
+/// already past `done_at` untouched.
+fn cap_inflight_done_at(in_flight: &mut [Sending], now: Instant, rate: Option<u64>) {
+    let Some(r) = rate else { return };
+    let mut prefix_bytes: u64 = 0;
+    for f in in_flight {
+        prefix_bytes = prefix_bytes.saturating_add(f.bytes);
+        let cap = now + Duration::from_secs_f64(prefix_bytes as f64 / r as f64);
+        if f.done_at > cap {
+            f.done_at = cap;
+        }
+    }
+}
+
 /// Decide which indices in `in_flight` (ordered oldest-first) should be reset when a new
 /// frame with `new_keyframe` arrives. `rate` is the path's estimated send rate in
 /// bytes/s, if known. Pure helper so `video_sender`'s delta-budget and oldest-first
 /// shedding rules are directly unit-testable.
+///
+/// Note: `crates/video/src/quality/sim.rs` mirrors these reset rules for the offline
+/// quality harness — keep the two in sync when changing them.
 fn select_inflight_resets(
     in_flight: &[Sending],
     new_keyframe: bool,
@@ -439,7 +461,11 @@ pub(crate) async fn video_sender(
             in_flight.retain(|f| !f.task.is_finished());
             let (rtt, cwnd, rate) = path_rtt_cwnd_rate(&conn);
             let now = Instant::now();
-            let snapshot: Vec<Sending> = in_flight.iter().map(|f| f.sending).collect();
+            let mut snapshot: Vec<Sending> = in_flight.iter().map(|f| f.sending).collect();
+            cap_inflight_done_at(&mut snapshot, now, rate);
+            for (entry, capped) in in_flight.iter_mut().zip(&snapshot) {
+                entry.sending.done_at = capped.done_at;
+            }
             for idx in select_inflight_resets(&snapshot, frame.keyframe, now, rtt, cwnd, rate) {
                 let old = &mut in_flight[idx];
                 if let Some(cancel) = old.cancel.take()
@@ -451,6 +477,16 @@ pub(crate) async fn video_sender(
                 }
             }
             in_flight.retain(|f| f.cancel.is_some());
+            if let Some(r) = rate {
+                let mut prefix_bytes: u64 = 0;
+                for entry in &mut in_flight {
+                    prefix_bytes = prefix_bytes.saturating_add(entry.sending.bytes);
+                    let cap = now + Duration::from_secs_f64(prefix_bytes as f64 / r as f64);
+                    if entry.sending.done_at > cap {
+                        entry.sending.done_at = cap;
+                    }
+                }
+            }
             if in_flight.is_empty() {
                 next_priority = VIDEO_PRIORITY;
             }
@@ -607,11 +643,49 @@ mod tests {
             &[(true, 32 * 1024, at(0)), (false, 5_000, at(70)), (false, 150, at(105)), (false, 40, at(120))],
             rate,
         );
-        assert!(select_inflight_resets(&sending[1..], false, at(250), rtt, Some(16_000), rate).is_empty());
+        let mut remaining = sending[1..].to_vec();
+        cap_inflight_done_at(&mut remaining, at(250), rate);
+        assert!(select_inflight_resets(&remaining, false, at(250), rtt, Some(16_000), rate).is_empty());
         // Recomputed as if each had the link to itself from when it was handed over,
         // they would all look late.
         let fresh = chain(&[(false, 5_000, at(70)), (false, 150, at(105)), (false, 40, at(120))], rate);
         assert_eq!(select_inflight_resets(&fresh, false, at(250), rtt, Some(16_000), rate), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn inflight_done_at_is_bounded_by_remaining_bytes() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let rate = Some(150_000); // 1.2 Mbps (80% of 1.5 Mbps cap)
+        let rtt = Duration::from_millis(40);
+
+        // 1. Continuous streaming at 1.3 Mbps (162.5 KB/s > 150 KB/s) with a 40 ms RTT:
+        //    `in_flight` never empties, yet `done_at` must not drift into the future.
+        let mut inflight: Vec<Sending> = Vec::new();
+        for i in 0..600u64 {
+            let now = at(i * 33);
+            inflight.retain(|f| now.saturating_duration_since(f.sent_at) < rtt);
+            cap_inflight_done_at(&mut inflight, now, rate);
+            let bytes = 5_417; // ~1300 kbps at 30 fps
+            let after = inflight.last().map(|f| f.done_at);
+            inflight.push(Sending { keyframe: false, bytes, sent_at: now, done_at: expected_done(after, now, bytes, rate) });
+        }
+        let end = at(600 * 33);
+        let max_ahead = inflight.last().unwrap().done_at.saturating_duration_since(end);
+        assert!(max_ahead < Duration::from_millis(120), "done_at drifted ahead by {max_ahead:?}");
+
+        // 2. A low startup rate (e.g. voice-only BBR estimate) poisons frame 0's `done_at`,
+        //    but capping recovers as soon as the path rate converges.
+        let mut poisoned = chain(&[(false, 5_000, at(0))], Some(4_000));
+        assert!(poisoned[0].done_at > at(1000));
+        cap_inflight_done_at(&mut poisoned, at(100), rate);
+        assert!(poisoned[0].done_at < at(140), "still poisoned: {:?}", poisoned[0].done_at - at(0));
+
+        // 3. Cancelling a large frame at index 0 drops its phantom delay from followers.
+        let mut piled = chain(&[(false, 60_000, at(0)), (false, 4_000, at(10))], rate);
+        piled.remove(0);
+        cap_inflight_done_at(&mut piled, at(50), rate);
+        assert!(piled[0].done_at < at(80), "phantom delay kept: {:?}", piled[0].done_at - at(0));
     }
 
     #[test]
