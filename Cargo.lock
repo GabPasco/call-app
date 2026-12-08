@@ -793,6 +793,7 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "eframe",
+ "raw-window-handle",
  "reqwest",
  "rustls",
  "semver",

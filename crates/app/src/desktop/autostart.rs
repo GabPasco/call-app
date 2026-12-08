@@ -1,9 +1,9 @@
 //! Launch at sign-in (Windows: `HKCU\...\CurrentVersion\Run`).
 //!
-//! CONTRACT (owned by the autostart agent):
+//! CONTRACT:
 //! - `sync(enabled, profile)`: make the OS entry match the config. Called once at
 //!   GUI startup and whenever the setting changes. Never fails loudly.
-//! - `state()`: what the OS currently says, for the settings UI.
+//! - `state(profile)`: what the OS currently says, for the settings UI.
 //!
 //! On Windows the entry is the `call-app` value under
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, holding

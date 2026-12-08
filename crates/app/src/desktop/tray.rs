@@ -1,6 +1,6 @@
 //! System tray icon and menu.
 //!
-//! CONTRACT (owned by the tray agent):
+//! CONTRACT:
 //! - `Tray::new(icon, size, on_action)`: create the icon on the main (event
 //!   loop) thread. `Err` if the OS has no tray we support; the caller must then
 //!   not hide the window, since nothing could bring it back.
@@ -108,32 +108,34 @@ mod imp {
             }
             if status.tooltip != self.shown.tooltip {
                 let tip = truncate_utf16(&status.tooltip, TOOLTIP_MAX_UTF16);
-                if let Err(e) = self.icon.set_tooltip(Some(tip)) {
-                    // E.g. Explorer not up yet at sign-in: keep the old tooltip as
-                    // "shown" so the next call retries.
-                    tracing::debug!("tray tooltip: {e}");
-                    let old = std::mem::take(&mut self.shown.tooltip);
-                    self.shown = status.clone();
-                    self.shown.tooltip = old;
-                    return;
+                match self.icon.set_tooltip(Some(tip)) {
+                    Ok(()) => self.shown.tooltip = status.tooltip.clone(),
+                    Err(e) => {
+                        // E.g. Explorer not up yet at sign-in: keep the old tooltip
+                        // as "shown" so the next call retries, without blocking
+                        // menu updates below.
+                        tracing::debug!("tray tooltip: {e}");
+                    }
                 }
             }
-            match (self.shown.call, status.call) {
-                (None, Some(_)) => {
-                    // Right after "Open call-app".
-                    let _ = self.menu.insert(&self.mute, 1);
-                    let _ = self.menu.insert(&self.hang_up, 2);
+            if status.call != self.shown.call {
+                match (self.shown.call, status.call) {
+                    (None, Some(_)) => {
+                        // Right after "Open call-app".
+                        let _ = self.menu.insert(&self.mute, 1);
+                        let _ = self.menu.insert(&self.hang_up, 2);
+                    }
+                    (Some(_), None) => {
+                        let _ = self.menu.remove(&self.mute);
+                        let _ = self.menu.remove(&self.hang_up);
+                    }
+                    _ => {}
                 }
-                (Some(_), None) => {
-                    let _ = self.menu.remove(&self.mute);
-                    let _ = self.menu.remove(&self.hang_up);
+                if let Some(muted) = status.call {
+                    self.mute.set_text(if muted { "Unmute" } else { "Mute" });
                 }
-                _ => {}
+                self.shown.call = status.call;
             }
-            if let Some(muted) = status.call {
-                self.mute.set_text(if muted { "Unmute" } else { "Mute" });
-            }
-            self.shown = status.clone();
         }
     }
 

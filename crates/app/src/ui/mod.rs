@@ -71,6 +71,7 @@ pub fn run(
             .with_app_id("call-app")
             .with_inner_size([1000.0, 720.0])
             .with_min_inner_size([620.0, 540.0])
+            .with_active(!start_hidden)
             .with_icon(icon::icon_data()),
         ..Default::default()
     };
@@ -81,15 +82,20 @@ pub fn run(
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::apply(&cc.egui_ctx);
-            let app = App::new(
+            let mut app = App::new(
                 ctl,
                 updater,
                 &cc.egui_ctx,
                 base_title,
                 cc.wgpu_render_state.clone(),
             );
-            // Start in the tray only if there is one to come back from.
-            desktop::window::init(&cc.egui_ctx, start_hidden && app.tray.is_some());
+            // Start in the tray only if there is one to come back from. Cloak
+            // on Windows so eframe's first-frame `ShowWindow` doesn't flash a
+            // blank window before `Visible(false)` hides it.
+            if desktop::window::init(&cc.egui_ctx, start_hidden && app.tray.is_some()) {
+                desktop::window::set_cloaked(cc, true);
+                app.cloaked = true;
+            }
             Ok(Box::new(app))
         }),
     )
@@ -291,6 +297,8 @@ pub struct App {
     /// The window is being hidden this pass: still draw it, so the last frame
     /// on screen (and in the hide animation) isn't blank.
     hiding: bool,
+    /// DWM-cloaked during `--background` startup; uncloaked before showing.
+    cloaked: bool,
 }
 
 impl App {
@@ -360,6 +368,7 @@ impl App {
             tray: None,
             tray_failed: false,
             hiding: false,
+            cloaked: false,
         };
         app.sync_tray();
         app.refresh_devices(ctx);
@@ -806,27 +815,22 @@ impl App {
     }
 
     /// Ask for attention when a call comes in, and keep the window title in sync
-    /// so the taskbar shows what's going on.
-    fn window_status(&mut self, ctx: &egui::Context, state: &UiState) {
-        match &state.phase {
-            Phase::Incoming { .. } => {
-                if self.incoming_since.is_none() {
-                    self.incoming_since = Some(Instant::now());
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
-                }
+    /// so the taskbar shows what's going on. Runs from `App::logic` so minimized
+    /// windows still flash and update their title.
+    fn window_status(&mut self, ctx: &egui::Context, incoming: bool, title: String) {
+        if incoming {
+            if !desktop::window::is_hidden() && self.incoming_since.is_none() {
+                self.incoming_since = Some(Instant::now());
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
             }
-            _ => {
-                if self.incoming_since.take().is_some() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Reset,
-                    ));
-                }
-            }
+        } else if self.incoming_since.take().is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Reset,
+            ));
         }
 
-        let title = status_title(&self.base_title, state);
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
@@ -919,8 +923,8 @@ fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response 
 
 impl eframe::App for App {
     /// Runs before every `ui`, and also while the window is minimized (eframe
-    /// then skips `ui`), so closing and the tray are handled here.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// then skips `ui`), so closing, the tray, and taskbar status are handled here.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Close to tray: the title-bar X, Alt+F4 and the taskbar's "Close
         // window" hide the window and keep the app (and any call) running.
         // Quit (tray menu) and "Restart now" (update) close for real.
@@ -939,6 +943,25 @@ impl eframe::App for App {
             self.hiding = true;
         }
         self.sync_tray();
+        if self.cloaked && !desktop::window::is_hidden() {
+            desktop::window::set_cloaked(frame, false);
+            self.cloaked = false;
+        }
+        let (in_call, incoming, title) = {
+            let s = self.shared.state();
+            (
+                s.phase.is_in_call(),
+                matches!(s.phase, Phase::Incoming { .. }),
+                status_title(&self.base_title, &s),
+            )
+        };
+        if !in_call {
+            self.picker_open = false;
+            self.call_settings_open = false;
+            self.contact_name_edit = None;
+            self.remote_video.clear();
+        }
+        self.window_status(ctx, incoming, title);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -953,7 +976,6 @@ impl eframe::App for App {
         let state = self.shared.snapshot();
         self.devices.poll();
         self.sources.poll();
-        self.window_status(&ctx, &state);
         self.shortcuts(&ctx, &state);
 
         let reduce = self.reduce_motion();
@@ -989,13 +1011,6 @@ impl eframe::App for App {
                 label: call.peer_name.clone(),
                 since: Instant::now(),
             });
-        }
-
-        if !state.phase.is_in_call() {
-            self.picker_open = false;
-            self.call_settings_open = false;
-            self.contact_name_edit = None;
-            self.remote_video.clear();
         }
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));

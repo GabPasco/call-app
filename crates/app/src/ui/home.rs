@@ -864,13 +864,22 @@ impl App {
         }
         ui.add_space(6.0);
         let mut tray = self.shared.config().close_to_tray;
+        let tray_supported = cfg!(windows);
         if ui
-            .checkbox(&mut tray, "Keep running in the tray when the window is closed")
+            .add_enabled(
+                tray_supported,
+                egui::Checkbox::new(&mut tray, "Keep running in the tray when the window is closed"),
+            )
             .changed()
         {
             self.shared.edit_config(|c| c.close_to_tray = tray);
         }
         widgets::hint(ui, "Closing the window keeps call-app running in the system tray, reachable for incoming calls. Quit from the tray icon.");
+        if !tray_supported {
+            widgets::hint(ui, "Not available on this platform yet.");
+        } else if self.tray_failed {
+            widgets::hint(ui, "Couldn't create the system tray icon; closing the window will quit.");
+        }
     }
 
     /// Device pickers, noise suppression and volumes. Also used from the in-call menu.

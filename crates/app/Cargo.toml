@@ -32,6 +32,7 @@ semver = "1"
 sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 # System tray icon + its context menu (close to tray). No default features: the
 # defaults only add the Linux appindicator/GTK backend. Uses windows-sys 0.61,
@@ -41,6 +42,7 @@ tray-icon = { version = "0.28", default-features = false }
 # version as call-video's, so it adds no second copy.
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Security",
     "Win32_System_Com",

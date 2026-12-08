@@ -1,6 +1,6 @@
 //! One GUI instance per profile. A second launch wakes the first one up.
 //!
-//! CONTRACT (owned by the autostart agent):
+//! CONTRACT:
 //! - `acquire(profile, activate)`: `Some(guard)` if we are the first instance;
 //!   `None` if another instance already runs (with `activate`, it has been told
 //!   to show its window); the caller should then exit.
@@ -114,10 +114,12 @@ mod imp {
                 None
             }
         };
+        let mutex_name = HSTRING::from(mutex_name);
         // SAFETY: as above; we don't take ownership, the open handle is the lock.
-        let mutex = unsafe { CreateMutexW(None, false, &HSTRING::from(mutex_name)) };
+        let mutex = unsafe { CreateMutexW(None, false, &mutex_name) };
         // SAFETY: reads this thread's last error right after CreateMutexW, which
-        // sets ERROR_ALREADY_EXISTS on success when the mutex existed.
+        // sets ERROR_ALREADY_EXISTS on success when the mutex existed, while
+        // `mutex_name` is still alive (so HeapFree cannot clobber it).
         let existed = mutex.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let mutex = match mutex {
             Ok(h) => Some(Handle(h)),
