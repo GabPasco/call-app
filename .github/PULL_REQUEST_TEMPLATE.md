@@ -23,15 +23,17 @@ Risk labels (if applicable): breaking | hot-path | unsafe | security | release
   - *(optional: mechanical edits, boilerplate, repetitive test fixtures)*
 
 ## Invariants & Risk Checklist
-<!-- Mark untouched items as N/A, or replace with a single "N/A — no runtime invariants touched" line on docs-only/trivial PRs -->
+<!-- Mark untouched items as N/A. For docs-only PRs, replace with a single "N/A — docs-only (no runtime invariants or code tests touched)" line. -->
 - [ ] **Real-time audio safety:** no alloc, mutex, blocking, or async in `cpal` callbacks
 - [ ] **GPU/video hot-path:** hardware path stays off CPU pixel loops & 3D render queue; `openh264` fallback still works
 - [ ] **Latency & thread isolation:** voice beats video, stale video drops, heavy work stays off UI/tokio threads
 - [ ] **`unsafe` hygiene:** every new/modified `unsafe` block has a clear `// SAFETY:` comment
 - [ ] **Wire & API contracts:** incompatible `call-proto` changes bumped `PROTOCOL_VERSION` and updated `docs/PROTOCOL.md`; `CONTRACT:` boundaries respected
+- [ ] **Test harness & pre-PR testing:** test harness updated for any new/changed behavior (or justified in `## Verification` if no behavior changed), and all changes properly tested before opening the PR
 - [ ] **Docs updated:** `docs/`, `README.md`, or `AGENTS.md` updated if architecture, protocol, performance rules, or shipped scope changed
 
 ## Verification
+- Tests / harness updates added:
 - Commands run and results:
 - Manual testing (if applicable):
 - Not tested / known gaps:
