@@ -16,6 +16,7 @@ Treat the rules below as hard engineering constraints.
 1. **Real-time callback purity (`cpal`):**
    - Inside `cpal` input/output callbacks: **no heap allocations (`Vec`, `String`, `Box`), no `Mutex`/`RwLock`, no blocking channels, no syscalls, no logging.**
    - Only read/write lock-free `ringbuf` queues, update atomics (`Ordering::Relaxed`), and unpark `audio-worker`.
+   - The sound-effects stream (`sounds.rs`: ringtone, cues) follows the same rules: its callback pops commands from a `ringbuf` and mixes precomputed buffers that the `sound-fx` thread keeps cached, so a finished sound is never freed in the callback. The stream is open only while a sound plays (closed after 2 s of silence), so it costs nothing between sounds.
 2. **Fixed internal format:**
    - Resample all devices to **48 kHz** on `audio-worker` via `rubato` (avoids 44.1 vs 48 kHz distortion).
    - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 96 kbps Opus music mode.

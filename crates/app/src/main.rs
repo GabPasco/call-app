@@ -9,6 +9,7 @@ mod call_log;
 mod cli;
 mod config;
 mod firewall;
+mod sounds;
 mod ui;
 mod update;
 
@@ -192,7 +193,7 @@ fn run(args: Args) -> Result<()> {
                     }
                 })
             };
-            let shared = Shared::new(config, store, log_config, repaint);
+            let shared = Shared::new(config, store, log_config, repaint).with_sounds();
             let updater = update::Updater::new(runtime.handle(), shared.clone());
             updater.start_background();
             let controller = ControllerHandle::spawn(runtime.handle(), shared);

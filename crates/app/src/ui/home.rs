@@ -682,6 +682,15 @@ impl App {
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Sounds");
+                    self.sound_settings(ui);
+                    widgets::hint(
+                        ui,
+                        "Played on your speaker at the call volume. Cues are skipped while you're deafened.",
+                    );
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
                     widgets::card_title(ui, "Accessibility");
                     let mut reduce = self.shared.config().reduce_motion;
                     if ui.checkbox(&mut reduce, "Reduce motion").changed() {
@@ -934,6 +943,27 @@ impl App {
                 c.output_device = output;
             });
             self.send(Command::RestartAudio);
+        }
+    }
+
+    /// Ringtone and sound-effect toggles.
+    pub(super) fn sound_settings(&mut self, ui: &mut egui::Ui) {
+        let (mut ring, mut cues) = {
+            let c = self.shared.config();
+            (c.ringtone_enabled, c.sounds_enabled)
+        };
+        if ui.checkbox(&mut ring, "Ringtone for incoming calls").changed() {
+            self.shared.edit_config(|c| c.ringtone_enabled = ring);
+        }
+        if ui
+            .checkbox(&mut cues, "Sound effects")
+            .on_hover_text(
+                "Dialing tone, call connected and ended, screen sharing started and stopped, \
+                 mute and deafen, connection lost and restored.",
+            )
+            .changed()
+        {
+            self.shared.edit_config(|c| c.sounds_enabled = cues);
         }
     }
 

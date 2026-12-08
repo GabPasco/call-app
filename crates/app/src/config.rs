@@ -198,6 +198,11 @@ pub struct Config {
     pub update_channel: UpdateChannel,
     /// Save lightweight JSONL diagnostic logs for each call.
     pub call_logging: bool,
+    /// Play a ringtone when someone calls.
+    pub ringtone_enabled: bool,
+    /// Play sound effects: ringback while dialing, call connected/ended, screen share
+    /// started/stopped, mute/deafen and connection lost/restored.
+    pub sounds_enabled: bool,
     /// Hide call-app's window from our own monitor share while it shows the peer's
     /// screen, so they don't see their screen mirrored back.
     pub hide_self_from_share: bool,
@@ -226,6 +231,8 @@ impl Default for Config {
             auto_update: true,
             update_channel: UpdateChannel::default(),
             call_logging: true,
+            ringtone_enabled: true,
+            sounds_enabled: true,
             hide_self_from_share: true,
         }
     }
@@ -443,6 +450,7 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert!(cfg.output_volume == 1.0 && cfg.share_fps == 30 && cfg.denoise);
         assert_eq!(cfg.update_channel, UpdateChannel::Stable);
+        assert!(cfg.ringtone_enabled && cfg.sounds_enabled);
     }
 
     #[test]
@@ -460,6 +468,8 @@ mod tests {
             always_on_top: true,
             show_stats: true,
             update_channel: UpdateChannel::Beta,
+            ringtone_enabled: false,
+            sounds_enabled: false,
             hide_self_from_share: false,
             ..Default::default()
         };
@@ -501,6 +511,8 @@ mod tests {
         assert_eq!(cfg.share_max_bitrate_kbps, Some(SHARE_MAX_BITRATE_KBPS));
         assert_eq!(cfg.share_codec, ShareCodec::Auto);
         assert!(cfg.denoise);
+        // Configs saved before sound settings existed turn sounds on.
+        assert!(cfg.ringtone_enabled && cfg.sounds_enabled);
         assert!(cfg.hide_self_from_share);
         let _ = fs::remove_dir_all(store.path().parent().unwrap());
     }

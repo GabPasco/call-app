@@ -32,6 +32,8 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 4. In the call: mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **Share** (pick a monitor/window and configure resolution, FPS, bitrate, codec, and audio — or switch/reconfigure live), **Settings** (`Ctrl+,`), pin window on top, stats overlay, hang up.
 5. Click **Save contact** to call each other later without a new code.
 
+Incoming calls ring, and short sounds mark a call connecting or ending, screen shares starting or stopping (yours and your friend's), mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Sounds**.
+
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
 
 ## Updates

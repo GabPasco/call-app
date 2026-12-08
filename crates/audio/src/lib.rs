@@ -28,7 +28,13 @@ mod jitter;
 mod loopback;
 mod resample;
 mod share;
+mod sounds;
 mod watch;
+
+/// Ringtone, ringback and short UI cues (synthesized, no asset files), played on a
+/// dedicated thread that opens an output stream only while something plays. See
+/// [`SoundPlayer`].
+pub use sounds::{Sound, SoundOutput, SoundPlayer, SoundRouter};
 
 /// Bandwidth a running [`ShareAudioCapture`] uses on the wire, kbps: the Opus target
 /// plus packet overhead (50 datagrams a second). Budget it out of the video bitrate.
@@ -399,6 +405,7 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<AudioEngine>();
         assert_send::<ShareAudioCapture>();
+        assert_send::<SoundPlayer>();
     }
 
     #[test]

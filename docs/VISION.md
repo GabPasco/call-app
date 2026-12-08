@@ -15,7 +15,7 @@ Always distinguish between **what is shipped today** and **where the product is 
 | **Voice** | 48 kHz mono Opus (20 ms datagrams), adaptive jitter buffer + PLC, RNNoise, mute (`Ctrl+M`) | Low mouth-to-ear latency, **push-to-talk**, **global hotkeys**, **echo cancellation**, per-user volume |
 | **Screen share** | GPU zero-copy pipeline on Windows (WGC → D3D11 VP → NVENC/AMF/QSV in AV1/HEVC/H.264 up to 4K / 60 fps; DXVA + wgpu NV12 shader), `openh264` fallback; both peers can share at once (each direction has its own 1.5 Mbps cap, so it still works over relays) | Smooth high-FPS / high-res screen sharing (1080p/1440p @ 60–120+ fps) across platforms with **minimal CPU/GPU overhead** |
 | **Shared audio** | Per-window process tree or full-screen minus self (WASAPI process loopback, stereo 96 kbps Opus, Windows 11) | Cross-platform **per-app audio** capture & independent mixing |
-| **Desktop UX** | Lightweight `egui` desktop UI, stats overlay, saved contacts, invite tickets, GitHub Releases auto-updater | **Push-to-talk**, **global hotkeys**, quick device/audio controls, minimal idle RAM/CPU |
+| **Desktop UX** | Lightweight `egui` desktop UI, stats overlay, saved contacts, invite tickets, synthesized ringtone / ringback and sound cues (connect, hang up, screen share, mute; toggle in Settings), GitHub Releases auto-updater | **Push-to-talk**, **global hotkeys**, quick device/audio controls, minimal idle RAM/CPU |
 
 ## Core Pillars (Non-Negotiable)
 

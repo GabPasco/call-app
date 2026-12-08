@@ -1558,6 +1558,14 @@ impl App {
         if ui.checkbox(&mut reduce, "Reduce motion").changed() {
             self.shared.edit_config(|c| c.reduce_motion = reduce);
         }
+        let mut cues = self.shared.config().sounds_enabled;
+        if ui
+            .checkbox(&mut cues, "Sound effects")
+            .on_hover_text("Sounds for screen sharing, mute and deafen, and the call ending.")
+            .changed()
+        {
+            self.shared.edit_config(|c| c.sounds_enabled = cues);
+        }
         let mut hide = self.hide_self();
         if super::home::hide_self_checkbox(ui, &mut hide).changed() {
             self.shared.edit_config(|c| c.hide_self_from_share = hide);

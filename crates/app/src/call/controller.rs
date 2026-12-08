@@ -1117,6 +1117,8 @@ impl Controller {
 
     /// Reset per-connection call info before resuming on a new connection.
     fn prepare_resume(&self) {
+        // The shares stop here and restart on the new connection: no share cues.
+        self.shared.quiet_share_sounds();
         self.shared.frame.clear();
         self.shared.update_call(|c| {
             c.peer_muted = false;
