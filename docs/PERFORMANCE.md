@@ -92,7 +92,7 @@ Before shipping changes to audio, video, or networking hot paths:
    # One run with a per-frame trace (encodes, resets, arrivals, controller)
    $env:QUALITY_TRACE = "1"; cargo test -p call-video --release quality_trace -- --ignored --nocapture
    ```
-   On Windows, `hardware_share_quality` runs the same scenes through the GPU converter, hardware encoder and Media Foundation decoder.
+   On Windows, `hardware_share_quality` (`crates/video/src/win/tests.rs`) runs the same scenes through the GPU converter, hardware encoder and Media Foundation decoder. Keep this harness continuously updated (adding scenes, variants, or regression assertions when video or transport behavior changes) so it stays representative of the full screen-share pipeline.
 4. **Use built-in component checks & stats overlay:**
    ```powershell
    cargo run --release -p call-audio --example loopback

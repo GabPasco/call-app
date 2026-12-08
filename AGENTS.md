@@ -77,8 +77,9 @@ Build notes:
 
 ## Working rules for agents
 
-- **Stay scoped.** Read only the docs and source files needed for your task. Don't refactor unrelated crates.
-- **Verify your edits.** Run `cargo test --workspace` (or the affected crate tests + `cargo check --workspace`) after code changes. Match the surrounding file's formatting instead of running `cargo fmt --all` across untouched files.
+- **Stay scoped.** Read only the docs and source files needed for your task. Don't refactor unrelated crates, and match the surrounding file's formatting instead of running `cargo fmt --all` across untouched files.
+- **Keep the test harness continuously updated.** Whenever you add functionality, change behavior, or fix a bug, add or update the corresponding automated tests and harnesses (unit/integration tests across crates, pure logic tests in `crates/app/src/call/logic.rs`, and the screen-share quality harness in `crates/video/src/quality/` when touching video or transport) so the test harness continuously grows to cover all or most of the project's functionality.
+- **Thoroughly test before opening a PR.** Every change must be properly tested *before* opening a PR: run `cargo test --workspace` (plus relevant `--release` tests, harnesses, or manual end-to-end checks for UI, audio, hardware video, or networking) and resolve regressions first. For docs-only changes, verify referenced file paths, symbols, links, and commands against the repo (see [docs/PR_GUIDE.md](docs/PR_GUIDE.md)).
 - **Guard unsafe code.** Every `unsafe` block (Win32/COM/D3D11/MF/WASAPI) must have a clear `// SAFETY:` comment explaining why the invariants hold.
 - **Keep docs truthful.** If your change alters wire protocol, crate APIs, threading, performance invariants, or shipped vs planned status, update the matching file in `docs/` (and `README.md` / `AGENTS.md` if top-level facts changed) in the same PR.
 - **Follow the PR structure.** Before opening or updating a PR, read [docs/PR_GUIDE.md](docs/PR_GUIDE.md) and fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) with a Conventional PR title, accurate size/risk labels, and a concrete **Review Focus** section.
