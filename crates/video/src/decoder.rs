@@ -13,7 +13,9 @@
 //!   [`MAX_AHEAD`] frames ahead;
 //! * asks for a keyframe on any decode error.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,6 +37,10 @@ pub(crate) trait FrameDecoder {
     /// the previous one.
     fn reset(&mut self) -> Result<()>;
     fn name(&self) -> &str;
+    /// Whether this decoder uses hardware acceleration (DXVA).
+    fn is_hardware(&self) -> bool {
+        false
+    }
 }
 
 /// Which decoders [`new_decoder`] may use.
@@ -48,9 +54,27 @@ pub(crate) enum DecoderChoice {
 }
 
 /// A decoder for `codec`.
-pub(crate) fn new_decoder(codec: VideoCodec, choice: DecoderChoice) -> Result<Box<dyn FrameDecoder>> {
+fn new_decoder(
+    codec: VideoCodec,
+    choice: DecoderChoice,
+    prefer_cpu: bool,
+) -> Result<Box<dyn FrameDecoder>> {
     #[cfg(windows)]
     if choice == DecoderChoice::Auto {
+        if prefer_cpu {
+            match crate::win::decoder::MfDecoder::new_cpu(codec) {
+                Ok(d) => {
+                    tracing::info!(decoder = %d.name, codec = codec.name(), "video decoder (CPU fallback)");
+                    return Ok(Box::new(d));
+                }
+                Err(e) => tracing::warn!("no CPU Media Foundation {} decoder: {e:#}", codec.name()),
+            }
+            if codec == VideoCodec::H264 {
+                let d = OpenH264Decoder(new_openh264()?);
+                tracing::info!(decoder = %d.name(), codec = codec.name(), "video decoder (CPU fallback)");
+                return Ok(Box::new(d));
+            }
+        }
         match crate::win::decoder::MfDecoder::new(codec) {
             Ok(d) => {
                 tracing::info!(decoder = %d.name, codec = codec.name(), "video decoder");
@@ -59,7 +83,7 @@ pub(crate) fn new_decoder(codec: VideoCodec, choice: DecoderChoice) -> Result<Bo
             Err(e) => tracing::info!("no Media Foundation {} decoder: {e:#}", codec.name()),
         }
     }
-    let _ = choice;
+    let _ = (choice, prefer_cpu);
     match codec {
         VideoCodec::H264 => Ok(Box::new(OpenH264Decoder(new_openh264()?))),
         other => bail!("no {} decoder on this system", other.name()),
@@ -76,6 +100,9 @@ impl FrameDecoder for crate::win::decoder::MfDecoder {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    fn is_hardware(&self) -> bool {
+        crate::win::decoder::MfDecoder::is_hardware(self)
     }
 }
 
@@ -127,6 +154,46 @@ pub(crate) const MAX_AHEAD: u32 = 2;
 /// Frames queued for the decoder before `push` starts dropping (which shows up
 /// as a frame-id gap and triggers keyframe recovery).
 const QUEUE_LEN: usize = 32;
+/// Log a warning on the first queue drop and every N drops thereafter so a wedged
+/// decoder shows up in default-level call logs.
+const QUEUE_FULL_WARN_INTERVAL: u64 = 60;
+/// Consecutive `decode()` calls producing `Ok(None)` before treating the decoder as
+/// stalled and recreating it. Low-latency decoders buffer at most 1–2 frames.
+pub(crate) const MAX_EMPTY_DECODES: u32 = 16;
+/// Consecutive hardware keyframe decode failures (or output stalls) before falling
+/// back to CPU decoding for the current share.
+pub(crate) const DXVA_FALLBACK_FAILURES: u32 = 2;
+/// Consecutive stale frames without forward progress before treating `expected` as
+/// desynchronized (e.g. poisoned by a late frame from a previous share) and resyncing.
+pub(crate) const STALE_RESYNC_THRESHOLD: u32 = 30;
+/// Distance from 0 (and `u32::MAX`) beyond which an incoming `frame_id == 0` keyframe
+/// is treated as a stream restart rather than a stale duplicate.
+const STREAM_RESTART_MIN_EXPECTED: u32 = 32;
+
+#[cfg(test)]
+pub(crate) type DecoderFactory =
+    Box<dyn FnMut(VideoCodec, bool) -> Result<Box<dyn FrameDecoder>> + Send>;
+
+enum DecoderBackend {
+    Standard(DecoderChoice),
+    #[cfg(test)]
+    Custom(DecoderFactory),
+}
+
+impl DecoderBackend {
+    fn create(&mut self, codec: VideoCodec, prefer_cpu: bool) -> Result<Box<dyn FrameDecoder>> {
+        match self {
+            Self::Standard(choice) => new_decoder(codec, *choice, prefer_cpu),
+            #[cfg(test)]
+            Self::Custom(factory) => factory(codec, prefer_cpu),
+        }
+    }
+}
+
+enum DecodeMsg {
+    Frame(u64, EncodedFrame),
+    Reset,
+}
 
 #[derive(Default)]
 struct ReceiverCounters {
@@ -140,10 +207,11 @@ struct ReceiverCounters {
     width: AtomicU32,
     height: AtomicU32,
     decoder_info: Mutex<Option<(VideoCodec, String)>>,
+    disconnected_logged: AtomicBool,
 }
 
 pub(crate) struct ReceiverInner {
-    tx: Option<Sender<(u64, EncodedFrame)>>,
+    tx: Option<Sender<DecodeMsg>>,
     generation: Arc<AtomicU64>,
     counters: Arc<ReceiverCounters>,
     thread: Option<JoinHandle<()>>,
@@ -154,6 +222,27 @@ impl ReceiverInner {
         on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
         on_need_keyframe: Box<dyn FnMut() + Send>,
     ) -> Self {
+        Self::start_with_backend(
+            DecoderBackend::Standard(DecoderChoice::Auto),
+            on_decoded,
+            on_need_keyframe,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_factory(
+        factory: DecoderFactory,
+        on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
+        on_need_keyframe: Box<dyn FnMut() + Send>,
+    ) -> Self {
+        Self::start_with_backend(DecoderBackend::Custom(factory), on_decoded, on_need_keyframe)
+    }
+
+    fn start_with_backend(
+        backend: DecoderBackend,
+        on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
+        on_need_keyframe: Box<dyn FnMut() + Send>,
+    ) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(QUEUE_LEN);
         let generation = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(ReceiverCounters::default());
@@ -161,7 +250,16 @@ impl ReceiverInner {
         let c2 = counters.clone();
         let thread = std::thread::Builder::new()
             .name("video-decode".into())
-            .spawn(move || decode_loop(rx, gen2, c2, on_decoded, on_need_keyframe))
+            .spawn(move || {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+                    decode_loop(rx, gen2, c2, backend, on_decoded, on_need_keyframe);
+                })) {
+                    tracing::error!(
+                        panic = %panic_message(&*payload),
+                        "video-decode thread terminated unexpectedly"
+                    );
+                }
+            })
             .expect("spawn video decoder thread");
         Self { tx: Some(tx), generation, counters, thread: Some(thread) }
     }
@@ -170,20 +268,33 @@ impl ReceiverInner {
         let Some(tx) = &self.tx else { return };
         self.counters.received_frames.fetch_add(1, Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Acquire);
-        match tx.try_send((generation, frame)) {
+        let frame_id = frame.frame_id;
+        match tx.try_send(DecodeMsg::Frame(generation, frame)) {
             Ok(()) => {}
-            Err(TrySendError::Full(f)) => {
-                self.counters.queue_dropped_frames.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(frame_id = f.1.frame_id, "video decoder queue full, dropping frame");
+            Err(TrySendError::Full(_)) => {
+                let drops = self.counters.queue_dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                if drops == 1 || drops % QUEUE_FULL_WARN_INTERVAL == 0 {
+                    tracing::warn!(frame_id, drops, "video decoder queue full, dropping frame");
+                } else {
+                    tracing::debug!(frame_id, "video decoder queue full, dropping frame");
+                }
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                self.counters.queue_dropped_frames.fetch_add(1, Ordering::Relaxed);
+                if !self.counters.disconnected_logged.swap(true, Ordering::Relaxed) {
+                    tracing::error!("video decoder thread is not running; dropping incoming frames");
+                }
+            }
         }
     }
 
     pub(crate) fn reset(&self) {
-        // Frames pushed before this carry an older generation and are discarded; the
-        // first frame of the new generation resets the decoder.
+        // Frames pushed before this carry an older generation and are discarded;
+        // also wake the decoder thread so any held decoder/DXVA resources are dropped now.
         self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(DecodeMsg::Reset);
+        }
     }
 
     pub(crate) fn stats(&self) -> ReceiverStats {
@@ -220,20 +331,25 @@ impl Drop for ReceiverInner {
     }
 }
 
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 fn decode_loop(
-    rx: Receiver<(u64, EncodedFrame)>,
+    rx: Receiver<DecodeMsg>,
     generation: Arc<AtomicU64>,
     counters: Arc<ReceiverCounters>,
+    backend: DecoderBackend,
     mut on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
     mut on_need_keyframe: Box<dyn FnMut() + Send>,
 ) {
-    let mut state = match DecodeState::new() {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("video decoder init failed: {e:#}");
-            return;
-        }
-    };
+    let mut state = DecodeState::with_backend(backend);
     let mut local_gen = 0;
     let mut published_decoder: Option<(VideoCodec, String)> = None;
     loop {
@@ -250,20 +366,36 @@ fn decode_loop(
                 Err(_) => return,
             }
         };
-        let outcomes = match msg {
+        let hw_codec = state.hardware_decoder_codec();
+        let step = catch_unwind(AssertUnwindSafe(|| match msg {
             None => state.tick(Instant::now()),
-            Some((g, frame)) => {
-                if g < generation.load(Ordering::Acquire) {
-                    continue; // pushed before a reset
+            Some(DecodeMsg::Reset) => {
+                let cur = generation.load(Ordering::Acquire);
+                if cur > local_gen {
+                    local_gen = cur;
+                    let _ = state.reset();
                 }
-                if g != local_gen {
+                Vec::new()
+            }
+            Some(DecodeMsg::Frame(g, frame)) => {
+                if g < generation.load(Ordering::Acquire) {
+                    return Vec::new(); // pushed before a reset
+                }
+                if g > local_gen {
                     local_gen = g;
-                    if let Err(e) = state.reset() {
-                        tracing::error!("video decoder reset failed: {e:#}");
-                        return;
-                    }
+                    let _ = state.reset();
                 }
                 state.handle(&frame, Instant::now())
+            }
+        }));
+        let outcomes = match step {
+            Ok(outcomes) => outcomes,
+            Err(payload) => {
+                tracing::error!(
+                    panic = %panic_message(&*payload),
+                    "video decoder panicked; resetting decoder state"
+                );
+                state.recover_from_panic(hw_codec, Instant::now())
             }
         };
         counters
@@ -319,9 +451,13 @@ fn before(a: u32, b: u32) -> bool {
 /// Decoder plus recovery state machine. Separate from the thread so tests can
 /// drive it directly with a fake clock.
 pub(crate) struct DecodeState {
-    choice: DecoderChoice,
-    /// Created for the codec of the first keyframe; replaced when the codec changes.
+    backend: DecoderBackend,
+    /// Created for the codec of the first keyframe; replaced when the codec changes,
+    /// on a share reset, or after decode errors.
     decoder: Option<(VideoCodec, Box<dyn FrameDecoder>)>,
+    /// Codecs whose hardware decoder repeatedly failed (or panicked) during this call,
+    /// kept on CPU decoding across share resets so restarts don't stall again.
+    cpu_fallback_codecs: Vec<VideoCodec>,
     /// Next frame id we can decode without a gap. `None` until the first keyframe.
     expected: Option<u32>,
     waiting_for_keyframe: bool,
@@ -330,46 +466,118 @@ pub(crate) struct DecodeState {
     pending: Vec<EncodedFrame>,
     /// When the current gap opened.
     gap_since: Option<Instant>,
+    /// Consecutive `decode()` calls returning `Ok(None)`.
+    consecutive_empty_decodes: u32,
+    /// Consecutive frames decoded successfully on the current decoder instance.
+    consecutive_ok_frames: u32,
+    /// Consecutive hardware decode failures or output stalls without recovering a stable stream.
+    consecutive_hw_failures: u32,
+    /// Consecutive frames dropped as stale without forward progress.
+    consecutive_stale: u32,
     pub(crate) keyframes_decoded: u64,
     pub(crate) stale_frames: u64,
     pub(crate) decode_errors: u64,
 }
 
 impl DecodeState {
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
         Self::with_choice(DecoderChoice::Auto)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_choice(choice: DecoderChoice) -> Result<Self> {
-        Ok(Self {
-            choice,
+        Ok(Self::with_backend(DecoderBackend::Standard(choice)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_factory(factory: DecoderFactory) -> Self {
+        Self::with_backend(DecoderBackend::Custom(factory))
+    }
+
+    fn with_backend(backend: DecoderBackend) -> Self {
+        Self {
+            backend,
             decoder: None,
+            cpu_fallback_codecs: Vec::new(),
             expected: None,
             waiting_for_keyframe: true,
             last_request: None,
             pending: Vec::new(),
             gap_since: None,
+            consecutive_empty_decodes: 0,
+            consecutive_ok_frames: 0,
+            consecutive_hw_failures: 0,
+            consecutive_stale: 0,
             keyframes_decoded: 0,
             stale_frames: 0,
             decode_errors: 0,
-        })
+        }
     }
 
-    /// Forget the stream (a new share starts). Keeps the decoder itself, flushed.
+    /// Forget the stream (a share stopped or a new share started) and drop the
+    /// decoder so the next keyframe starts from a clean instance rather than
+    /// reusing a wedged transform. Per-codec CPU fallback decisions persist for
+    /// the lifetime of the receiver (one call).
     pub(crate) fn reset(&mut self) -> Result<()> {
-        let decoder = self.decoder.take();
-        let (keyframes_decoded, stale_frames, decode_errors) =
-            (self.keyframes_decoded, self.stale_frames, self.decode_errors);
-        *self = Self::with_choice(self.choice)?;
-        self.keyframes_decoded = keyframes_decoded;
-        self.stale_frames = stale_frames;
-        self.decode_errors = decode_errors;
-        if let Some((codec, mut d)) = decoder
-            && d.reset().is_ok()
-        {
-            self.decoder = Some((codec, d));
-        }
+        self.decoder = None;
+        self.expected = None;
+        self.waiting_for_keyframe = true;
+        self.last_request = None;
+        self.pending.clear();
+        self.gap_since = None;
+        self.consecutive_empty_decodes = 0;
+        self.consecutive_ok_frames = 0;
+        self.consecutive_hw_failures = 0;
+        self.consecutive_stale = 0;
         Ok(())
+    }
+
+    fn reset_stream_tracking(&mut self) {
+        self.expected = None;
+        self.waiting_for_keyframe = true;
+        self.pending.clear();
+        self.gap_since = None;
+        self.consecutive_stale = 0;
+    }
+
+    fn prefer_cpu_for(&self, codec: VideoCodec) -> bool {
+        self.cpu_fallback_codecs.contains(&codec)
+    }
+
+    fn mark_cpu_fallback(&mut self, codec: VideoCodec) {
+        if !self.cpu_fallback_codecs.contains(&codec) {
+            self.cpu_fallback_codecs.push(codec);
+        }
+    }
+
+    fn install_decoder(&mut self, codec: VideoCodec, decoder: Box<dyn FrameDecoder>) {
+        self.decoder = Some((codec, decoder));
+        self.consecutive_empty_decodes = 0;
+        self.consecutive_ok_frames = 0;
+    }
+
+    fn hardware_decoder_codec(&self) -> Option<VideoCodec> {
+        self.decoder
+            .as_ref()
+            .and_then(|(codec, d)| d.is_hardware().then_some(*codec))
+    }
+
+    fn recover_from_panic(&mut self, hw_codec: Option<VideoCodec>, now: Instant) -> Vec<Outcome> {
+        let old = self.decoder.take();
+        if let Some(old) = old {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(old)));
+        }
+        self.decode_errors += 1;
+        self.consecutive_empty_decodes = 0;
+        self.consecutive_ok_frames = 0;
+        self.consecutive_stale = 0;
+        if let Some(codec) = hw_codec {
+            self.mark_cpu_fallback(codec);
+        }
+        let mut out = Vec::new();
+        self.give_up(now, &mut out);
+        out
     }
 
     /// The decoder in use, if one has been created.
@@ -397,24 +605,62 @@ impl DecodeState {
         if let Some(exp) = self.expected
             && before(f.frame_id, exp)
         {
-            self.stale_frames += 1;
-            return out; // at or before the last decoded frame: stale or duplicate
+            let looks_like_restart = f.keyframe
+                && f.frame_id == 0
+                && exp > STREAM_RESTART_MIN_EXPECTED
+                && exp < u32::MAX - STREAM_RESTART_MIN_EXPECTED;
+            if looks_like_restart {
+                tracing::warn!(
+                    expected = exp,
+                    "received keyframe 0 behind expected frame_id; resetting stream tracking"
+                );
+                self.reset_stream_tracking();
+            } else {
+                self.stale_frames += 1;
+                self.consecutive_stale += 1;
+                if self.consecutive_stale >= STALE_RESYNC_THRESHOLD {
+                    tracing::warn!(
+                        expected = exp,
+                        frame_id = f.frame_id,
+                        consecutive_stale = self.consecutive_stale,
+                        "too many consecutive stale frames; resyncing stream"
+                    );
+                    self.reset_stream_tracking();
+                    if !f.keyframe {
+                        self.give_up(now, &mut out);
+                        return out;
+                    }
+                } else {
+                    return out; // at or before the last decoded frame: stale or duplicate
+                }
+            }
+        } else {
+            self.consecutive_stale = 0;
         }
 
         if f.keyframe {
             let in_order = !self.waiting_for_keyframe && self.expected == Some(f.frame_id);
+            let mut reused = false;
             match &mut self.decoder {
                 Some((codec, d)) if *codec == f.codec => {
-                    if !in_order && let Err(e) = d.reset() {
-                        tracing::warn!("video decoder reset failed: {e:#}");
-                        self.decoder = None;
+                    if !in_order {
+                        self.consecutive_empty_decodes = 0;
+                        if let Err(e) = d.reset() {
+                            tracing::warn!("video decoder reset failed: {e:#}");
+                            self.decoder = None;
+                        } else {
+                            reused = true;
+                        }
+                    } else {
+                        reused = true;
                     }
                 }
                 _ => self.decoder = None,
             }
             if self.decoder.is_none() {
-                match new_decoder(f.codec, self.choice) {
-                    Ok(d) => self.decoder = Some((f.codec, d)),
+                let prefer_cpu = self.prefer_cpu_for(f.codec);
+                match self.backend.create(f.codec, prefer_cpu) {
+                    Ok(d) => self.install_decoder(f.codec, d),
                     Err(e) => {
                         tracing::error!("can't decode {}: {e:#}", f.codec.name());
                         self.give_up(now, &mut out);
@@ -423,7 +669,36 @@ impl DecodeState {
                 }
             }
             self.pending.retain(|p| before(f.frame_id, p.frame_id));
-            self.decode_one(f, now, &mut out);
+            if reused {
+                // If a reused (flushed) decoder rejects a keyframe, immediately retry
+                // once on a fresh decoder instance without counting the reused failure
+                // toward DXVA fallback or double-counting `decode_errors`.
+                match self.decode(&f.data) {
+                    Ok(decoded) => self.finish_decode_ok(f, decoded, now, &mut out),
+                    Err(e) => {
+                        tracing::warn!(
+                            frame_id = f.frame_id,
+                            "video decode error on reused decoder; recreating and retrying keyframe: {e:#}"
+                        );
+                        self.drop_broken_decoder(f.codec, false);
+                        let prefer_cpu = self.prefer_cpu_for(f.codec);
+                        match self.backend.create(f.codec, prefer_cpu) {
+                            Ok(d) => {
+                                self.install_decoder(f.codec, d);
+                                self.decode_one(f, now, &mut out);
+                            }
+                            Err(e) => {
+                                self.decode_errors += 1;
+                                tracing::error!("can't decode {}: {e:#}", f.codec.name());
+                                self.give_up(now, &mut out);
+                                return out;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.decode_one(f, now, &mut out);
+            }
             self.drain(now, &mut out);
             return out;
         }
@@ -502,20 +777,78 @@ impl DecodeState {
 
     fn decode_one(&mut self, f: &EncodedFrame, now: Instant, out: &mut Vec<Outcome>) {
         match self.decode(&f.data) {
-            Ok(decoded) => {
-                self.waiting_for_keyframe = false;
-                self.expected = Some(f.frame_id.wrapping_add(1));
-                if f.keyframe {
-                    self.keyframes_decoded += 1;
-                }
-                if let Some(d) = decoded {
-                    out.push(Outcome::Decoded(d));
-                }
-            }
+            Ok(decoded) => self.finish_decode_ok(f, decoded, now, out),
             Err(e) => {
                 self.decode_errors += 1;
-                tracing::debug!(frame_id = f.frame_id, "video decode error: {e:#}");
+                tracing::warn!(
+                    frame_id = f.frame_id,
+                    keyframe = f.keyframe,
+                    "video decode error: {e:#}"
+                );
+                self.drop_broken_decoder(f.codec, true);
                 self.give_up(now, out);
+            }
+        }
+    }
+
+    fn finish_decode_ok(
+        &mut self,
+        f: &EncodedFrame,
+        decoded: Option<DecodedFrame>,
+        now: Instant,
+        out: &mut Vec<Outcome>,
+    ) {
+        if let Some(d) = decoded {
+            self.waiting_for_keyframe = false;
+            self.expected = Some(f.frame_id.wrapping_add(1));
+            self.consecutive_empty_decodes = 0;
+            self.consecutive_ok_frames = self.consecutive_ok_frames.saturating_add(1);
+            // Only clear hardware failure count once a stream actually progresses past
+            // a single keyframe (e.g. a delta decodes too), so a driver that decodes
+            // keyframes but fails on every delta still triggers CPU fallback.
+            if !f.keyframe || self.consecutive_ok_frames >= 2 {
+                self.consecutive_hw_failures = 0;
+            }
+            if f.keyframe {
+                self.keyframes_decoded += 1;
+            }
+            out.push(Outcome::Decoded(d));
+            return;
+        }
+        self.consecutive_empty_decodes += 1;
+        if self.consecutive_empty_decodes >= MAX_EMPTY_DECODES {
+            self.decode_errors += 1;
+            tracing::warn!(
+                frame_id = f.frame_id,
+                empty_frames = self.consecutive_empty_decodes,
+                "video decoder produced no output; recreating decoder"
+            );
+            self.drop_broken_decoder(f.codec, true);
+            self.give_up(now, out);
+            return;
+        }
+        self.waiting_for_keyframe = false;
+        self.expected = Some(f.frame_id.wrapping_add(1));
+        if f.keyframe {
+            self.keyframes_decoded += 1;
+        }
+    }
+
+    fn drop_broken_decoder(&mut self, codec: VideoCodec, count_hw_failure: bool) {
+        let was_hw = self.decoder.take().is_some_and(|(_, d)| d.is_hardware());
+        self.consecutive_empty_decodes = 0;
+        self.consecutive_ok_frames = 0;
+        if count_hw_failure && was_hw {
+            self.consecutive_hw_failures += 1;
+            if self.consecutive_hw_failures >= DXVA_FALLBACK_FAILURES
+                && !self.prefer_cpu_for(codec)
+            {
+                tracing::warn!(
+                    codec = codec.name(),
+                    failures = self.consecutive_hw_failures,
+                    "DXVA video decoder failed repeatedly; switching to CPU decoder"
+                );
+                self.mark_cpu_fallback(codec);
             }
         }
     }

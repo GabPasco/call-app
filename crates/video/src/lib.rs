@@ -411,13 +411,15 @@ pub struct VideoReceiver {
 
 impl VideoReceiver {
     /// `on_decoded` gets each decoded picture, in frame-id order. Frames may be
-    /// pushed out of order: frames at or before the last decoded id are dropped,
-    /// a newer keyframe always decodes (resetting the decoder), and deltas ahead
-    /// of a gap are held briefly in case the missing frame is still in flight.
-    /// `on_need_keyframe` is called (rate-limited, at most every ~500 ms) only when
-    /// the decoder is stuck: a decode error, a gap lasting ~150 ms or reaching more
-    /// than 2 frames ahead, or no keyframe yet after the same wait. Non-keyframes
-    /// are skipped until a keyframe arrives.
+    /// pushed out of order: stale frames at or before the last decoded id are
+    /// dropped (unless a stream restart is detected via keyframe 0 or sustained
+    /// stale frames), a newer keyframe always decodes (flushing or recreating the
+    /// decoder), and deltas ahead of a gap are held briefly in case the missing
+    /// frame is still in flight. `on_need_keyframe` is called (rate-limited, at
+    /// most every ~500 ms) when the decoder is stuck: a decode error or silent
+    /// output stall, a gap lasting ~150 ms or reaching more than 2 frames ahead,
+    /// or no keyframe yet after the same wait. Non-keyframes are skipped until a
+    /// keyframe arrives.
     pub fn start(
         on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
         on_need_keyframe: Box<dyn FnMut() + Send>,

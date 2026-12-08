@@ -53,7 +53,7 @@ Critical invariants:
 
 ### Receiver & Display
 
-- **Hardware decode (DXVA):** Media Foundation decoders run with DXVA on D3D11 when supported, falling back to CPU MF or `openh264` (H.264).
+- **Hardware decode (DXVA):** Media Foundation decoders run with DXVA on D3D11 when supported, falling back to CPU MF or `openh264` (H.264) both at open time and at runtime (per codec for the rest of the call) if DXVA repeatedly fails, stalls, or panics — trading higher CPU usage on broken drivers to prevent permanent video freezes. Decoders are also dropped immediately on share stop/reset so idle DXVA surfaces don't linger.
 - **Custom staging readback:** Copy decoded NV12 textures back through our own `D3D11_USAGE_STAGING` texture rather than relying on Media Foundation's built-in CPU copy (which stalls under GPU load).
 - **GPU color conversion in UI:** `DecodedFrame` stays tightly packed NV12 (`y` + interleaved `uv`, 1.5 bytes/pixel vs 4 bytes/pixel RGBA). `RemoteVideo` uploads `R8Unorm` + `Rg8Unorm` textures and converts NV12 → RGB in a `wgpu` fragment shader (`crates/app/src/ui/video.rs`). At 1440p120, CPU NV12→RGBA would burn an entire core.
 - **Latest-frame-only slot:** `FrameSlot` holds at most 1 decoded frame so UI rendering always displays the freshest picture.
