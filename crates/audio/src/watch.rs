@@ -181,8 +181,11 @@ fn publish(inner: &Inner, list: AudioDevices) {
         *snap = Arc::new(list);
         inner.generation.fetch_add(1, Ordering::AcqRel);
     }
+    // A panicking listener must not take the process-lifetime watcher down with it.
     for f in lock(&inner.listeners).iter() {
-        f();
+        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            tracing::warn!("audio device change listener panicked");
+        }
     }
 }
 
@@ -253,10 +256,22 @@ mod win {
     use super::WATCHER;
 
     /// Keeps the endpoint-change registration alive. Lives as long as the watcher thread
-    /// (the process), so it is never unregistered.
+    /// (the process); unregistered on drop should that thread ever unwind.
     pub struct Notifier {
-        _enumerator: IMMDeviceEnumerator,
-        _client: IMMNotificationClient,
+        enumerator: IMMDeviceEnumerator,
+        client: IMMNotificationClient,
+    }
+
+    impl Drop for Notifier {
+        fn drop(&mut self) {
+            // SAFETY: `client` was registered on `enumerator` in `start`, both are still
+            // alive, and this thread is still in the MTA (never uninitialized). The API
+            // requires unregistering before the client is released.
+            let _ = unsafe {
+                self.enumerator
+                    .UnregisterEndpointNotificationCallback(&self.client)
+            };
+        }
     }
 
     impl Notifier {
@@ -287,10 +302,7 @@ mod win {
                 tracing::warn!("audio device watcher: no change notifications: {e}");
                 return None;
             }
-            Some(Self {
-                _enumerator: enumerator,
-                _client: client,
-            })
+            Some(Self { enumerator, client })
         }
     }
 

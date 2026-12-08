@@ -299,6 +299,13 @@ impl Shared {
         }
     }
 
+    /// The app is closing: stop any ringtone/ringback and play no further cues.
+    pub fn silence_sounds(&self) {
+        if let Some(s) = &self.sounds {
+            s.silence();
+        }
+    }
+
     pub fn repaint(&self) {
         (self.repaint)();
     }

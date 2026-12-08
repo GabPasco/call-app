@@ -4,7 +4,7 @@
 //! [`crate::call::Shared::update`] takes a tiny [`SoundDigest`] of the state before
 //! and after every change and hands both to [`CallSounds::on_change`], so every
 //! state change made by the controller or the media thread is covered, including a
-//! share that stops on its own. [`actions`] is the pure mapping. Playing is a
+//! share that fails to restart or crashes. [`actions`] is the pure mapping. Playing is a
 //! non-blocking channel send; the sound thread reads the settings (toggles, output
 //! device, volume) from the config when it plays.
 //!
@@ -18,6 +18,7 @@
 //! * After a reconnect the shares restart on their own; their cues are skipped for
 //!   [`RESUME_QUIET`] so a dropped link doesn't sound like four share changes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -197,6 +198,8 @@ pub fn route(cfg: &Config, sound: Sound) -> Option<SoundOutput> {
 pub struct CallSounds {
     player: SoundPlayer,
     quiet_until: Mutex<Option<Instant>>,
+    /// Set once the app shuts down: no more sounds.
+    silenced: AtomicBool,
 }
 
 impl CallSounds {
@@ -207,6 +210,7 @@ impl CallSounds {
             Ok(player) => Some(Self {
                 player,
                 quiet_until: Mutex::new(None),
+                silenced: AtomicBool::new(false),
             }),
             Err(e) => {
                 tracing::warn!("call sounds are unavailable: {e:#}");
@@ -220,16 +224,26 @@ impl CallSounds {
         *lock(&self.quiet_until) = Some(Instant::now() + RESUME_QUIET);
     }
 
+    /// The app is closing: stop the ringtone/ringback now (shutdown can take a couple
+    /// of seconds while the call is closed) and play nothing more.
+    pub fn silence(&self) {
+        self.silenced.store(true, Ordering::Relaxed);
+        self.player.stop_loop();
+    }
+
     /// React to a state change. Non-blocking. Called under the state lock, so changes
     /// from different threads are seen in order (a stop never overtakes its start).
     pub fn on_change(&self, before: SoundDigest, after: SoundDigest) {
-        if before == after {
+        if before == after || self.silenced.load(Ordering::Relaxed) {
             return;
         }
         let quiet = {
             let mut q = lock(&self.quiet_until);
             if before.phase == PhaseKind::Reconnecting && after.phase == PhaseKind::InCall {
                 *q = Some(Instant::now() + RESUME_QUIET);
+            } else if !after.phase.in_call() {
+                // A resume's quiet window must not swallow the next call's cues.
+                *q = None;
             }
             q.is_some_and(|t| Instant::now() < t)
         };

@@ -11,7 +11,10 @@
 //!   not `Send` everywhere). It opens the stream lazily on the first sound, on the
 //!   device the router names, and closes it again once nothing has played for
 //!   [`IDLE_CLOSE`], so no stream stays open between sounds. While closed the thread
-//!   sleeps in a blocking `recv`.
+//!   sleeps in a blocking `recv`, unless a ringtone/ringback loop is wanted but has no
+//!   stream (device gone or switching): then it retries every [`IDLE_POLL`], leaving a
+//!   device that failed to open, or failed right after opening, alone for
+//!   [`RETRY_FAILED`].
 //! * During a call this is a second, short-lived shared-mode stream next to the
 //!   [`crate::AudioEngine`]'s; the OS mixes them, the voice path is untouched.
 //!
@@ -38,8 +41,14 @@ use crate::devices;
 
 /// Close the output stream after this long without anything playing.
 const IDLE_CLOSE: Duration = Duration::from_secs(2);
-/// How often the worker checks whether the open stream went idle.
+/// How often the worker checks whether the open stream went idle (or retries a loop
+/// whose stream is gone).
 const IDLE_POLL: Duration = Duration::from_millis(250);
+/// A stream that fails sooner than this after opening counts as a failed open, so a
+/// flapping device is retried on the [`RETRY_FAILED`] throttle instead of every poll.
+const FLAP_WINDOW: Duration = Duration::from_secs(2);
+/// How long a device that failed to open (or flapped) is left alone.
+const RETRY_FAILED: Duration = Duration::from_secs(5);
 /// Sounds that can play at once (a cue over the ringtone, overlapping cues).
 pub(crate) const MAX_VOICES: usize = 4;
 /// Fade applied when a looping sound is stopped mid-way, avoids a click.
@@ -64,7 +73,7 @@ pub enum Sound {
     Reconnected,
     /// We started sharing our screen.
     ShareStarted,
-    /// Our share stopped (by us, or on its own: window closed, capture error).
+    /// Our share stopped (by us, or because it failed to restart or crashed).
     ShareStopped,
     /// The peer started sharing.
     RemoteShareStarted,
@@ -165,6 +174,7 @@ struct Out {
     rate: u32,
     busy: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    opened: Instant,
 }
 
 struct Worker {
@@ -175,8 +185,9 @@ struct Worker {
     last_cmd: Instant,
     /// The device that last failed to open, to avoid retrying it on every cue.
     failed_device: Option<(Option<String>, Instant)>,
-    /// The loop that should be playing, restarted if its stream fails (e.g. the
-    /// default device switched while ringing).
+    /// The loop that should be playing. Restarted while it has no stream (its stream
+    /// failed, e.g. the default device switched while ringing, or the device couldn't
+    /// open yet), throttled per device by `failed_device`.
     looping: Option<Sound>,
 }
 
@@ -194,7 +205,7 @@ impl Worker {
 
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
-            let cmd = if self.out.is_some() {
+            let cmd = if self.out.is_some() || self.looping.is_some() {
                 match rx.recv_timeout(IDLE_POLL) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -215,20 +226,25 @@ impl Worker {
                 let idle = !o.busy.load(Ordering::Relaxed) && self.last_cmd.elapsed() >= IDLE_CLOSE;
                 if failed || idle {
                     tracing::debug!("closing sound output (failed: {failed})");
-                    self.out = None;
-                    // Keep ringing on whatever device is current now.
-                    if failed && let Some(s) = self.looping {
-                        self.last_cmd = Instant::now();
-                        self.handle(Cmd::Loop(s));
+                    if failed && o.opened.elapsed() < FLAP_WINDOW {
+                        self.failed_device = Some((o.device.clone(), Instant::now()));
                     }
+                    self.out = None;
                 }
+            }
+            // Keep a wanted loop ringing on whatever device is current now.
+            if self.out.is_none()
+                && let Some(s) = self.looping
+            {
+                self.last_cmd = Instant::now();
+                self.handle(Cmd::Loop(s));
             }
         }
     }
 
     fn handle(&mut self, cmd: Cmd) {
         let (sound, looping) = match cmd {
-            Cmd::Play(s) => (s, false),
+            Cmd::Play(s) => (s, s.is_loop()),
             Cmd::Loop(s) => (s, true),
             Cmd::StopLoop => {
                 self.looping = None;
@@ -257,6 +273,10 @@ impl Worker {
             }
             return;
         }
+        if looping {
+            // Wanted from now on, even if the device can't open yet (retried by `run`).
+            self.looping = Some(sound);
+        }
         if !self.ensure_output(target.device) {
             return;
         }
@@ -271,11 +291,8 @@ impl Worker {
         self.push(MixCmd::Play {
             samples,
             gain,
-            looping: looping || sound.is_loop(),
+            looping,
         });
-        if looping {
-            self.looping = Some(sound);
-        }
     }
 
     fn push(&mut self, cmd: MixCmd) {
@@ -296,7 +313,7 @@ impl Worker {
         }
         if let Some((d, at)) = &self.failed_device
             && *d == device
-            && at.elapsed() < Duration::from_secs(5)
+            && at.elapsed() < RETRY_FAILED
         {
             return false;
         }
@@ -325,9 +342,12 @@ macro_rules! dispatch_format {
             SampleFormat::I16 => $f::<i16>($($args),*),
             SampleFormat::I24 => $f::<cpal::I24>($($args),*),
             SampleFormat::I32 => $f::<i32>($($args),*),
+            SampleFormat::I64 => $f::<i64>($($args),*),
             SampleFormat::U8 => $f::<u8>($($args),*),
             SampleFormat::U16 => $f::<u16>($($args),*),
+            SampleFormat::U24 => $f::<cpal::U24>($($args),*),
             SampleFormat::U32 => $f::<u32>($($args),*),
+            SampleFormat::U64 => $f::<u64>($($args),*),
             other => bail!("unsupported sample format {other}"),
         }
     };
@@ -370,6 +390,7 @@ fn open(name: Option<&str>) -> Result<Out> {
         rate: config.sample_rate,
         busy,
         failed,
+        opened: Instant::now(),
     })
 }
 

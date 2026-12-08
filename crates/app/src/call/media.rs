@@ -278,15 +278,14 @@ impl DeviceFollow {
         }
     }
 
-    /// Why to restart now, if at all. `mismatch` (comparing the engine against the
-    /// device snapshot) only runs when the device generation changed and an engine runs.
+    /// Why to restart now, if at all. `worth_it` (see [`worth_restart`]) only runs when
+    /// the device generation changed.
     fn check(
         &mut self,
         now: Instant,
         generation: u64,
         lost: bool,
-        running: bool,
-        mismatch: impl FnOnce() -> bool,
+        worth_it: impl FnOnce() -> bool,
     ) -> Option<&'static str> {
         let changed = generation != self.seen_gen;
         if !changed && !lost {
@@ -302,7 +301,7 @@ impl DeviceFollow {
         self.seen_gen = generation;
         let reason = if lost {
             Some("device lost")
-        } else if !running || mismatch() {
+        } else if worth_it() {
             Some("device change")
         } else {
             None
@@ -311,6 +310,16 @@ impl DeviceFollow {
             self.last_restart = Some(now);
         }
         reason
+    }
+}
+
+/// Whether a device change is worth restarting the engine for: the running engine no
+/// longer matches the devices, or there is no engine (it failed to start) and some
+/// output device now exists. Without one a restart is bound to fail again.
+fn worth_restart(engine: Option<&AudioEngine>, devs: &call_audio::AudioDevices) -> bool {
+    match engine {
+        Some(e) => e.needs_restart(devs),
+        None => !devs.outputs.is_empty() || devs.default_output.is_some(),
     }
 }
 
@@ -366,9 +375,10 @@ fn audio_thread(
     call_log: Option<CallLogHandle>,
     audio_snap: SharedAudioSnapshot,
 ) {
-    let mut follow = DeviceFollow::new(call_audio::audio_devices_generation());
     let mut engine_gen = NEXT_AUDIO_GEN.fetch_add(1, Ordering::Relaxed);
     let mut engine = start_engine(&call, &shared, cfg.clone(), levels, false, call_log.as_ref());
+    // After the start, which waited for the first device scan: that scan is not a change.
+    let mut follow = DeviceFollow::new(call_audio::audio_devices_generation());
     let (voice_in, share_in) = (call.audio_rx(), call.share_audio_rx());
     let (mut voice_open, mut share_open) = (true, true);
     let closed: Receiver<call_net::AudioPacket> = never();
@@ -423,8 +433,7 @@ fn audio_thread(
                     Instant::now(),
                     call_audio::audio_devices_generation(),
                     engine.as_ref().is_some_and(|e| e.device_lost()),
-                    engine.is_some(),
-                    || engine.as_ref().is_some_and(|e| e.needs_restart(&call_audio::audio_devices())),
+                    || worth_restart(engine.as_ref(), &call_audio::audio_devices()),
                 );
                 if let Some(reason) = reason {
                     tracing::info!("restarting audio: {reason}");
@@ -1343,12 +1352,12 @@ mod device_follow_tests {
     fn restarts_when_a_stream_loses_its_device() {
         let t0 = Instant::now();
         let mut f = DeviceFollow::new(1);
-        assert_eq!(f.check(t0, 1, false, true, || true), None, "nothing changed");
-        assert_eq!(f.check(t0, 1, true, true, || false), Some("device lost"));
+        assert_eq!(f.check(t0, 1, false, || true), None, "nothing changed");
+        assert_eq!(f.check(t0, 1, true, || false), Some("device lost"));
         // Throttled right after a restart, then allowed again.
-        assert_eq!(f.check(t0 + Duration::from_millis(100), 1, true, true, || false), None);
+        assert_eq!(f.check(t0 + Duration::from_millis(100), 1, true, || false), None);
         assert_eq!(
-            f.check(t0 + Duration::from_secs(2), 1, true, true, || false),
+            f.check(t0 + Duration::from_secs(2), 1, true, || false),
             Some("device lost")
         );
     }
@@ -1357,23 +1366,39 @@ mod device_follow_tests {
     fn restarts_on_device_change_only_if_the_engine_does_not_match() {
         let t0 = Instant::now();
         let mut f = DeviceFollow::new(1);
-        assert_eq!(f.check(t0, 2, false, true, || false), None);
+        assert_eq!(f.check(t0, 2, false, || false), None);
         // The change was consumed: no re-check until the next generation.
-        assert_eq!(f.check(t0, 2, false, true, || panic!("not re-checked")), None);
-        assert_eq!(f.check(t0, 3, false, true, || true), Some("device change"));
-        // No engine (it failed to start): any device change is worth a retry.
+        assert_eq!(f.check(t0, 2, false, || panic!("not re-checked")), None);
+        assert_eq!(f.check(t0, 3, false, || true), Some("device change"));
+        // No engine (it failed to start): retried when `worth_restart` says so.
         let later = t0 + Duration::from_secs(5);
-        assert_eq!(f.check(later, 4, false, false, || false), Some("device change"));
+        assert_eq!(f.check(later, 4, false, || true), Some("device change"));
+    }
+
+    #[test]
+    fn no_engine_retries_only_once_an_output_exists() {
+        let none = call_audio::AudioDevices::default();
+        assert!(!worth_restart(None, &none), "nothing to play on: don't retry");
+        let speaker = call_audio::AudioDevices {
+            outputs: vec!["Speakers".into()],
+            ..Default::default()
+        };
+        assert!(worth_restart(None, &speaker));
+        let default_only = call_audio::AudioDevices {
+            default_output: Some("Speakers".into()),
+            ..Default::default()
+        };
+        assert!(worth_restart(None, &default_only));
     }
 
     #[test]
     fn a_throttled_change_is_checked_after_the_gap() {
         let t0 = Instant::now();
         let mut f = DeviceFollow::new(1);
-        assert_eq!(f.check(t0, 1, true, true, || false), Some("device lost"));
-        assert_eq!(f.check(t0 + Duration::from_millis(500), 2, false, true, || true), None);
+        assert_eq!(f.check(t0, 1, true, || false), Some("device lost"));
+        assert_eq!(f.check(t0 + Duration::from_millis(500), 2, false, || true), None);
         assert_eq!(
-            f.check(t0 + Duration::from_secs(2), 2, false, true, || true),
+            f.check(t0 + Duration::from_secs(2), 2, false, || true),
             Some("device change")
         );
     }

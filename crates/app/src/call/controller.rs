@@ -432,6 +432,8 @@ impl Controller {
     }
 
     async fn shutdown(&mut self) {
+        // Closing the call below can take a couple of seconds; don't keep ringing.
+        self.shared.silence_sounds();
         match std::mem::replace(&mut self.session, Session::None) {
             Session::Active { call, .. } => {
                 self.send(&call, Control::Bye);

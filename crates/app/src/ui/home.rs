@@ -1185,7 +1185,9 @@ pub(super) fn share_audio_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Re
 /// The "hide call-app from my share" toggle, in settings and in the call menu.
 pub(super) fn hide_self_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     ui.checkbox(on, "Hide call-app from my screen share").on_hover_text(
-        "While you share a whole screen and they share theirs, keep this window out of          your share so they don't see their own screen mirrored back. It also hides the          window from other recorders (e.g. OBS) during that time.",
+        "While you share a whole screen and they share theirs, keep this window out of \
+         your share so they don't see their own screen mirrored back. It also hides the \
+         window from other recorders (e.g. OBS) during that time.",
     )
 }
 
