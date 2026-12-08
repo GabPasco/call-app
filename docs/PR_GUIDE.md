@@ -9,11 +9,15 @@ A PR exists to make human review **fast, focused, and high-signal**. Keep titles
 ## 1. Before Opening a PR (Pre-Flight)
 
 1. **Keep the PR scoped.** One clear goal per PR. Avoid drive-by refactors or running `cargo fmt --all` across untouched files.
-2. **Verify locally:**
-   - **Code, `Cargo.toml`, or workflow changes:** Run `cargo test --workspace` (or the affected crate tests + `cargo check --workspace`). Distinguish `#[ignore]` tests (like `crates/net/tests/online.rs`) from runtime hardware skips—never hide skips or fabricate passes.
+2. **Continuously update the test harness:**
+   - Treat the test harness as a living suite that must be kept up to date after every new feature, behavior change, or bug fix so it covers all or most of the project's functionality—do not leave new or modified behavior without test coverage.
+   - Add or update tests where they belong: crate unit/integration tests, transport loopback tests (`crates/net/tests/loopback.rs`), pure logic tests (`crates/app/src/call/logic.rs`), and the screen-share quality/hardware video tests (`crates/video/src/quality/`, `crates/video/src/win/tests.rs`) when video or transport behavior changes.
+3. **Thoroughly test all changes before opening the PR:**
+   - All changes must be properly verified *before* opening a PR—never open a PR with untested code or defer verification until after review starts. This repo has no automated PR CI workflow (only `.github/workflows/release.yml` runs on `v*` tags and tests only `call-app`), so local pre-PR verification is the primary gate.
+   - **Code, `Cargo.toml`, or workflow changes:** Run `cargo test --workspace` (and relevant `--release` tests or harnesses when touching audio, video, pacing, rate control, or transport). Perform targeted end-to-end or manual testing whenever behavior cannot be fully exercised by automated tests (e.g., UI flows, audio devices, hardware encode/decode, live calls via `--profile a` / `--profile b` or CLI `host`/`join`). Distinguish `#[ignore]` tests (like `crates/net/tests/online.rs`) from runtime hardware skips—never hide skips or fabricate passes.
    - **Docs-only (`docs:`) changes:** Review the full diff and verify referenced file paths, symbol names, links, and commands against the repo. Note Rust tests as `not run (docs-only)`.
-3. **Audit your diff.** Check for leftover debug logs, dead code, missing `// SAFETY:` comments on `unsafe` blocks, and docs (`docs/`, `README.md`, `AGENTS.md`) that need updating.
-4. **Measure actual committed diff size** after committing your final changes, against the PR's actual base branch (refreshing the remote base ref first if stale, e.g. `git fetch origin`):
+4. **Audit your diff.** Check for leftover debug logs, dead code, missing `// SAFETY:` comments on `unsafe` blocks, test coverage gaps, and docs (`docs/`, `README.md`, `AGENTS.md`) that need updating.
+5. **Measure actual committed diff size** after committing your final changes, against the PR's actual base branch (refreshing the remote base ref first if stale, e.g. `git fetch origin`):
    ```powershell
    git diff --shortstat <base-ref>...HEAD -- . ':(exclude)Cargo.lock'
    ```
@@ -129,18 +133,20 @@ Guide the reviewer's time explicitly, ordered from **highest risk to lowest risk
 
 ### 4. `## Invariants & Risk Checklist`
 
-Check **only** what you actually verified. Mark untouched items as `N/A` (or, for docs-only / trivial PRs where none apply, collapse the section to a single `N/A — no runtime invariants touched` line):
+Check **only** what you actually verified. Mark untouched items as `N/A` (for docs-only PRs, collapse the section to a single `N/A — docs-only (no runtime invariants or code tests touched)` line; small code PRs still keep the checklist so `Test harness & pre-PR testing` is explicitly checked):
 
 - `[x]` / `[ ]` / `N/A` **Real-time audio safety:** no alloc, mutex, blocking, or async in `cpal` callbacks
 - `[x]` / `[ ]` / `N/A` **GPU/video hot-path:** hardware path stays off CPU pixel loops & 3D render queue; `openh264` fallback still works
 - `[x]` / `[ ]` / `N/A` **Latency & thread isolation:** voice beats video, stale video drops, heavy work stays off UI/tokio threads
 - `[x]` / `[ ]` / `N/A` **`unsafe` hygiene:** every new/modified `unsafe` block has a clear `// SAFETY:` comment
 - `[x]` / `[ ]` / `N/A` **Wire & API contracts:** incompatible `call-proto` changes bumped `PROTOCOL_VERSION` and updated `docs/PROTOCOL.md`; `CONTRACT:` boundaries respected
+- `[x]` / `[ ]` / `N/A` **Test harness & pre-PR testing:** test harness updated for any new/changed behavior (or justified in `## Verification` if no behavior changed), and all changes properly tested before opening the PR
 - `[x]` / `[ ]` / `N/A` **Docs updated:** `docs/`, `README.md`, or `AGENTS.md` updated if architecture, protocol, performance rules, or shipped scope changed
 
 ### 5. `## Verification`
 
-- List the exact commands executed and their real outcomes (pass/fail/ignored/skipped). For `docs:` PRs, list the doc checks performed and note `Rust tests not run (docs-only)`.
+- List the tests or harness updates added for this change (or explain why none were needed, e.g., docs-only).
+- List the exact commands executed *before* opening the PR and their real outcomes (pass/fail/ignored/skipped). For `docs:` PRs, list the doc checks performed and note `Rust tests not run (docs-only)`.
 - For UI, audio, or screen-share changes, list manual test steps performed (e.g., two local profiles `--profile a` / `--profile b`, `CALL_VIDEO_SOFTWARE=1`, or live hardware encode/decode).
 - Explicitly state **what was not tested** (e.g., *"Not tested on AMD/Intel GPUs; `crates/net/tests/online.rs` (`#[ignore]`) not run"*).
 
@@ -152,7 +158,7 @@ List intentionally deferred work or known limitations so reviewers do not spend 
 
 ## 5. Keeping the PR Up to Date
 
-If review feedback or follow-up pushes change the PR's scope, breaking status, size tier, or risk profile, **update the PR title, GitHub labels (removing old `size/*` / risk labels), metadata table, and `Review Focus` section** to stay accurate.
+If review feedback or follow-up pushes change the PR's scope, behavior, breaking status, size tier, or risk profile, **update tests/harness if behavior changed, re-run verification, and update the PR title, GitHub labels (removing old `size/*` / risk labels), metadata table, `Review Focus`, and `## Verification` sections** to stay accurate.
 
 ---
 
@@ -171,7 +177,7 @@ If review feedback or follow-up pushes change the PR's scope, breaking status, s
 | **Size** | `size/M` (+118 / -34 across 3 files, excl. `Cargo.lock`) |
 | **Risk / Focus** | `hot-path`, `unsafe` |
 | **Crates / Areas** | `call-video` |
-| **Verification** | `cargo test --workspace` pass (excl. `#[ignore]` online tests); manual 1440p60 loopback pass |
+| **Verification** | `cargo test --workspace` pass (excl. `#[ignore]` tests); manual 1440p60 loopback pass |
 
 ## Summary
 - Fixes green/shifted chroma artifacts on GPUs whose DXVA NV12 staging texture pads the Y plane height to a 32-pixel macroblock boundary.
@@ -192,10 +198,12 @@ If review feedback or follow-up pushes change the PR's scope, breaking status, s
 - [x] **Latency & thread isolation:** decode remains on dedicated decoder thread; zero extra copies
 - [x] **`unsafe` hygiene:** updated `// SAFETY:` comment explains mapped subresource lifetime and total byte-length bounds
 - `N/A` **Wire & API contracts:** no `call-proto` or `CONTRACT:` changes
+- [x] **Test harness & pre-PR testing:** added unit test `tests::copy_planes_padded_height`; ran workspace tests and manual loopback check before opening the PR
 - `N/A` **Docs updated:** no architecture/protocol/performance contract changes
 
 ## Verification
-- `cargo test --workspace` — all non-ignored workspace tests passed (`crates/net/tests/online.rs` is `#[ignore = "needs internet"]` and was not run; hardware codec tests in `call-video` ran on local RTX 4070 Ti)
+- Tests / harness updates added: `tests::copy_planes_padded_height` in `crates/video/src/win/decoder.rs`
+- `cargo test --workspace` — all non-ignored workspace tests passed (`#[ignore]` tests such as `crates/net/tests/online.rs`, `quality_matrix`, and `bench_1440p` were not run; hardware codec tests in `call-video` ran on local RTX 4070 Ti)
 - Manual check: `cargo run --release -p call-app -- --profile a host --share 0` + `--profile b join <ticket>` on RTX 4070 Ti at 1440p60 — clean chroma, no frame drops
 - **Not tested:** AMD AMF and Intel QSV decoders (only NVIDIA DXVA hardware available locally)
 ```

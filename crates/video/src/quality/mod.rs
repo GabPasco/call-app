@@ -125,6 +125,12 @@ pub(crate) fn variant(base: SimConfig, spec: &str) -> SimConfig {
             c = c.legacy();
         } else if m == "net" {
             c.rate_aware_resets = true;
+        } else if m == "oldnet" {
+            c.probe_rtt_aware_resets = false;
+        } else if m == "probertt" {
+            c.probe_rtt = true;
+        } else if let Some(ms) = num("ack") {
+            c.ack_delay_ms = ms as u32;
         } else if m == "fifo" {
             c.fifo_frames = true;
         } else if m == "rr" {
@@ -324,5 +330,29 @@ mod tests {
         assert_eq!(r.link_drops, 0, "{r:?}");
         let legacy = run_software(&cfg.legacy(), "legacy");
         assert!(legacy.psnr_at_2s < 40.0 && legacy.ssim_p1 < 0.8, "{legacy:?}");
+    }
+
+    #[test]
+    fn probe_rtt_does_not_cause_keyframe_churn() {
+        // Real relay call profile: 85 ms RTT, 25 ms QUIC ACK delay, periodic BBRv3 ProbeRTT
+        // window dips to 5808 B. Old reset rules tripped over ProbeRTT and triggered resets
+        // + keyframe churn; the cwnd-aware/stretched rules keep the share smooth.
+        let mut cfg = SimConfig::capped(SceneKind::Video, W, H, 60);
+        cfg.rtt_ms = 85;
+        cfg.ack_delay_ms = 25;
+        cfg.probe_rtt = true;
+        let fixed = run_software(&cfg, "probertt+default");
+        assert_eq!(fixed.keyframe_requests, 0, "{fixed:?}");
+        assert!(fixed.link_drops <= 2, "{fixed:?}");
+        assert!(fixed.shown_ratio > 0.70, "{fixed:?}");
+        assert!(fixed.psnr > 36.0, "{fixed:?}");
+
+        let mut old = cfg;
+        old.probe_rtt_aware_resets = false;
+        let before = run_software(&old, "probertt+oldnet");
+        assert!(
+            before.link_drops > fixed.link_drops && before.keyframe_requests >= 1,
+            "expected old reset rules to churn under ProbeRTT: {before:?} vs {fixed:?}"
+        );
     }
 }

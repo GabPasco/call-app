@@ -16,6 +16,7 @@ Treat the rules below as hard engineering constraints.
 1. **Real-time callback purity (`cpal`):**
    - Inside `cpal` input/output callbacks: **no heap allocations (`Vec`, `String`, `Box`), no `Mutex`/`RwLock`, no blocking channels, no syscalls, no logging.**
    - Only read/write lock-free `ringbuf` queues, update atomics (`Ordering::Relaxed`), and unpark `audio-worker`.
+   - The sound-effects stream (`sounds.rs`: ringtone, cues) follows the same rules: its callback pops commands from a `ringbuf` and mixes precomputed buffers that the `sound-fx` thread keeps cached, so a finished sound is never freed in the callback. The stream is open only while a sound plays (closed after 2 s of silence), so it costs nothing between sounds.
 2. **Fixed internal format:**
    - Resample all devices to **48 kHz** on `audio-worker` via `rubato` (avoids 44.1 vs 48 kHz distortion).
    - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 96 kbps Opus music mode.
@@ -53,11 +54,12 @@ Critical invariants:
 
 ### Receiver & Display
 
-- **Hardware decode (DXVA):** Media Foundation decoders run with DXVA on D3D11 when supported, falling back to CPU MF or `openh264` (H.264).
+- **Hardware decode (DXVA):** Media Foundation decoders run with DXVA on D3D11 when supported, falling back to CPU MF or `openh264` (H.264) both at open time and at runtime (per codec for the rest of the call) if DXVA repeatedly fails, stalls, or panics — trading higher CPU usage on broken drivers to prevent permanent video freezes. Decoders are also dropped immediately on share stop/reset so idle DXVA surfaces don't linger.
 - **Custom staging readback:** Copy decoded NV12 textures back through our own `D3D11_USAGE_STAGING` texture rather than relying on Media Foundation's built-in CPU copy (which stalls under GPU load).
 - **GPU color conversion in UI:** `DecodedFrame` stays tightly packed NV12 (`y` + interleaved `uv`, 1.5 bytes/pixel vs 4 bytes/pixel RGBA). `RemoteVideo` uploads `R8Unorm` + `Rg8Unorm` textures and converts NV12 → RGB in a `wgpu` fragment shader (`crates/app/src/ui/video.rs`). At 1440p120, CPU NV12→RGBA would burn an entire core.
 - **Latest-frame-only slot:** `FrameSlot` holds at most 1 decoded frame so UI rendering always displays the freshest picture.
 - **Idle while in the tray:** With the window hidden (close-to-tray / `--background`), `App::ui` draws nothing, the call view's repaint timers and texture uploads stop, and decoded video doesn't wake the UI; only controller state changes (~1/s in a call) wake it, each running a couple of empty passes throttled to ≥100 ms.
+- **Both sharing at once:** the encode and decode pipelines run side by side (one hardware encoder session and one DXVA decoder per peer; checked with two local instances sharing AV1 on NVENC at once). There is no local self-preview: it would need a second decode or a readback of captured frames, so the "You're sharing" banner stands in for it. While we share a whole monitor and the peer's screen is on display, `ui/self_capture.rs` sets `WDA_EXCLUDEFROMCAPTURE` on our window so it isn't captured (unless the user turned off "Hide call-app from my screen share"): otherwise the peer would get their own screen mirrored back and the encoder would spend the call's bitrate on that moving picture. Per-direction bandwidth: see *Both peers sharing at once* in [PROTOCOL.md](PROTOCOL.md).
 
 ## 4. Network & Build Performance Rules
 
@@ -93,7 +95,7 @@ Before shipping changes to audio, video, or networking hot paths:
    # One run with a per-frame trace (encodes, resets, arrivals, controller)
    $env:QUALITY_TRACE = "1"; cargo test -p call-video --release quality_trace -- --ignored --nocapture
    ```
-   On Windows, `hardware_share_quality` runs the same scenes through the GPU converter, hardware encoder and Media Foundation decoder.
+   On Windows, `hardware_share_quality` (`crates/video/src/win/tests.rs`) runs the same scenes through the GPU converter, hardware encoder and Media Foundation decoder. Keep this harness continuously updated (adding scenes, variants, or regression assertions when video or transport behavior changes) so it stays representative of the full screen-share pipeline.
 4. **Use built-in component checks & stats overlay:**
    ```powershell
    cargo run --release -p call-audio --example loopback

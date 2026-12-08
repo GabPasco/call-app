@@ -5,7 +5,7 @@ Performance-first peer-to-peer voice calls and GPU-accelerated screen sharing, w
 - **Direct P2P** over QUIC (BBRv3) using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
 - **Voice**: Opus at 48 kHz (20 ms datagrams), adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
-- **Screen share**: a monitor or a single window up to 4K / 60 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11)
+- **Screen share**: a monitor or a single window up to 4K / 60 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11). Both of you can share at once and still watch each other's screen.
 - **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
 
 See [docs/VISION.md](docs/VISION.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the vision and design (and [AGENTS.md](AGENTS.md) if you are a coding agent working on this repo).
@@ -31,6 +31,8 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 3. Your friend pastes it under **Join** and clicks **Call**. You get an Accept / Decline prompt.
 4. In the call: mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **Share** (pick a monitor/window and configure resolution, FPS, bitrate, codec, and audio — or switch/reconfigure live), **Settings** (`Ctrl+,`), pin window on top, stats overlay, hang up.
 5. Click **Save contact** to call each other later without a new code.
+
+Incoming calls ring, and short sounds mark a call connecting or ending, screen shares starting or stopping (yours and your friend's), mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Sounds**.
 
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
 
@@ -123,6 +125,7 @@ Set `RUST_LOG=debug` for detailed logs.
 - Screen capture and GPU encoding are Windows-only today (multi-platform support is on the roadmap). Receiving and viewing a share works on any OS the app builds on.
 - Without a hardware video encoder (or with `CALL_VIDEO_SOFTWARE=1`), sharing falls back to software H.264 (`openh264`, capped at 60 fps). Installing [NASM](https://www.nasm.us) before building lets OpenH264 use its faster assembly paths.
 - Window sharing includes the title bar; minimized windows can't be shared
+- While you share a whole screen and your friend's screen is showing, call-app's own window is hidden from screen capture (yours and other recorders such as OBS), so their screen isn't mirrored back to them. Sharing a window instead doesn't hide it, and you can turn it off with "Hide call-app from my screen share" in the share settings or the in-call menu.
 - A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the caller retries for up to 30 s
 - If you both call each other at the same moment, both calls are declined as busy. One of you should call again.
 - Uses the public n0 relay servers for discovery and fallback. You can self-host [`iroh-relay`](https://github.com/n0-computer/iroh) instead.

@@ -202,6 +202,14 @@ pub struct Config {
     pub launch_at_startup: bool,
     /// Closing the window keeps the app running in the system tray.
     pub close_to_tray: bool,
+    /// Play a ringtone when someone calls.
+    pub ringtone_enabled: bool,
+    /// Play sound effects: ringback while dialing, call connected/ended, screen share
+    /// started/stopped, mute/deafen and connection lost/restored.
+    pub sounds_enabled: bool,
+    /// Hide call-app's window from our own monitor share while it shows the peer's
+    /// screen, so they don't see their screen mirrored back.
+    pub hide_self_from_share: bool,
 }
 
 impl Default for Config {
@@ -229,6 +237,9 @@ impl Default for Config {
             call_logging: true,
             launch_at_startup: true,
             close_to_tray: true,
+            ringtone_enabled: true,
+            sounds_enabled: true,
+            hide_self_from_share: true,
         }
     }
 }
@@ -445,6 +456,7 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert!(cfg.output_volume == 1.0 && cfg.share_fps == 30 && cfg.denoise);
         assert_eq!(cfg.update_channel, UpdateChannel::Stable);
+        assert!(cfg.ringtone_enabled && cfg.sounds_enabled);
     }
 
     #[test]
@@ -462,6 +474,9 @@ mod tests {
             always_on_top: true,
             show_stats: true,
             update_channel: UpdateChannel::Beta,
+            ringtone_enabled: false,
+            sounds_enabled: false,
+            hide_self_from_share: false,
             ..Default::default()
         };
         cfg.set_secret_key(&[7u8; 32]);
@@ -502,6 +517,9 @@ mod tests {
         assert_eq!(cfg.share_max_bitrate_kbps, Some(SHARE_MAX_BITRATE_KBPS));
         assert_eq!(cfg.share_codec, ShareCodec::Auto);
         assert!(cfg.denoise);
+        // Configs saved before sound settings existed turn sounds on.
+        assert!(cfg.ringtone_enabled && cfg.sounds_enabled);
+        assert!(cfg.hide_self_from_share);
         let _ = fs::remove_dir_all(store.path().parent().unwrap());
     }
 
@@ -527,6 +545,28 @@ mod tests {
         assert_eq!(share_bitrate_label(Some(SHARE_MAX_BITRATE_KBPS)), "1.3 Mbps");
         let hint = share_bitrate_hint();
         assert!(hint.contains("1.5 Mbps") && hint.contains("1.3 Mbps"), "{hint}");
+    }
+
+    /// Both people sharing at once needs no lower ceiling: `MAX_SEND_KBPS` caps each
+    /// sender's pacer, so each direction carries one share plus voice, and the only
+    /// extra our side sends is acknowledgements for the peer's share. Worst case (none
+    /// ride on our own packets) that is one ~60-byte ACK packet per two ~1200-byte
+    /// packets of theirs, and it still fits next to a full share.
+    #[test]
+    fn both_sharing_fits_each_direction() {
+        const PACKET_BYTES: u32 = 1_200;
+        // IP/UDP/QUIC short header + AEAD tag per full packet.
+        const HEADER_BYTES: u32 = 40;
+        const ACK_PACKET_BYTES: u32 = 60;
+        let media = SHARE_MAX_BITRATE_KBPS + call_audio::VOICE_KBPS;
+        let headers = media * HEADER_BYTES / PACKET_BYTES;
+        let peer_packets_per_sec = call_net::MAX_SEND_KBPS * 1000 / 8 / PACKET_BYTES;
+        let acks = peer_packets_per_sec / 2 * ACK_PACKET_BYTES * 8 / 1000;
+        assert!(acks <= 40, "{acks} kbps of ACKs");
+        assert!(
+            media + headers + acks <= call_net::MAX_SEND_KBPS,
+            "{media} + {headers} + {acks} kbps"
+        );
     }
 
     #[test]

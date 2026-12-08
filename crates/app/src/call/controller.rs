@@ -432,6 +432,8 @@ impl Controller {
     }
 
     async fn shutdown(&mut self) {
+        // Closing the call below can take a couple of seconds; don't keep ringing.
+        self.shared.silence_sounds();
         match std::mem::replace(&mut self.session, Session::None) {
             Session::Active { call, .. } => {
                 self.send(&call, Control::Bye);
@@ -1120,6 +1122,8 @@ impl Controller {
 
     /// Reset per-connection call info before resuming on a new connection.
     fn prepare_resume(&self) {
+        // The shares stop here and restart on the new connection: no share cues.
+        self.shared.quiet_share_sounds();
         self.shared.frame.clear();
         self.shared.update_call(|c| {
             c.peer_muted = false;
@@ -1245,6 +1249,7 @@ impl Controller {
                     if let Some(log) = &self.call_log {
                         log.record(LogEvent::RemoteShareStop);
                     }
+                    media.video(VideoCmd::ResetReceiver);
                     media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
                     self.shared.update_call(|c| {

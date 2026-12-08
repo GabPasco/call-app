@@ -5,6 +5,7 @@
 mod call_view;
 mod home;
 mod icon;
+mod self_capture;
 mod theme;
 mod update_view;
 mod video;
@@ -191,11 +192,6 @@ impl PickerDraft {
     }
 }
 
-pub struct Devices {
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
-}
-
 /// Brief "Copied ✓" / "Saved ✓" confirmations, keyed by what was done.
 #[derive(Default)]
 pub struct Flash {
@@ -241,7 +237,10 @@ pub struct App {
     rename_focus: bool,
     contact_filter: String,
     // Settings
-    devices: Loader<Devices>,
+    /// Audio devices as last published by call-audio's device watcher.
+    devices: Arc<call_audio::AudioDevices>,
+    /// Watcher generation of `devices` (0 = no scan finished yet).
+    devices_gen: u64,
     // Calls
     incoming_since: Option<Instant>,
     sources: Loader<Vec<call_video::CaptureSource>>,
@@ -335,7 +334,8 @@ impl App {
             rename_contact: None,
             rename_focus: false,
             contact_filter: String::new(),
-            devices: Loader::default(),
+            devices: Arc::default(),
+            devices_gen: 0,
             incoming_since: None,
             sources: Loader::default(),
             picker_open: false,
@@ -371,7 +371,14 @@ impl App {
             cloaked: false,
         };
         app.sync_tray();
-        app.refresh_devices(ctx);
+        // Hot-plug: the watcher thread rescans on device changes; repaint to show them.
+        let repaint = ctx.clone();
+        call_audio::on_audio_devices_changed(move || {
+            if !desktop::window::is_hidden() {
+                repaint.request_repaint();
+            }
+        });
+        call_audio::watch_audio_devices();
         app
     }
 
@@ -436,13 +443,22 @@ impl App {
         self.shared.config().reduce_motion
     }
 
-    pub fn refresh_devices(&mut self, ctx: &egui::Context) {
-        self.devices.start(ctx, || {
-            Ok(Devices {
-                inputs: call_audio::input_devices(),
-                outputs: call_audio::output_devices(),
-            })
-        });
+    fn hide_self(&self) -> bool {
+        self.shared.config().hide_self_from_share
+    }
+
+    /// Ask the device watcher for an immediate rescan (it also rescans on its own).
+    pub fn refresh_devices(&self) {
+        call_audio::refresh_audio_devices();
+    }
+
+    /// Pick up a new device snapshot if the watcher published one. One atomic load.
+    fn poll_devices(&mut self) {
+        let generation = call_audio::audio_devices_generation();
+        if generation != self.devices_gen {
+            self.devices_gen = generation;
+            self.devices = call_audio::audio_devices();
+        }
     }
 
     pub fn refresh_sources(&mut self, ctx: &egui::Context) {
@@ -974,7 +990,7 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         let state = self.shared.snapshot();
-        self.devices.poll();
+        self.poll_devices();
         self.sources.poll();
         self.shortcuts(&ctx, &state);
 
@@ -1013,6 +1029,11 @@ impl eframe::App for App {
             });
         }
 
+        self_capture::sync(self_capture::wanted(
+            self.hide_self(),
+            state.phase.is_in_call(),
+            state.call.as_ref(),
+        ));
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if !(fullscreen && state.phase.is_in_call()) {
             egui::Panel::top("top_bar")
