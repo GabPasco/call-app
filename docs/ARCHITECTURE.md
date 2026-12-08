@@ -48,7 +48,7 @@ The transport and media crate headers mark their public API with `CONTRACT:` (an
 └──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Everything a call sends shares one QUIC connection whose pacing rate is capped at `1.5 Mbps` (`call_net::MAX_SEND_KBPS`, `crates/net/src/rate_cap.rs`). Media is budgeted below the cap: voice (~52 kbps) + screen share video and sound (≤ 1.3 Mbps, `SHARE_MAX_BITRATE_KBPS`) + packet overhead. Shares run at up to 4K / 60 fps.
+Everything a call sends shares one QUIC connection whose pacing rate is capped at `1.5 Mbps` (`call_net::MAX_SEND_KBPS`, `crates/net/src/rate_cap.rs`). Media is budgeted below the cap: voice (~52 kbps) + screen share video and sound (≤ 1.3 Mbps, `SHARE_MAX_BITRATE_KBPS`) + packet overhead. Shares run at up to 4K / 60 fps. Both peers can share at the same time: the send and receive halves above are independent (the cap is per sender), so each direction carries one share within its own budget.
 
 Under the cap a frame takes a while to send (a keyframe or a page of text ≈ 0.5 s), so video is paced end to end: the share worker (`sharer.rs` `Pacing`) holds encodes while more than 150 ms of video is waiting for the link and refines each new picture for a second; call-net sends frames whole and in order and resets only frames that are late against the path's rate (see [PROTOCOL.md](PROTOCOL.md)). The quality harness in `crates/video/src/quality/` measures the result end to end (see [PERFORMANCE.md](PERFORMANCE.md)).
 
@@ -86,6 +86,7 @@ Defined in `crates/app/src/call/mod.rs`, `controller.rs`, and `logic.rs`:
 ## UI & Video Rendering (`crates/app/src/ui/`)
 
 - `mod.rs`, `home.rs`, `call_view.rs`, `widgets.rs`, `theme.rs`, `update_view.rs`: Immediate-mode `egui` UI. Reads `Shared::snapshot()` and sends `Command`s; background threads call `Shared::repaint()` when state or a new video frame arrives.
+- Our share and theirs are tracked separately in `CallInfo` (`sharing*` vs `remote_share*`). The peer's screen is always the main view; our own share shows as the "You're sharing …" banner (a floating status pill in full screen), and the stats overlay lists "Your share" and "Their share" separately. `self_capture.rs` hides our window from capture (`WDA_EXCLUDEFROMCAPTURE`) while we share a monitor and theirs is on display, so it isn't mirrored back to them (on by default; `hide_self_from_share` / "Hide call-app from my screen share" turns it off).
 - `video.rs` (`RemoteVideo` / `Nv12Renderer`):
   - `FrameSlot` holds only the **single newest** `DecodedFrame` (overwrite-on-put, take-on-render) so UI rendering never falls behind.
   - With `wgpu` (default), uploads Y (`R8Unorm`) and UV (`Rg8Unorm`) planes (1.5 bytes/px) and converts limited-range BT.601 NV12 → RGBA8 in a fullscreen triangle fragment shader directly into a texture registered with `egui`.

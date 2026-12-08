@@ -967,7 +967,7 @@ impl App {
 
     /// Screen sharing quality and audio settings. Applies live when a share is active.
     pub(super) fn share_settings(&mut self, ui: &mut egui::Ui, call: Option<&CallInfo>) {
-        let (mut res, mut fps, mut max_bitrate, mut codec, mut audio) = {
+        let (mut res, mut fps, mut max_bitrate, mut codec, mut audio, mut hide) = {
             let c = self.shared.config();
             (
                 c.share_max_resolution,
@@ -975,8 +975,10 @@ impl App {
                 c.share_max_bitrate_kbps,
                 c.share_codec,
                 c.share_audio,
+                c.hide_self_from_share,
             )
         };
+        let hide_before = hide;
         let before = (res, fps, max_bitrate, codec, audio);
         let encodable = call_video::encodable_codecs();
         let hw = call_video::has_hardware_encoder();
@@ -1086,7 +1088,14 @@ impl App {
                 ui.label("");
                 share_audio_checkbox(ui, &mut audio);
                 ui.end_row();
+
+                ui.label("");
+                hide_self_checkbox(ui, &mut hide);
+                ui.end_row();
             });
+        if hide != hide_before {
+            self.shared.edit_config(|c| c.hide_self_from_share = hide);
+        }
         if (res, fps, max_bitrate, codec, audio) != before {
             self.shared.edit_config(|c| {
                 c.share_max_resolution = res;
@@ -1140,6 +1149,13 @@ pub(super) fn share_audio_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Re
     ui.checkbox(on, "Share audio").on_hover_text(
         "Also send what you share plays: a window's app, or for a whole screen every \
          sound except this call. Needs Windows 11.",
+    )
+}
+
+/// The "hide call-app from my share" toggle, in settings and in the call menu.
+pub(super) fn hide_self_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    ui.checkbox(on, "Hide call-app from my screen share").on_hover_text(
+        "While you share a whole screen and they share theirs, keep this window out of          your share so they don't see their own screen mirrored back. It also hides the          window from other recorders (e.g. OBS) during that time.",
     )
 }
 

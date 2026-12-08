@@ -477,19 +477,18 @@ impl App {
                             }
                             if let Some(src) = &info.sharing {
                                 widgets::icon(ui, Icon::ShareScreen, 16.0, theme::RED_TEXT);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sharing_text(
-                                            "Sharing",
-                                            src,
-                                            info.sharing_resolution,
-                                            info.sharing_fps,
-                                            info.sharing_audio,
-                                        ))
-                                        .color(theme::TEXT),
-                                    )
-                                    .truncate(),
+                                let text = sharing_text(
+                                    "Sharing",
+                                    src,
+                                    info.sharing_resolution,
+                                    info.sharing_fps,
+                                    info.sharing_audio,
                                 );
+                                ui.add(
+                                    egui::Label::new(RichText::new(&text).color(theme::TEXT))
+                                        .truncate(),
+                                )
+                                .on_hover_text(sharing_hover(text, info, self.hide_self()));
                                 if widgets::btn(ui, Kind::Secondary, Some(Icon::Switch), "Switch")
                                     .on_hover_text("Switch to another screen or window")
                                     .clicked()
@@ -735,7 +734,7 @@ impl App {
                             )
                             .truncate(),
                         )
-                        .on_hover_text(text);
+                        .on_hover_text(sharing_hover(text, info, self.hide_self()));
                     });
                 });
             });
@@ -1084,11 +1083,8 @@ impl App {
                 egui::FontId::proportional(17.0),
                 theme::TEXT,
             );
-            let caption = if info.remote_share.is_some() {
-                "Their screen share is starting…".to_string()
-            } else {
-                "Their screen appears here when they share it".to_string()
-            };
+            let caption =
+                remote_placeholder_caption(info.remote_share.is_some(), info.sharing.is_some());
             p.text(
                 c + Vec2::new(0.0, d / 2.0 + 40.0),
                 Align2::CENTER_TOP,
@@ -1562,6 +1558,10 @@ impl App {
         if ui.checkbox(&mut reduce, "Reduce motion").changed() {
             self.shared.edit_config(|c| c.reduce_motion = reduce);
         }
+        let mut hide = self.hide_self();
+        if super::home::hide_self_checkbox(ui, &mut hide).changed() {
+            self.shared.edit_config(|c| c.hide_self_from_share = hide);
+        }
         let mut only = self.shared.config().only_contacts_can_call;
         if ui.checkbox(&mut only, "Only contacts can call me").changed() {
             self.shared
@@ -2024,40 +2024,7 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
                 PathKind::Relay => ("Relay server", theme::AMBER),
                 PathKind::Unknown => ("Detecting…", theme::TEXT_WEAK),
             };
-            let ping = s
-                .ping_ms
-                .map(|p| format!("{p} ms"))
-                .unwrap_or_else(|| "–".into());
-            let rows: Vec<(&str, String)> = vec![
-                ("RTT (QUIC / ping)", format!("{} ms / {ping}", s.rtt_ms)),
-                ("Packet loss", format!("{:.1} %", s.loss_pct)),
-                (
-                    "Up / down",
-                    format!("{} / {} kbps", s.sent_kbps, s.recv_kbps),
-                ),
-                ("Jitter buffer", format!("{} ms", s.jitter_buffer_ms)),
-                (
-                    "Audio lost / late",
-                    format!("{} / {}", s.packets_lost, s.packets_late),
-                ),
-                (
-                    "Video out",
-                    format!("{} kbps · {} fps", s.video_send_kbps, s.video_send_fps),
-                ),
-                (
-                    "Video target",
-                    format!("{} kbps · {} fps", s.video_target_kbps, s.video_target_fps),
-                ),
-                (
-                    "Encoder",
-                    s.video_encoder.clone().unwrap_or_else(|| "–".into()),
-                ),
-                (
-                    "Video in",
-                    format!("{} kbps · {} fps", s.video_recv_kbps, s.video_recv_fps),
-                ),
-                ("Frames dropped", s.frames_dropped.to_string()),
-            ];
+            let sections = stats_sections(info);
             // Short windows: scroll instead of spilling past the video area.
             let max_h = (ui.available_height() - 28.0).max(80.0);
             egui::ScrollArea::vertical()
@@ -2065,25 +2032,124 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
                 .auto_shrink([false, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
-                    egui::Grid::new("stats_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 3.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Path").size(12.0).color(theme::TEXT_WEAK));
-                            ui.label(
-                                RichText::new(path).size(12.0).monospace().strong().color(path_color),
-                            );
-                            ui.end_row();
-                            for (k, v) in rows {
-                                ui.label(RichText::new(k).size(12.0).color(theme::TEXT_WEAK));
-                                ui.label(
-                                    RichText::new(v).size(12.0).monospace().color(theme::TEXT),
-                                );
-                                ui.end_row();
-                            }
-                        });
+                    for (i, (title, rows)) in sections.into_iter().enumerate() {
+                        if let Some(title) = title {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(title).size(12.0).strong().color(theme::TEXT));
+                        }
+                        egui::Grid::new(("stats_grid", i))
+                            .num_columns(2)
+                            .min_col_width(96.0)
+                            .spacing([10.0, 3.0])
+                            .show(ui, |ui| {
+                                if i == 0 {
+                                    ui.label(
+                                        RichText::new("Path").size(12.0).color(theme::TEXT_WEAK),
+                                    );
+                                    ui.label(
+                                        RichText::new(path)
+                                            .size(12.0)
+                                            .monospace()
+                                            .strong()
+                                            .color(path_color),
+                                    );
+                                    ui.end_row();
+                                }
+                                for (k, v) in rows {
+                                    ui.label(RichText::new(k).size(12.0).color(theme::TEXT_WEAK));
+                                    ui.label(
+                                        RichText::new(v).size(12.0).monospace().color(theme::TEXT),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    }
                 });
         });
+}
+
+type StatsRows = Vec<(&'static str, String)>;
+
+/// The stats overlay's rows: the connection first, then one titled section per share
+/// that is running. Both people can share at once, so each direction gets its own.
+fn stats_sections(info: &CallInfo) -> Vec<(Option<&'static str>, StatsRows)> {
+    let s = &info.stats;
+    let ping = s
+        .ping_ms
+        .map(|p| format!("{p} ms"))
+        .unwrap_or_else(|| "–".into());
+    let mut sections = vec![(
+        None,
+        vec![
+            ("RTT (QUIC / ping)", format!("{} ms / {ping}", s.rtt_ms)),
+            ("Packet loss", format!("{:.1} %", s.loss_pct)),
+            ("Up / down", format!("{} / {} kbps", s.sent_kbps, s.recv_kbps)),
+            ("Jitter buffer", format!("{} ms", s.jitter_buffer_ms)),
+            (
+                "Audio lost / late",
+                format!("{} / {}", s.packets_lost, s.packets_late),
+            ),
+        ],
+    )];
+    if info.sharing.is_some() {
+        sections.push((
+            Some("Your share"),
+            vec![
+                (
+                    "Video out",
+                    format!("{} kbps · {} fps", s.video_send_kbps, s.video_send_fps),
+                ),
+                (
+                    "Target",
+                    format!("{} kbps · {} fps", s.video_target_kbps, s.video_target_fps),
+                ),
+                (
+                    "Encoder",
+                    s.video_encoder.clone().unwrap_or_else(|| "–".into()),
+                ),
+                ("Frames dropped", s.frames_dropped.to_string()),
+            ],
+        ));
+    }
+    if let Some((w, h)) = info.remote_share {
+        let size = if info.remote_share_fps > 0 {
+            format!("{w}×{h} · {} fps", info.remote_share_fps)
+        } else {
+            format!("{w}×{h}")
+        };
+        sections.push((
+            Some("Their share"),
+            vec![
+                (
+                    "Video in",
+                    format!("{} kbps · {} fps", s.video_recv_kbps, s.video_recv_fps),
+                ),
+                ("Sent as", size),
+            ],
+        ));
+    }
+    sections
+}
+
+/// Tooltip for "You're sharing …", noting when our window is kept out of the share.
+fn sharing_hover(text: String, info: &CallInfo, enabled: bool) -> String {
+    if super::self_capture::wanted(enabled, true, Some(info)) {
+        format!(
+            "{text}\ncall-app's window is hidden from your share while it shows their \
+             screen, so they don't see their own screen mirrored back."
+        )
+    } else {
+        text
+    }
+}
+
+/// Caption under the peer's avatar while no picture of theirs is on screen.
+fn remote_placeholder_caption(remote_share: bool, sharing: bool) -> &'static str {
+    match (remote_share, sharing) {
+        (true, _) => "Their screen share is starting…",
+        (false, true) => "You're sharing. Their screen appears here if they share too",
+        (false, false) => "Their screen appears here when they share it",
+    }
 }
 
 #[cfg(test)]
@@ -2172,6 +2238,43 @@ mod tests {
             sharing_text("Sharing", "Firefox", None, 0, false),
             "Sharing Firefox"
         );
+    }
+
+    #[test]
+    fn stats_show_a_section_per_running_share() {
+        let titles = |info: &CallInfo| -> Vec<Option<&'static str>> {
+            stats_sections(info).into_iter().map(|(t, _)| t).collect()
+        };
+        let mut info = CallInfo::new("Bob".into(), "peer".into(), false);
+        assert_eq!(titles(&info), vec![None]);
+
+        info.sharing = Some("Monitor 1".into());
+        assert_eq!(titles(&info), vec![None, Some("Your share")]);
+
+        // Both share at once: both directions are listed.
+        info.remote_share = Some((2560, 1440));
+        info.remote_share_fps = 60;
+        let sections = stats_sections(&info);
+        assert_eq!(
+            titles(&info),
+            vec![None, Some("Your share"), Some("Their share")]
+        );
+        let theirs = &sections[2].1;
+        assert!(theirs.contains(&("Sent as", "2560×1440 · 60 fps".to_string())));
+
+        // Stopping ours keeps theirs.
+        info.sharing = None;
+        assert_eq!(titles(&info), vec![None, Some("Their share")]);
+    }
+
+    #[test]
+    fn placeholder_caption_follows_both_shares() {
+        assert_eq!(
+            remote_placeholder_caption(false, false),
+            "Their screen appears here when they share it"
+        );
+        assert!(remote_placeholder_caption(false, true).starts_with("You're sharing"));
+        assert!(remote_placeholder_caption(true, true).contains("starting"));
     }
 
     #[test]

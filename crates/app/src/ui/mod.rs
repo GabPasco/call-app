@@ -5,6 +5,7 @@
 mod call_view;
 mod home;
 mod icon;
+mod self_capture;
 mod theme;
 mod update_view;
 mod video;
@@ -364,6 +365,10 @@ impl App {
 
     fn reduce_motion(&self) -> bool {
         self.shared.config().reduce_motion
+    }
+
+    fn hide_self(&self) -> bool {
+        self.shared.config().hide_self_from_share
     }
 
     /// Ask the device watcher for an immediate rescan (it also rescans on its own).
@@ -878,6 +883,11 @@ impl eframe::App for App {
             });
         }
 
+        self_capture::sync(self_capture::wanted(
+            self.hide_self(),
+            state.phase.is_in_call(),
+            state.call.as_ref(),
+        ));
         if !state.phase.is_in_call() {
             self.picker_open = false;
             self.call_settings_open = false;
