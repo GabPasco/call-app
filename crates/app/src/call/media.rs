@@ -789,7 +789,10 @@ fn video_thread(
         let on_decoded = Box::new(move |frame| {
             c.decoded_frames.fetch_add(1, Ordering::Relaxed);
             slot_shared.frame.put(frame);
-            slot_shared.repaint();
+            // Hidden in the tray: keep only the latest frame, don't wake the UI.
+            if !crate::desktop::window::is_hidden() {
+                slot_shared.repaint();
+            }
         });
         let net = call.clone();
         let log = call_log.clone();

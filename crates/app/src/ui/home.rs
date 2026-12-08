@@ -679,6 +679,8 @@ impl App {
                         ui,
                         "Displays path, ping, loss, bitrate and FPS over the call view.",
                     );
+                    ui.add_space(6.0);
+                    self.startup_settings(ui);
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
@@ -810,6 +812,83 @@ impl App {
                 ui.add_space(theme::GAP_LG);
             });
         });
+    }
+
+    /// Launch at sign-in and close to tray.
+    fn startup_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::desktop::autostart::{self, State};
+        // The OS state comes from the registry: re-read it at most this often (so
+        // a change in Task Manager shows up), never every frame.
+        const REFRESH_SECS: f64 = 2.0;
+        let id = egui::Id::unique("autostart_state");
+        let profile = self.shared.log_config.profile.clone();
+        let profile = profile.as_deref();
+        let now = ui.input(|i| i.time);
+        let cached = ui
+            .data(|d| d.get_temp::<(State, f64)>(id))
+            .filter(|&(_, at)| now - at < REFRESH_SECS);
+        let os_state = match cached {
+            Some((s, _)) => s,
+            None => {
+                let s = autostart::state(profile);
+                ui.data_mut(|d| d.insert_temp(id, (s, now)));
+                s
+            }
+        };
+
+        let (mut launch, editable, note) = match os_state {
+            State::Unsupported => (
+                self.shared.config().launch_at_startup,
+                false,
+                autostart::unsupported_reason(profile).map(str::to_string),
+            ),
+            State::DisabledByUser => (
+                false,
+                false,
+                Some("Turned off in Task Manager > Startup apps. Turn it back on there.".to_string()),
+            ),
+            // Show what Windows will actually do (a write may have failed, or the
+            // entry was removed elsewhere); toggling re-syncs it with the config.
+            State::Enabled | State::Disabled => (os_state == State::Enabled, true, None),
+        };
+        if ui
+            .add_enabled(editable, egui::Checkbox::new(&mut launch, "Start call-app when I sign in"))
+            .changed()
+        {
+            self.shared.edit_config(|c| c.launch_at_startup = launch);
+            autostart::sync(launch, profile);
+            let s = autostart::state(profile);
+            ui.data_mut(|d| d.insert_temp(id, (s, now)));
+        }
+        widgets::hint(
+            ui,
+            if self.shared.config().close_to_tray {
+                "Starts hidden in the tray, so contacts can reach you right away."
+            } else {
+                "Opens the window when you sign in, so contacts can reach you right away."
+            },
+        );
+        if let Some(note) = note {
+            widgets::hint(ui, &note);
+        }
+        ui.add_space(6.0);
+        let mut tray = self.shared.config().close_to_tray;
+        let tray_supported = cfg!(windows);
+        if ui
+            .add_enabled(
+                tray_supported,
+                egui::Checkbox::new(&mut tray, "Keep running in the tray when the window is closed"),
+            )
+            .changed()
+        {
+            self.shared.edit_config(|c| c.close_to_tray = tray);
+        }
+        widgets::hint(ui, "Closing the window keeps call-app running in the system tray, reachable for incoming calls. Quit from the tray icon.");
+        if !tray_supported {
+            widgets::hint(ui, "Not available on this platform yet.");
+        } else if self.tray_failed {
+            widgets::hint(ui, "Couldn't create the system tray icon; closing the window will quit.");
+        }
     }
 
     /// Device pickers, noise suppression and volumes. Also used from the in-call menu.

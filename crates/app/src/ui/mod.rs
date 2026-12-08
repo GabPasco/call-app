@@ -22,6 +22,7 @@ use eframe::egui::{
 };
 
 use crate::call::{Command, ControllerHandle, NoticeKind, Phase, Shared, UiState, lock};
+use crate::desktop::{self, tray};
 use crate::update::Updater;
 use widgets::{Icon, Kind};
 
@@ -63,6 +64,7 @@ pub fn run(
     updater: Updater,
     ctx_slot: Arc<OnceLock<egui::Context>>,
     title: &str,
+    start_hidden: bool,
 ) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -70,6 +72,7 @@ pub fn run(
             .with_app_id("call-app")
             .with_inner_size([1000.0, 720.0])
             .with_min_inner_size([620.0, 540.0])
+            .with_active(!start_hidden)
             .with_icon(icon::icon_data()),
         ..Default::default()
     };
@@ -80,7 +83,21 @@ pub fn run(
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(ctl, updater, &cc.egui_ctx, base_title, cc.wgpu_render_state.clone())))
+            let mut app = App::new(
+                ctl,
+                updater,
+                &cc.egui_ctx,
+                base_title,
+                cc.wgpu_render_state.clone(),
+            );
+            // Start in the tray only if there is one to come back from. Cloak
+            // on Windows so eframe's first-frame `ShowWindow` doesn't flash a
+            // blank window before `Visible(false)` hides it.
+            if desktop::window::init(&cc.egui_ctx, start_hidden && app.tray.is_some()) {
+                desktop::window::set_cloaked(cc, true);
+                app.cloaked = true;
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))
@@ -272,6 +289,15 @@ pub struct App {
     /// The reduce-motion setting currently applied to the style.
     motion_applied: Option<bool>,
     icon_tex: Option<TextureHandle>,
+    /// Present while `close_to_tray` is on (and the OS has a tray).
+    tray: Option<tray::Tray>,
+    /// Creating the tray failed; don't retry every frame.
+    tray_failed: bool,
+    /// The window is being hidden this pass: still draw it, so the last frame
+    /// on screen (and in the hide animation) isn't blank.
+    hiding: bool,
+    /// DWM-cloaked during `--background` startup; uncloaked before showing.
+    cloaked: bool,
 }
 
 impl App {
@@ -292,7 +318,7 @@ impl App {
                 PickerDraft::from_config(&c),
             )
         };
-        let app = Self {
+        let mut app = Self {
             ctl,
             shared,
             updater,
@@ -339,12 +365,62 @@ impl App {
             key_activity: Instant::now(),
             motion_applied: None,
             icon_tex: None,
+            tray: None,
+            tray_failed: false,
+            hiding: false,
+            cloaked: false,
         };
+        app.sync_tray();
         // Hot-plug: the watcher thread rescans on device changes; repaint to show them.
         let repaint = ctx.clone();
-        call_audio::on_audio_devices_changed(move || repaint.request_repaint());
+        call_audio::on_audio_devices_changed(move || {
+            if !desktop::window::is_hidden() {
+                repaint.request_repaint();
+            }
+        });
         call_audio::watch_audio_devices();
         app
+    }
+
+    /// Create or remove the tray icon to match `close_to_tray`, and keep its
+    /// tooltip and call entries current. Cheap when nothing changed.
+    fn sync_tray(&mut self) {
+        let want = self.shared.config().close_to_tray;
+        if !want {
+            if self.tray.take().is_some() && desktop::window::is_hidden() {
+                // Never leave the window unreachable.
+                desktop::window::show_main_window();
+            }
+            self.tray_failed = false;
+            return;
+        }
+        if self.tray.is_none() && !self.tray_failed {
+            let ctl = self.ctl.clone();
+            match tray::Tray::new(icon::rgba(TRAY_ICON_SIZE), TRAY_ICON_SIZE, move |a| {
+                tray_action(&ctl, a)
+            }) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => {
+                    tracing::warn!("no tray icon, closing the window will quit: {e:#}");
+                    self.tray_failed = true;
+                }
+            }
+        }
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        let status = {
+            let s = self.shared.state();
+            tray::Status {
+                tooltip: status_title(&self.base_title, &s),
+                call: s
+                    .call
+                    .as_ref()
+                    .filter(|_| s.phase.is_in_call())
+                    .map(|c| c.muted),
+            }
+        };
+        tray.set_status(&status);
     }
 
     fn send(&self, cmd: Command) {
@@ -755,46 +831,68 @@ impl App {
     }
 
     /// Ask for attention when a call comes in, and keep the window title in sync
-    /// so the taskbar shows what's going on.
-    fn window_status(&mut self, ctx: &egui::Context, state: &UiState) {
-        match &state.phase {
-            Phase::Incoming { .. } => {
-                if self.incoming_since.is_none() {
-                    self.incoming_since = Some(Instant::now());
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
-                }
+    /// so the taskbar shows what's going on. Runs from `App::logic` so minimized
+    /// windows still flash and update their title.
+    fn window_status(&mut self, ctx: &egui::Context, incoming: bool, title: String) {
+        if incoming {
+            if !desktop::window::is_hidden() && self.incoming_since.is_none() {
+                self.incoming_since = Some(Instant::now());
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
             }
-            _ => {
-                if self.incoming_since.take().is_some() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Reset,
-                    ));
-                }
-            }
+        } else if self.incoming_since.take().is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Reset,
+            ));
         }
 
-        let peer = state
-            .call
-            .as_ref()
-            .map(|c| c.peer_name.as_str())
-            .unwrap_or("your friend");
-        let title = match &state.phase {
-            Phase::Incoming { peer_name, .. } => {
-                format!("{peer_name} is calling — {}", self.base_title)
-            }
-            Phase::Outgoing { peer_label, .. } => {
-                format!("Calling {peer_label}… — {}", self.base_title)
-            }
-            Phase::InCall => format!("In call with {peer} — {}", self.base_title),
-            Phase::Reconnecting { .. } => format!("Reconnecting to {peer}… — {}", self.base_title),
-            _ => self.base_title.clone(),
-        };
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
+    }
+}
+
+/// Size of the RGBA image handed to the tray; Windows scales it to the small
+/// icon size (16 px at 100 %, 32 px at 200 %).
+const TRAY_ICON_SIZE: u32 = 32;
+
+/// The window title, also used as the tray tooltip: what's going on, then the app.
+fn status_title(base: &str, state: &UiState) -> String {
+    let peer = state
+        .call
+        .as_ref()
+        .map(|c| c.peer_name.as_str())
+        .unwrap_or("your friend");
+    match &state.phase {
+        Phase::Incoming { peer_name, .. } => format!("{peer_name} is calling — {base}"),
+        Phase::Outgoing { peer_label, .. } => format!("Calling {peer_label}… — {base}"),
+        Phase::InCall => format!("In call with {peer} — {base}"),
+        Phase::Reconnecting { .. } => format!("Reconnecting to {peer}… — {base}"),
+        _ => base.to_string(),
+    }
+}
+
+/// Runs on the main thread when the user clicks the tray icon or picks a menu
+/// entry; must not block.
+fn tray_action(ctl: &ControllerHandle, action: tray::Action) {
+    match action {
+        tray::Action::Open => desktop::window::show_main_window(),
+        tray::Action::ToggleMute => {
+            let muted = {
+                let s = ctl.shared.state();
+                s.call
+                    .as_ref()
+                    .filter(|_| s.phase.is_in_call())
+                    .map(|c| c.muted)
+            };
+            if let Some(muted) = muted {
+                ctl.send(Command::SetMuted(!muted));
+            }
+        }
+        tray::Action::HangUp => ctl.send(Command::HangUp),
+        tray::Action::Quit => desktop::window::request_quit(),
     }
 }
 
@@ -840,12 +938,60 @@ fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response 
 }
 
 impl eframe::App for App {
+    /// Runs before every `ui`, and also while the window is minimized (eframe
+    /// then skips `ui`), so closing, the tray, and taskbar status are handled here.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Close to tray: the title-bar X, Alt+F4 and the taskbar's "Close
+        // window" hide the window and keep the app (and any call) running.
+        // Quit (tray menu) and "Restart now" (update) close for real.
+        //
+        // Sign-out / shutdown is never blocked by this: Windows doesn't send
+        // WM_CLOSE then, but WM_QUERYENDSESSION / WM_ENDSESSION, which winit
+        // 0.30 leaves to DefWindowProc (allow, then the process is ended), so no
+        // close request reaches egui and nothing here can cancel it.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.tray.is_some()
+            && !desktop::window::quitting()
+            && !self.updater.restart_requested()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            desktop::window::hide_main_window();
+            self.hiding = true;
+        }
+        self.sync_tray();
+        if self.cloaked && !desktop::window::is_hidden() {
+            desktop::window::set_cloaked(frame, false);
+            self.cloaked = false;
+        }
+        let (in_call, incoming, title) = {
+            let s = self.shared.state();
+            (
+                s.phase.is_in_call(),
+                matches!(s.phase, Phase::Incoming { .. }),
+                status_title(&self.base_title, &s),
+            )
+        };
+        if !in_call {
+            self.picker_open = false;
+            self.call_settings_open = false;
+            self.contact_name_edit = None;
+            self.remote_video.clear();
+        }
+        self.window_status(ctx, incoming, title);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Hidden in the tray: on Windows eframe still runs (and paints) a pass
+        // per repaint request, since egui can't tell the window is hidden.
+        // Draw nothing and schedule nothing, so the call view's animation timers
+        // and video uploads stop until the window is shown again.
+        if desktop::window::is_hidden() && !std::mem::take(&mut self.hiding) {
+            return;
+        }
         let ctx = ui.ctx().clone();
         let state = self.shared.snapshot();
         self.poll_devices();
         self.sources.poll();
-        self.window_status(&ctx, &state);
         self.shortcuts(&ctx, &state);
 
         let reduce = self.reduce_motion();
@@ -888,13 +1034,6 @@ impl eframe::App for App {
             state.phase.is_in_call(),
             state.call.as_ref(),
         ));
-        if !state.phase.is_in_call() {
-            self.picker_open = false;
-            self.call_settings_open = false;
-            self.contact_name_edit = None;
-            self.remote_video.clear();
-        }
-
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if !(fullscreen && state.phase.is_in_call()) {
             egui::Panel::top("top_bar")

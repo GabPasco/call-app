@@ -1043,6 +1043,9 @@ impl Controller {
                         peer_id: peer_id.clone(),
                     }
                 });
+                // Bring the window back from the tray; the UI then asks for
+                // attention. Non-blocking: it only queues viewport commands.
+                crate::desktop::window::reveal_for_incoming_call();
                 self.session = Session::Incoming {
                     key,
                     call,
