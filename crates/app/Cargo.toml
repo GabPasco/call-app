@@ -33,11 +33,16 @@ sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+# System tray icon + its context menu (close to tray). No default features: the
+# defaults only add the Linux appindicator/GTK backend. Uses windows-sys 0.61,
+# the copy already in the tree.
+tray-icon = { version = "0.28", default-features = false }
 # Windows Firewall rule check (COM) and the elevated fix (ShellExecuteEx). Same
 # version as call-video's, so it adds no second copy.
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Registry",

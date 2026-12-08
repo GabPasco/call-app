@@ -8,6 +8,7 @@ mod call;
 mod call_log;
 mod cli;
 mod config;
+mod desktop;
 mod firewall;
 mod ui;
 mod update;
@@ -43,6 +44,9 @@ struct Args {
     /// Disable JSONL call diagnostic logging for this run.
     #[arg(long, global = true)]
     no_call_log: bool,
+    /// Internal: start hidden in the system tray (used by the sign-in autostart entry).
+    #[arg(long, global = true, hide = true)]
+    background: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -114,6 +118,20 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<()> {
+    // The GUI runs once per profile: a second launch shows the running window and
+    // exits, before any heavy startup work. Terminal subcommands are unaffected.
+    let instance = match args.command {
+        Some(_) => None,
+        // The sign-in autostart (`--background`) leaves a running window alone.
+        None => match desktop::single_instance::acquire(args.profile.as_deref(), !args.background) {
+            Some(guard) => Some(guard),
+            None => {
+                tracing::info!("call-app is already running for this profile");
+                return Ok(());
+            }
+        },
+    };
+
     let log_config = CallLogConfig::resolve(
         args.profile.as_deref(),
         args.log_dir,
@@ -183,6 +201,10 @@ fn run(args: Args) -> Result<()> {
             unreachable!("handled above")
         }
         None => {
+            if let Some(instance) = &instance {
+                instance.on_activate(desktop::window::show_main_window);
+            }
+            desktop::autostart::sync(config.launch_at_startup, args.profile.as_deref());
             let ctx_slot: Arc<std::sync::OnceLock<eframe::egui::Context>> = Arc::default();
             let repaint = {
                 let slot = ctx_slot.clone();
@@ -200,9 +222,12 @@ fn run(args: Args) -> Result<()> {
                 Some(p) => format!("call-app ({p})"),
                 None => "call-app".to_string(),
             };
-            let result = ui::run(controller.clone(), updater.clone(), ctx_slot, &title);
+            let result = ui::run(controller.clone(), updater.clone(), ctx_slot, &title, args.background);
             controller.shutdown(std::time::Duration::from_secs(3));
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            // Release the instance lock first, or the relaunched copy would find it
+            // taken and exit as a second instance.
+            drop(instance);
             if result.is_ok() && updater.restart_requested() {
                 update::restart()?;
             }

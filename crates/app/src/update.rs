@@ -144,11 +144,13 @@ fn sibling(exe: &Path, ext: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// Start the installed version with the same arguments. Call after shutting down.
+/// Start the installed version with the same arguments, minus `--background` so
+/// the window shows. Call after shutting down and releasing the single-instance
+/// guard.
 pub fn restart() -> Result<()> {
     let exe = exe_path()?;
     std::process::Command::new(&exe)
-        .args(std::env::args_os().skip(1))
+        .args(std::env::args_os().skip(1).filter(|a| a.as_os_str() != "--background"))
         .spawn()
         .with_context(|| format!("starting {}", exe.display()))?;
     Ok(())

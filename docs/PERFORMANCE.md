@@ -57,6 +57,7 @@ Critical invariants:
 - **Custom staging readback:** Copy decoded NV12 textures back through our own `D3D11_USAGE_STAGING` texture rather than relying on Media Foundation's built-in CPU copy (which stalls under GPU load).
 - **GPU color conversion in UI:** `DecodedFrame` stays tightly packed NV12 (`y` + interleaved `uv`, 1.5 bytes/pixel vs 4 bytes/pixel RGBA). `RemoteVideo` uploads `R8Unorm` + `Rg8Unorm` textures and converts NV12 → RGB in a `wgpu` fragment shader (`crates/app/src/ui/video.rs`). At 1440p120, CPU NV12→RGBA would burn an entire core.
 - **Latest-frame-only slot:** `FrameSlot` holds at most 1 decoded frame so UI rendering always displays the freshest picture.
+- **Idle while in the tray:** With the window hidden (close-to-tray / `--background`), `App::ui` draws nothing, the call view's repaint timers and texture uploads stop, and decoded video doesn't wake the UI; only controller state changes (~1/s in a call) wake it, each running a couple of empty passes throttled to ≥100 ms.
 
 ## 4. Network & Build Performance Rules
 

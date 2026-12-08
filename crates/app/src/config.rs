@@ -198,6 +198,10 @@ pub struct Config {
     pub update_channel: UpdateChannel,
     /// Save lightweight JSONL diagnostic logs for each call.
     pub call_logging: bool,
+    /// Start call-app hidden in the system tray when the user signs in.
+    pub launch_at_startup: bool,
+    /// Closing the window keeps the app running in the system tray.
+    pub close_to_tray: bool,
 }
 
 impl Default for Config {
@@ -223,6 +227,8 @@ impl Default for Config {
             auto_update: true,
             update_channel: UpdateChannel::default(),
             call_logging: true,
+            launch_at_startup: true,
+            close_to_tray: true,
         }
     }
 }
