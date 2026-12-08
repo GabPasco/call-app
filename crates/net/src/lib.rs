@@ -88,9 +88,9 @@ pub struct ConnStats {
     pub sent_bytes: u64,
     pub recv_bytes: u64,
     pub congestion_window: u64,
-    /// Video frames dropped locally: replaced in the send queue by a newer frame, or reset
-    /// in flight because a newer frame came while they were late (unacknowledged for
-    /// longer than an RTT plus some slack) or the link was backlogged.
+    /// Video frames dropped due to congestion: replaced in the send queue by a newer
+    /// frame, or reset in flight because they were late or the link was backlogged
+    /// (excludes healthy deltas superseded by a new keyframe).
     pub video_frames_dropped: u64,
 }
 
@@ -103,8 +103,14 @@ pub struct NetDiagnostics {
     pub audio_rx_dropped: u64,
     /// Outgoing video frames dropped in the send queue before opening a stream.
     pub video_tx_queued_dropped: u64,
-    /// Outgoing in-flight video streams reset by the sender (superseded/stale/backlogged).
+    /// Total outgoing in-flight video streams reset by the sender (late + backlog + keyframe).
     pub video_tx_inflight_reset: u64,
+    /// Outgoing in-flight delta streams reset because they exceeded expected send time + slack.
+    pub video_tx_inflight_reset_late: u64,
+    /// Outgoing in-flight delta streams reset because unsent delta backlog exceeded the limit.
+    pub video_tx_inflight_reset_backlog: u64,
+    /// Outgoing in-flight streams reset because a newer keyframe superseded them.
+    pub video_tx_inflight_reset_keyframe: u64,
     /// Incoming video streams reset by the peer before finishing.
     pub video_rx_reset: u64,
     /// Incoming video frames dropped because the consumer channel was full.
@@ -358,6 +364,9 @@ pub(crate) struct Shared {
     pub(crate) audio_rx_dropped: AtomicU64,
     pub(crate) video_tx_queued_dropped: AtomicU64,
     pub(crate) video_tx_inflight_reset: AtomicU64,
+    pub(crate) video_tx_inflight_reset_late: AtomicU64,
+    pub(crate) video_tx_inflight_reset_backlog: AtomicU64,
+    pub(crate) video_tx_inflight_reset_keyframe: AtomicU64,
     pub(crate) video_rx_reset: AtomicU64,
     pub(crate) video_rx_dropped: AtomicU64,
     /// Set once the connection has fully closed.
@@ -470,6 +479,9 @@ impl Call {
             audio_rx_dropped: s.audio_rx_dropped.load(Ordering::Relaxed),
             video_tx_queued_dropped: s.video_tx_queued_dropped.load(Ordering::Relaxed),
             video_tx_inflight_reset: s.video_tx_inflight_reset.load(Ordering::Relaxed),
+            video_tx_inflight_reset_late: s.video_tx_inflight_reset_late.load(Ordering::Relaxed),
+            video_tx_inflight_reset_backlog: s.video_tx_inflight_reset_backlog.load(Ordering::Relaxed),
+            video_tx_inflight_reset_keyframe: s.video_tx_inflight_reset_keyframe.load(Ordering::Relaxed),
             video_rx_reset: s.video_rx_reset.load(Ordering::Relaxed),
             video_rx_dropped: s.video_rx_dropped.load(Ordering::Relaxed),
         }

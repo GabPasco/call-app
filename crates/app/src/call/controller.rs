@@ -1246,6 +1246,7 @@ impl Controller {
                     if let Some(log) = &self.call_log {
                         log.record(LogEvent::RemoteShareStop);
                     }
+                    media.video(VideoCmd::ResetReceiver);
                     media.audio(AudioCmd::EndShareAudio);
                     self.shared.frame.clear();
                     self.shared.update_call(|c| {

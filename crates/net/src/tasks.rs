@@ -29,11 +29,21 @@ pub(crate) const CONTROL_PRIORITY: i32 = 10;
 /// (see [`video_sender`]).
 const VIDEO_PRIORITY: i32 = 0;
 
-/// A delta frame replaced by a newer one is reset only once it has been in flight this
-/// much longer than one round trip (or when the link is genuinely backlogged, see
-/// [`supersedes`]). Until then it is on track to arrive, and resetting it would break
-/// the decode chain.
-const SUPERSEDE_SLACK: Duration = Duration::from_millis(50);
+/// Bounds on the jitter/pacing slack added on top of `rtt + ACK_DELAY_ALLOWANCE`
+/// before an unacknowledged delta frame is judged late (see [`stale_after`]).
+const SUPERSEDE_SLACK_MIN: Duration = Duration::from_millis(50);
+const SUPERSEDE_SLACK_MAX: Duration = Duration::from_millis(150);
+/// Allowance for QUIC's default `max_ack_delay` (25 ms) before the peer's ACK returns.
+const ACK_DELAY_ALLOWANCE: Duration = Duration::from_millis(25);
+/// Per-step cap on `dt` when stretching in-flight `done_at` during a window throttle
+/// (so an idle 1 s repeat gap cannot credit a long phantom ProbeRTT pause).
+const MAX_THROTTLE_DT: Duration = Duration::from_millis(100);
+/// Maximum cumulative `done_at` extension a single frame may receive from window
+/// throttling: covers one BBRv3 ProbeRTT cycle (200 ms + RTT) while ensuring a
+/// persistently collapsed window still sheds stale frames.
+const MAX_THROTTLE_EXTENSION: Duration = Duration::from_millis(350);
+/// Floor on RTT when computing `cwnd / rtt` so loopback/LAN paths never divide by zero.
+const MIN_RTT_FOR_RATE: Duration = Duration::from_millis(1);
 /// Floor for the delta backlog limit so transient `cwnd` dips (such as BBRv3 ProbeRTT
 /// dropping `cwnd` to ~4 packets / ~5.8 KiB) don't reset every delta in flight.
 const MIN_BACKLOG_BYTES: u64 = 64 * 1024;
@@ -267,6 +277,29 @@ struct Sending {
     /// [`expected_done`]).
     sent_at: Instant,
     done_at: Instant,
+    /// Send rate (bytes/s) that `done_at` was computed against, so window throttling
+    /// only extends frames scheduled at a faster rate than `cwnd / rtt`.
+    scheduled_rate: Option<u64>,
+    /// Cumulative `done_at` shift already granted while `cwnd / rtt` throttled sending.
+    extended: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetReason {
+    Keyframe,
+    Late,
+    Backlog,
+}
+
+/// Path pacing inputs sampled from the active QUIC path.
+#[derive(Debug, Clone, Copy)]
+struct PathRates {
+    rtt: Duration,
+    cwnd: Option<u64>,
+    /// Video's share (`VIDEO_RATE_SHARE`) of `cwnd / rtt`, bytes/s.
+    window_rate: Option<u64>,
+    /// Effective video drain rate: `min(bw_rate, window_rate)` when both are known.
+    effective_rate: Option<u64>,
 }
 
 /// From a batch of queued frames keep only the newest one, plus the newest keyframe if the
@@ -286,18 +319,47 @@ pub(crate) fn select_from_batch(mut batch: Vec<EncodedFrame>) -> (Vec<EncodedFra
     (keep, dropped)
 }
 
-/// Round-trip time, congestion window and estimated video send rate (bytes/s) of
+/// Compute video's bandwidth-estimate rate, window-limited rate, and their minimum.
+fn compute_path_rates(rtt: Duration, cwnd: Option<u64>, bandwidth_bps: Option<u64>) -> PathRates {
+    let bw_rate = bandwidth_bps
+        .map(|bps| (bps as f64 / 8.0 * VIDEO_RATE_SHARE) as u64)
+        .filter(|&r| r > 0);
+    let rtt_secs = rtt.max(MIN_RTT_FOR_RATE).as_secs_f64();
+    let window_rate = cwnd
+        .map(|c| (c as f64 / rtt_secs * VIDEO_RATE_SHARE) as u64)
+        .filter(|&r| r > 0);
+    let effective_rate = match (bw_rate, window_rate) {
+        (Some(bw), Some(win)) => Some(bw.min(win)),
+        (Some(bw), None) => Some(bw),
+        (None, _) => None,
+    };
+    PathRates { rtt, cwnd, window_rate, effective_rate }
+}
+
+/// Round-trip time, congestion window and estimated video send rates (bytes/s) of
 /// the selected path, if there is one.
-fn path_rtt_cwnd_rate(conn: &Connection) -> (Duration, Option<u64>, Option<u64>) {
+fn path_rates(conn: &Connection) -> PathRates {
     let paths = conn.paths();
     match paths.iter().find(|p| p.is_selected()) {
         Some(p) => {
             let s = p.stats();
-            let rate = s.bandwidth_estimate.map(|bps| (bps as f64 / 8.0 * VIDEO_RATE_SHARE) as u64);
-            (s.rtt, Some(s.cwnd), rate.filter(|&r| r > 0))
+            compute_path_rates(s.rtt, Some(s.cwnd), s.bandwidth_estimate)
         }
-        None => (DEFAULT_RTT, None, None),
+        None => PathRates {
+            rtt: DEFAULT_RTT,
+            cwnd: None,
+            window_rate: None,
+            effective_rate: None,
+        },
     }
+}
+
+/// How far past `done_at` a delta frame may stay unacknowledged before being reset.
+/// Covers one round trip for the peer's ACK, QUIC's default 25 ms max ACK delay,
+/// and bounded RTT jitter / BBRv3 ProbeBW_DOWN pacing slack.
+fn stale_after(rtt: Duration) -> Duration {
+    let jitter = (rtt / 2).clamp(SUPERSEDE_SLACK_MIN, SUPERSEDE_SLACK_MAX);
+    rtt + jitter + ACK_DELAY_ALLOWANCE
 }
 
 /// Not-yet-sent delta-frame bytes allowed before backlog shedding starts resetting
@@ -335,16 +397,21 @@ fn supersedes(
     stale_after: Duration,
     backlogged: bool,
     min_backlog_age: Duration,
-) -> bool {
+) -> Option<ResetReason> {
+    if !old_keyframe {
+        let age = now.saturating_duration_since(sent_at);
+        let overdue = now.saturating_duration_since(done_at);
+        if overdue > stale_after {
+            return Some(ResetReason::Late);
+        }
+        if backlogged && age >= min_backlog_age {
+            return Some(ResetReason::Backlog);
+        }
+    }
     if new_keyframe {
-        return true;
+        return Some(ResetReason::Keyframe);
     }
-    if old_keyframe {
-        return false;
-    }
-    let age = now.saturating_duration_since(sent_at);
-    let overdue = now.saturating_duration_since(done_at);
-    overdue > stale_after || (backlogged && age >= min_backlog_age)
+    None
 }
 
 /// When a frame handed to the link at `sent_at` should be fully sent if the link
@@ -360,6 +427,38 @@ fn expected_done(after: Option<Instant>, sent_at: Instant, bytes: u64, rate: Opt
     }
 }
 
+/// While `cwnd / rtt` throttles sending below the rate a frame was scheduled at
+/// (primarily when BBRv3 ProbeRTT starts mid-flight), shift that frame's `done_at`
+/// later by the fraction of `dt` lost to window throttling. Frames already scheduled
+/// at or below `window_rate` are not extended again (avoiding double-counting). Both
+/// per-step `dt` and cumulative extension per frame are capped so idle gaps don't
+/// over-credit and a persistently collapsed window still sheds stale frames.
+fn extend_inflight_while_throttled<'a>(
+    in_flight: impl IntoIterator<Item = &'a mut Sending>,
+    dt: Duration,
+    window_rate: Option<u64>,
+) {
+    let Some(win) = window_rate else { return };
+    if dt.is_zero() {
+        return;
+    }
+    let step = dt.min(MAX_THROTTLE_DT);
+    for f in in_flight {
+        let Some(sched) = f.scheduled_rate else { continue };
+        if win >= sched || sched == 0 {
+            continue;
+        }
+        let stall_frac = 1.0 - (win as f64 / sched as f64);
+        let extra = Duration::from_secs_f64(step.as_secs_f64() * stall_frac);
+        let remaining = MAX_THROTTLE_EXTENSION.saturating_sub(f.extended);
+        let add = extra.min(remaining);
+        if !add.is_zero() {
+            f.done_at += add;
+            f.extended += add;
+        }
+    }
+}
+
 /// Upper-bound each in-flight frame's `done_at` by the time to drain the frames still
 /// present in `in_flight` starting from `now`. Everything ahead of `in_flight[0]` has
 /// already been acknowledged or reset, so no remaining frame can legitimately finish
@@ -367,7 +466,11 @@ fn expected_done(after: Option<Instant>, sent_at: Instant, bytes: u64, rate: Opt
 /// encodes above `VIDEO_RATE_SHARE × bandwidth_estimate`, clears stale startup rates
 /// once BBR converges, and removes phantom delay after resets, while leaving frames
 /// already past `done_at` untouched.
-fn cap_inflight_done_at(in_flight: &mut [Sending], now: Instant, rate: Option<u64>) {
+fn cap_inflight_done_at<'a>(
+    in_flight: impl IntoIterator<Item = &'a mut Sending>,
+    now: Instant,
+    rate: Option<u64>,
+) {
     let Some(r) = rate else { return };
     let mut prefix_bytes: u64 = 0;
     for f in in_flight {
@@ -375,12 +478,13 @@ fn cap_inflight_done_at(in_flight: &mut [Sending], now: Instant, rate: Option<u6
         let cap = now + Duration::from_secs_f64(prefix_bytes as f64 / r as f64);
         if f.done_at > cap {
             f.done_at = cap;
+            f.scheduled_rate = Some(r);
         }
     }
 }
 
 /// Decide which indices in `in_flight` (ordered oldest-first) should be reset when a new
-/// frame with `new_keyframe` arrives. `rate` is the path's estimated send rate in
+/// frame with `new_keyframe` arrives, and why. `rate` is the path's effective send rate in
 /// bytes/s, if known. Pure helper so `video_sender`'s delta-budget and oldest-first
 /// shedding rules are directly unit-testable.
 ///
@@ -393,7 +497,7 @@ fn select_inflight_resets(
     rtt: Duration,
     cwnd: Option<u64>,
     rate: Option<u64>,
-) -> Vec<usize> {
+) -> Vec<(usize, ResetReason)> {
     let limit = backlog_limit(cwnd);
     // Bytes of a frame not sent yet: all of them without a rate estimate.
     let unsent = |idx: usize| -> u64 {
@@ -407,19 +511,28 @@ fn select_inflight_resets(
     // freshly sent delta behind it to be reset immediately.
     let mut delta_unsent: u64 =
         (0..in_flight.len()).filter(|&i| !in_flight[i].keyframe).map(unsent).sum();
-    let stale_after = rtt + SUPERSEDE_SLACK;
+    let stale_limit = stale_after(rtt);
     let backlog_age = min_backlog_age(rtt);
     let mut to_reset = Vec::new();
     for (idx, f) in in_flight.iter().enumerate() {
         let old_keyframe = f.keyframe;
         let backlogged = limit.is_some_and(|l| delta_unsent > l);
-        if !supersedes(new_keyframe, old_keyframe, f.sent_at, f.done_at, now, stale_after, backlogged, backlog_age) {
+        let Some(reason) = supersedes(
+            new_keyframe,
+            old_keyframe,
+            f.sent_at,
+            f.done_at,
+            now,
+            stale_limit,
+            backlogged,
+            backlog_age,
+        ) else {
             continue;
-        }
+        };
         if !old_keyframe {
             delta_unsent = delta_unsent.saturating_sub(unsent(idx));
         }
-        to_reset.push(idx);
+        to_reset.push((idx, reason));
     }
     to_reset
 }
@@ -439,6 +552,7 @@ pub(crate) async fn video_sender(
     // the receiver give up on the stream. Reset to the base whenever nothing is in
     // flight, so the counter never runs down.
     let mut next_priority = VIDEO_PRIORITY;
+    let mut last_check: Option<Instant> = None;
     loop {
         let first = tokio::select! {
             f = rx.recv() => match f {
@@ -459,34 +573,59 @@ pub(crate) async fn video_sender(
         }
         for frame in frames {
             in_flight.retain(|f| !f.task.is_finished());
-            let (rtt, cwnd, rate) = path_rtt_cwnd_rate(&conn);
+            let rates = path_rates(&conn);
             let now = Instant::now();
-            let mut snapshot: Vec<Sending> = in_flight.iter().map(|f| f.sending).collect();
-            cap_inflight_done_at(&mut snapshot, now, rate);
-            for (entry, capped) in in_flight.iter_mut().zip(&snapshot) {
-                entry.sending.done_at = capped.done_at;
-            }
-            for idx in select_inflight_resets(&snapshot, frame.keyframe, now, rtt, cwnd, rate) {
+            let dt = last_check.map_or(Duration::ZERO, |prev| now.saturating_duration_since(prev));
+            last_check = Some(now);
+            extend_inflight_while_throttled(
+                in_flight.iter_mut().map(|f| &mut f.sending),
+                dt,
+                rates.window_rate,
+            );
+            cap_inflight_done_at(
+                in_flight.iter_mut().map(|f| &mut f.sending),
+                now,
+                rates.effective_rate,
+            );
+            let snapshot: Vec<Sending> = in_flight.iter().map(|f| f.sending).collect();
+            for (idx, reason) in select_inflight_resets(
+                &snapshot,
+                frame.keyframe,
+                now,
+                rates.rtt,
+                rates.cwnd,
+                rates.effective_rate,
+            ) {
                 let old = &mut in_flight[idx];
                 if let Some(cancel) = old.cancel.take()
                     && cancel.send(()).is_ok()
                 {
-                    trace!(frame_id = old.frame_id, "resetting superseded video frame");
-                    shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+                    trace!(frame_id = old.frame_id, ?reason, "resetting superseded video frame");
                     shared.video_tx_inflight_reset.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            in_flight.retain(|f| f.cancel.is_some());
-            if let Some(r) = rate {
-                let mut prefix_bytes: u64 = 0;
-                for entry in &mut in_flight {
-                    prefix_bytes = prefix_bytes.saturating_add(entry.sending.bytes);
-                    let cap = now + Duration::from_secs_f64(prefix_bytes as f64 / r as f64);
-                    if entry.sending.done_at > cap {
-                        entry.sending.done_at = cap;
+                    match reason {
+                        ResetReason::Late => {
+                            shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+                            shared.video_tx_inflight_reset_late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ResetReason::Backlog => {
+                            shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+                            shared.video_tx_inflight_reset_backlog.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ResetReason::Keyframe => {
+                            // A new keyframe supersedes healthy in-flight deltas; don't
+                            // count that as link congestion or BitrateController cuts
+                            // bitrate/fps on recovery keyframes.
+                            shared.video_tx_inflight_reset_keyframe.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
+            in_flight.retain(|f| f.cancel.is_some());
+            cap_inflight_done_at(
+                in_flight.iter_mut().map(|f| &mut f.sending),
+                now,
+                rates.effective_rate,
+            );
             if in_flight.is_empty() {
                 next_priority = VIDEO_PRIORITY;
             }
@@ -499,7 +638,9 @@ pub(crate) async fn video_sender(
                 keyframe: frame.keyframe,
                 bytes,
                 sent_at: now,
-                done_at: expected_done(after, now, bytes, rate),
+                done_at: expected_done(after, now, bytes, rates.effective_rate),
+                scheduled_rate: rates.effective_rate,
+                extended: Duration::ZERO,
             };
             let frame_id = frame.frame_id;
             let task = tokio::spawn(send_frame(conn.clone(), frame, priority, cancel_rx));
@@ -565,9 +706,20 @@ mod tests {
             .map(|&(keyframe, bytes, sent_at)| {
                 let done_at = expected_done(after, sent_at, bytes, rate);
                 after = Some(done_at);
-                Sending { keyframe, bytes, sent_at, done_at }
+                Sending {
+                    keyframe,
+                    bytes,
+                    sent_at,
+                    done_at,
+                    scheduled_rate: rate,
+                    extended: Duration::ZERO,
+                }
             })
             .collect()
+    }
+
+    fn reset_indices(resets: Vec<(usize, ResetReason)>) -> Vec<usize> {
+        resets.into_iter().map(|(i, _)| i).collect()
     }
 
     #[test]
@@ -579,22 +731,46 @@ mod tests {
         let aged = t0 + Duration::from_millis(95);
         let late = t0 + Duration::from_millis(141);
         // An unacknowledged delta that is still on time survives the next delta...
-        assert!(!supersedes(false, false, t0, t0, fresh, stale, false, min_age));
+        assert_eq!(supersedes(false, false, t0, t0, fresh, stale, false, min_age), None);
         // ...even if backlogged, a brand-new delta is not killed before `min_age`
         // so frames can still traverse the link and produce ACKs.
-        assert!(!supersedes(false, false, t0, t0, fresh, stale, true, min_age));
+        assert_eq!(supersedes(false, false, t0, t0, fresh, stale, true, min_age), None);
         // Once old enough, backlog shedding resets it; any late frame is always reset.
-        assert!(supersedes(false, false, t0, t0, aged, stale, true, min_age));
-        assert!(!supersedes(false, false, t0, t0, aged, stale, false, min_age));
-        assert!(supersedes(false, false, t0, t0, late, stale, false, min_age));
+        assert_eq!(
+            supersedes(false, false, t0, t0, aged, stale, true, min_age),
+            Some(ResetReason::Backlog)
+        );
+        assert_eq!(supersedes(false, false, t0, t0, aged, stale, false, min_age), None);
+        assert_eq!(
+            supersedes(false, false, t0, t0, late, stale, false, min_age),
+            Some(ResetReason::Late)
+        );
         // A frame that takes long to send is late only past its expected send time.
         let big_done = t0 + Duration::from_millis(400);
-        assert!(!supersedes(false, false, t0, big_done, late, stale, false, min_age));
-        assert!(supersedes(false, false, t0, big_done, big_done + stale + Duration::from_millis(1), stale, false, min_age));
-        // A delta never resets an in-flight keyframe; a keyframe resets anything.
-        assert!(!supersedes(false, true, t0, t0, late, stale, true, min_age));
-        assert!(supersedes(true, true, t0, t0, fresh, stale, false, min_age));
-        assert!(supersedes(true, false, t0, t0, fresh, stale, false, min_age));
+        assert_eq!(supersedes(false, false, t0, big_done, late, stale, false, min_age), None);
+        assert_eq!(
+            supersedes(false, false, t0, big_done, big_done + stale + Duration::from_millis(1), stale, false, min_age),
+            Some(ResetReason::Late)
+        );
+        // A delta never resets an in-flight keyframe; a keyframe resets anything,
+        // preserving Late/Backlog reasons for deltas that were already congested.
+        assert_eq!(supersedes(false, true, t0, t0, late, stale, true, min_age), None);
+        assert_eq!(
+            supersedes(true, true, t0, t0, fresh, stale, false, min_age),
+            Some(ResetReason::Keyframe)
+        );
+        assert_eq!(
+            supersedes(true, false, t0, t0, fresh, stale, false, min_age),
+            Some(ResetReason::Keyframe)
+        );
+        assert_eq!(
+            supersedes(true, false, t0, t0, late, stale, false, min_age),
+            Some(ResetReason::Late)
+        );
+        assert_eq!(
+            supersedes(true, false, t0, t0, aged, stale, true, min_age),
+            Some(ResetReason::Backlog)
+        );
     }
 
     #[test]
@@ -605,13 +781,15 @@ mod tests {
         let rtt = Duration::from_millis(40);
         let cwnd = Some(16_000);
         // A 60 KiB delta (a page of text, ~330 ms to send) handed over 300 ms ago, and a
-        // small one behind it. Without the rate both look late (> rtt + 50 ms); with it,
-        // they are on schedule.
+        // small one behind it. Without the rate both look late; with it, they are on schedule.
         let page = [
             (false, 60 * 1024, now - Duration::from_millis(300)),
             (false, 4 * 1024, now - Duration::from_millis(120)),
         ];
-        assert_eq!(select_inflight_resets(&chain(&page, None), false, now, rtt, cwnd, None), vec![0, 1]);
+        assert_eq!(
+            reset_indices(select_inflight_resets(&chain(&page, None), false, now, rtt, cwnd, None)),
+            vec![0, 1]
+        );
         let sending = chain(&page, rate);
         assert!(select_inflight_resets(&sending, false, now, rtt, cwnd, rate).is_empty());
         // Nearly sent, so not a backlog either, even though 64 KiB is unacknowledged.
@@ -619,7 +797,10 @@ mod tests {
 
         // Still late once well past when it should have been through.
         let stuck = chain(&[(false, 8 * 1024, now - Duration::from_millis(300))], rate);
-        assert_eq!(select_inflight_resets(&stuck, false, now, rtt, cwnd, rate), vec![0]);
+        assert_eq!(
+            select_inflight_resets(&stuck, false, now, rtt, cwnd, rate),
+            vec![(0, ResetReason::Late)]
+        );
 
         // A real backlog (far more unsent than the link can clear) is still shed.
         let piled = [
@@ -627,7 +808,10 @@ mod tests {
             (false, 60 * 1024, now - Duration::from_millis(60)),
             (false, 4 * 1024, now - Duration::from_millis(10)),
         ];
-        assert_eq!(select_inflight_resets(&chain(&piled, rate), false, now, rtt, cwnd, rate), vec![0]);
+        assert_eq!(
+            select_inflight_resets(&chain(&piled, rate), false, now, rtt, cwnd, rate),
+            vec![(0, ResetReason::Backlog)]
+        );
     }
 
     #[test]
@@ -649,7 +833,10 @@ mod tests {
         // Recomputed as if each had the link to itself from when it was handed over,
         // they would all look late.
         let fresh = chain(&[(false, 5_000, at(70)), (false, 150, at(105)), (false, 40, at(120))], rate);
-        assert_eq!(select_inflight_resets(&fresh, false, at(250), rtt, Some(16_000), rate), vec![0, 1, 2]);
+        assert_eq!(
+            reset_indices(select_inflight_resets(&fresh, false, at(250), rtt, Some(16_000), rate)),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -668,7 +855,14 @@ mod tests {
             cap_inflight_done_at(&mut inflight, now, rate);
             let bytes = 5_417; // ~1300 kbps at 30 fps
             let after = inflight.last().map(|f| f.done_at);
-            inflight.push(Sending { keyframe: false, bytes, sent_at: now, done_at: expected_done(after, now, bytes, rate) });
+            inflight.push(Sending {
+                keyframe: false,
+                bytes,
+                sent_at: now,
+                done_at: expected_done(after, now, bytes, rate),
+                scheduled_rate: rate,
+                extended: Duration::ZERO,
+            });
         }
         let end = at(600 * 33);
         let max_ahead = inflight.last().unwrap().done_at.saturating_duration_since(end);
@@ -686,6 +880,59 @@ mod tests {
         piled.remove(0);
         cap_inflight_done_at(&mut piled, at(50), rate);
         assert!(piled[0].done_at < at(80), "phantom delay kept: {:?}", piled[0].done_at - at(0));
+    }
+
+    #[test]
+    fn path_rates_and_stale_after_handle_probe_rtt_and_bounds() {
+        let rtt = Duration::from_millis(85);
+        // Normal ProbeBW: cwnd ≈ 2 * BDP (~32 KiB) -> window_rate > bw_rate, effective = bw_rate.
+        let normal = compute_path_rates(rtt, Some(32_000), Some(1_500_000));
+        assert_eq!(normal.effective_rate, Some(150_000));
+        assert!(normal.window_rate.unwrap() > normal.effective_rate.unwrap());
+
+        // ProbeRTT: cwnd drops to 5808 B -> window_rate (~54.6 KB/s) < bw_rate (150 KB/s).
+        let probe = compute_path_rates(rtt, Some(5_808), Some(1_500_000));
+        assert_eq!(probe.effective_rate, probe.window_rate);
+        assert!(probe.effective_rate.unwrap() < 60_000);
+
+        // Zero RTT (loopback) never divides by zero; unknown bandwidth stays None.
+        let zero_rtt = compute_path_rates(Duration::ZERO, Some(10_000), Some(1_500_000));
+        assert_eq!(zero_rtt.effective_rate, Some(150_000));
+        assert_eq!(compute_path_rates(rtt, Some(5_808), None).effective_rate, None);
+
+        // `stale_after` covers RTT + bounded jitter + 25 ms ACK delay.
+        assert_eq!(stale_after(Duration::from_millis(40)), Duration::from_millis(115));
+        assert_eq!(stale_after(Duration::from_millis(80)), Duration::from_millis(155));
+        assert_eq!(stale_after(Duration::from_millis(160)), Duration::from_millis(265));
+        assert_eq!(stale_after(Duration::from_millis(500)), Duration::from_millis(675));
+    }
+
+    #[test]
+    fn window_throttle_extends_done_at_with_caps() {
+        let t0 = Instant::now();
+        let bw = Some(150_000);
+        let win = Some(50_000); // 1/3 of bw -> stall_frac = 2/3
+        let mut inflight = chain(&[(false, 5_000, t0)], bw);
+        let initial_done = inflight[0].done_at;
+
+        // A 1 s idle gap is clamped to MAX_THROTTLE_DT (100 ms), so only ~66.7 ms is added.
+        extend_inflight_while_throttled(&mut inflight, Duration::from_secs(1), win);
+        let after_one = inflight[0].done_at.duration_since(initial_done);
+        assert!(after_one >= Duration::from_millis(65) && after_one <= Duration::from_millis(68), "{after_one:?}");
+
+        // Sustained window collapse never exceeds MAX_THROTTLE_EXTENSION (350 ms).
+        for _ in 0..20 {
+            extend_inflight_while_throttled(&mut inflight, Duration::from_millis(100), win);
+        }
+        assert_eq!(inflight[0].done_at.duration_since(initial_done), MAX_THROTTLE_EXTENSION);
+        assert_eq!(inflight[0].extended, MAX_THROTTLE_EXTENSION);
+
+        // A frame already scheduled at `window_rate` is NOT double-extended.
+        let mut during_probe = chain(&[(false, 5_000, t0)], win);
+        let probe_done = during_probe[0].done_at;
+        extend_inflight_while_throttled(&mut during_probe, Duration::from_millis(100), win);
+        assert_eq!(during_probe[0].done_at, probe_done);
+        assert_eq!(during_probe[0].extended, Duration::ZERO);
     }
 
     #[test]
@@ -725,10 +972,16 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(select_inflight_resets(&backlogged, false, now, rtt, Some(20_000), None), vec![0]);
+        assert_eq!(
+            select_inflight_resets(&backlogged, false, now, rtt, Some(20_000), None),
+            vec![(0, ResetReason::Backlog)]
+        );
 
         // A new keyframe supersedes everything (including an older in-flight keyframe).
-        assert_eq!(select_inflight_resets(&with_kf, true, now, rtt, Some(5_808), None), vec![0, 1, 2]);
+        assert_eq!(
+            select_inflight_resets(&with_kf, true, now, rtt, Some(5_808), None),
+            vec![(0, ResetReason::Keyframe), (1, ResetReason::Keyframe), (2, ResetReason::Keyframe)]
+        );
     }
 
     #[test]

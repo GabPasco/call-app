@@ -1,12 +1,16 @@
 //! Encoder/decoder pipeline tests with synthetic frames (no screen capture).
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use openh264::formats::YUVBuffer;
 
 use crate::convert::bgra_to_i420;
-use crate::decoder::{DecodeState, DecoderChoice, KEYFRAME_REQUEST_INTERVAL, Outcome, REORDER_WAIT};
+use crate::decoder::{
+    DXVA_FALLBACK_FAILURES, DecodeState, DecoderChoice, FrameDecoder, KEYFRAME_REQUEST_INTERVAL,
+    MAX_EMPTY_DECODES, Outcome, REORDER_WAIT, ReceiverInner, STALE_RESYNC_THRESHOLD,
+};
 use crate::encoder::H264Encoder;
 use crate::sharer::{IDLE_REPEAT, KEYFRAME_REQUEST_SLACK, Pipeline, REFINE};
 use crate::{DecodedFrame, EncodedFrame, VideoCodec, VideoReceiver};
@@ -353,6 +357,404 @@ fn video_receiver_thread() {
     assert_eq!(st.codec, Some(VideoCodec::H264));
     assert!(st.decoder_name.is_some());
     drop(rx); // joins the thread without hanging
+}
+
+fn dummy_frame(id: u32, keyframe: bool) -> EncodedFrame {
+    EncodedFrame {
+        frame_id: id,
+        timestamp_ms: id * 16,
+        keyframe,
+        data: vec![1, 2, 3, 4],
+        codec: VideoCodec::Hevc,
+    }
+}
+
+fn dummy_decoded() -> DecodedFrame {
+    DecodedFrame { width: 4, height: 4, y: vec![128; 16], uv: vec![128; 8] }
+}
+
+struct MockDecoder {
+    name: &'static str,
+    hw: bool,
+    flushed: bool,
+    fail_after_flush: bool,
+    fail_always: bool,
+    empty_always: bool,
+    panic_on_second: bool,
+    calls: usize,
+}
+
+impl FrameDecoder for MockDecoder {
+    fn decode(&mut self, _data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+        self.calls += 1;
+        if self.panic_on_second && self.calls == 2 {
+            panic!("simulated DXVA decoder panic");
+        }
+        if self.fail_always || (self.fail_after_flush && self.flushed) {
+            anyhow::bail!("simulated decoder error");
+        }
+        if self.empty_always {
+            return Ok(None);
+        }
+        Ok(Some(dummy_decoded()))
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.flushed = true;
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.hw
+    }
+}
+
+#[test]
+fn decode_recreates_on_reset_and_retries_reused_keyframe_error() {
+    let created = Arc::new(AtomicUsize::new(0));
+    let c2 = created.clone();
+    let mut st = DecodeState::with_factory(Box::new(move |_codec, _prefer_cpu| {
+        let n = c2.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Box::new(MockDecoder {
+            name: "mock-hw",
+            hw: true,
+            flushed: false,
+            fail_after_flush: n == 1,
+            fail_always: false,
+            empty_always: false,
+            panic_on_second: false,
+            calls: 0,
+        }))
+    }));
+    let t0 = Instant::now();
+    // Initial keyframe creates instance #1.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0)), 1);
+    assert_eq!(created.load(Ordering::Relaxed), 1);
+
+    // Out-of-order recovery keyframe flushes instance #1; it errors after flush, so
+    // DecodeState recreates instance #2 and decodes the same keyframe right away
+    // without counting a frame error or requesting another keyframe.
+    let out = st.handle(&dummy_frame(5, true), t0);
+    assert_eq!(n_decoded(&out), 1);
+    assert!(!asks_keyframe(&out));
+    assert_eq!(created.load(Ordering::Relaxed), 2);
+    assert_eq!(st.decode_errors, 0);
+
+    // Share reset drops instance #2 instead of reusing it.
+    st.reset().unwrap();
+    assert!(st.decoder_info().is_none());
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0)), 1);
+    assert_eq!(created.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn single_bad_keyframe_on_reused_hw_decoder_counts_once_and_stays_hw() {
+    struct RejectBad {
+        hw: bool,
+    }
+    impl FrameDecoder for RejectBad {
+        fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+            if data == [0xde, 0xad] {
+                anyhow::bail!("corrupt bitstream");
+            }
+            Ok(Some(dummy_decoded()))
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            if self.hw { "mock-hw" } else { "mock-cpu" }
+        }
+        fn is_hardware(&self) -> bool {
+            self.hw
+        }
+    }
+    let saw_cpu = Arc::new(AtomicBool::new(false));
+    let saw_cpu2 = saw_cpu.clone();
+    let mut st = DecodeState::with_factory(Box::new(move |_codec, prefer_cpu| {
+        if prefer_cpu {
+            saw_cpu2.store(true, Ordering::Relaxed);
+        }
+        Ok(Box::new(RejectBad { hw: !prefer_cpu }))
+    }));
+
+    let t0 = Instant::now();
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0)), 1);
+    // One corrupt recovery keyframe fails on the reused decoder and on the fresh retry,
+    // but must count as only 1 decode error and must NOT switch to CPU (threshold is 2).
+    let mut bad = dummy_frame(5, true);
+    bad.data = vec![0xde, 0xad];
+    let out = st.handle(&bad, t0);
+    assert_eq!(n_decoded(&out), 0);
+    assert!(asks_keyframe(&out));
+    assert_eq!(st.decode_errors, 1);
+
+    // Next valid keyframe still uses hardware.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(6, true), t0 + Duration::from_secs(1))), 1);
+    assert!(!saw_cpu.load(Ordering::Relaxed));
+    assert_eq!(st.decoder_name(), Some("mock-hw"));
+}
+
+#[test]
+fn decode_falls_back_to_cpu_after_repeated_hw_failures() {
+    let saw_hevc_cpu = Arc::new(AtomicBool::new(false));
+    let saw_hevc_hw_after_reset = Arc::new(AtomicBool::new(false));
+    let saw_h264_hw = Arc::new(AtomicBool::new(false));
+    let saw_hevc_cpu2 = saw_hevc_cpu.clone();
+    let saw_hevc_hw2 = saw_hevc_hw_after_reset.clone();
+    let saw_h264_hw2 = saw_h264_hw.clone();
+    let mut st = DecodeState::with_factory(Box::new(move |codec, prefer_cpu| {
+        if codec == VideoCodec::H264 {
+            if !prefer_cpu {
+                saw_h264_hw2.store(true, Ordering::Relaxed);
+            }
+            return Ok(Box::new(MockDecoder {
+                name: "mock-h264-hw",
+                hw: !prefer_cpu,
+                flushed: false,
+                fail_after_flush: false,
+                fail_always: false,
+                empty_always: false,
+                panic_on_second: false,
+                calls: 0,
+            }));
+        }
+        if prefer_cpu {
+            saw_hevc_cpu2.store(true, Ordering::Relaxed);
+            Ok(Box::new(MockDecoder {
+                name: "mock-cpu",
+                hw: false,
+                flushed: false,
+                fail_after_flush: false,
+                fail_always: false,
+                empty_always: false,
+                panic_on_second: false,
+                calls: 0,
+            }))
+        } else {
+            if saw_hevc_cpu2.load(Ordering::Relaxed) {
+                saw_hevc_hw2.store(true, Ordering::Relaxed);
+            }
+            Ok(Box::new(MockDecoder {
+                name: "mock-hw",
+                hw: true,
+                flushed: false,
+                fail_after_flush: false,
+                fail_always: true,
+                empty_always: false,
+                panic_on_second: false,
+                calls: 0,
+            }))
+        }
+    }));
+
+    let t0 = Instant::now();
+    for i in 0..DXVA_FALLBACK_FAILURES {
+        let out = st.handle(
+            &dummy_frame(i, true),
+            t0 + Duration::from_secs(u64::from(i)),
+        );
+        assert_eq!(n_decoded(&out), 0);
+        assert!(asks_keyframe(&out));
+    }
+    assert!(!saw_hevc_cpu.load(Ordering::Relaxed));
+
+    // Next HEVC keyframe opens the CPU fallback and decodes.
+    let out = st.handle(
+        &dummy_frame(DXVA_FALLBACK_FAILURES, true),
+        t0 + Duration::from_secs(10),
+    );
+    assert_eq!(n_decoded(&out), 1);
+    assert!(saw_hevc_cpu.load(Ordering::Relaxed));
+    assert_eq!(st.decoder_name(), Some("mock-cpu"));
+
+    // Across a share reset, HEVC stays on CPU (no repeated stall), while a different
+    // codec (H.264) still gets hardware decoding.
+    st.reset().unwrap();
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0 + Duration::from_secs(20))), 1);
+    assert!(!saw_hevc_hw_after_reset.load(Ordering::Relaxed));
+    assert_eq!(st.decoder_name(), Some("mock-cpu"));
+
+    st.reset().unwrap();
+    let mut h264_kf = dummy_frame(0, true);
+    h264_kf.codec = VideoCodec::H264;
+    assert_eq!(n_decoded(&st.handle(&h264_kf, t0 + Duration::from_secs(30))), 1);
+    assert!(saw_h264_hw.load(Ordering::Relaxed));
+}
+
+#[test]
+fn decode_falls_back_to_cpu_after_repeated_hw_delta_failures() {
+    struct FailDeltas {
+        hw: bool,
+        seen: usize,
+    }
+    impl FrameDecoder for FailDeltas {
+        fn decode(&mut self, _data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+            self.seen += 1;
+            if self.hw && self.seen > 1 {
+                anyhow::bail!("simulated delta error");
+            }
+            Ok(Some(dummy_decoded()))
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            self.seen = 0;
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            if self.hw { "mock-hw" } else { "mock-cpu" }
+        }
+        fn is_hardware(&self) -> bool {
+            self.hw
+        }
+    }
+
+    let mut st = DecodeState::with_factory(Box::new(|_codec, prefer_cpu| {
+        Ok(Box::new(FailDeltas { hw: !prefer_cpu, seen: 0 }))
+    }));
+    let t0 = Instant::now();
+    // Keyframe decodes, delta fails — repeat DXVA_FALLBACK_FAILURES times.
+    for cycle in 0..DXVA_FALLBACK_FAILURES {
+        let base = cycle * 2;
+        let ts = t0 + Duration::from_secs(u64::from(cycle));
+        assert_eq!(n_decoded(&st.handle(&dummy_frame(base, true), ts)), 1);
+        assert!(asks_keyframe(&st.handle(&dummy_frame(base + 1, false), ts)));
+    }
+    // Now switched to CPU: both keyframe and delta decode cleanly.
+    let base = DXVA_FALLBACK_FAILURES * 2;
+    let ts = t0 + Duration::from_secs(10);
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(base, true), ts)), 1);
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(base + 1, false), ts)), 1);
+    assert_eq!(st.decoder_name(), Some("mock-cpu"));
+}
+
+#[test]
+fn decode_recovers_from_wedged_empty_output() {
+    let created = Arc::new(AtomicUsize::new(0));
+    let c2 = created.clone();
+    let mut st = DecodeState::with_factory(Box::new(move |_codec, _prefer_cpu| {
+        let n = c2.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Box::new(MockDecoder {
+            name: "mock-hw",
+            hw: true,
+            flushed: false,
+            fail_after_flush: false,
+            fail_always: false,
+            empty_always: n == 1,
+            panic_on_second: false,
+            calls: 0,
+        }))
+    }));
+    let t0 = Instant::now();
+    for id in 0..(MAX_EMPTY_DECODES - 1) {
+        let out = st.handle(&dummy_frame(id, id == 0), t0);
+        assert!(out.is_empty(), "frame {id}: {out:?}");
+    }
+    // The MAX_EMPTY_DECODES-th silent frame triggers error + decoder drop + keyframe request.
+    let out = st.handle(&dummy_frame(MAX_EMPTY_DECODES - 1, false), t0);
+    assert!(asks_keyframe(&out));
+    assert_eq!(st.decode_errors, 1);
+    assert!(st.decoder_info().is_none());
+
+    // Recovery keyframe creates instance #2 and resumes decoding.
+    let out = st.handle(&dummy_frame(MAX_EMPTY_DECODES, true), t0 + Duration::from_secs(1));
+    assert_eq!(n_decoded(&out), 1);
+    assert_eq!(created.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn stale_frame_id_poisoning_resyncs_on_keyframe_zero_and_consecutive_stale() {
+    let mut st = DecodeState::with_factory(Box::new(|_codec, _prefer_cpu| {
+        Ok(Box::new(MockDecoder {
+            name: "mock",
+            hw: false,
+            flushed: false,
+            fail_after_flush: false,
+            fail_always: false,
+            empty_always: false,
+            panic_on_second: false,
+            calls: 0,
+        }))
+    }));
+    let t0 = Instant::now();
+    // Late old-share keyframe poisons expected to 5001.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(5000, true), t0)), 1);
+    assert_eq!(st.next_expected(), Some(5001));
+
+    // Case A: new share's keyframe 0 is accepted immediately instead of dropped as stale.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0)), 1);
+    assert_eq!(st.next_expected(), Some(1));
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(1, false), t0)), 1);
+
+    // Case B: poisoned again at 5000, and new share's keyframe 0 is lost; deltas 1..=N arrive.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(5000, true), t0)), 1);
+    assert_eq!(st.next_expected(), Some(5001));
+    for id in 1..STALE_RESYNC_THRESHOLD {
+        assert!(st.handle(&dummy_frame(id, false), t0).is_empty());
+    }
+    let out = st.handle(&dummy_frame(STALE_RESYNC_THRESHOLD, false), t0);
+    assert!(asks_keyframe(&out), "must request keyframe after sustained stale frames");
+    assert_eq!(st.next_expected(), None);
+    // Recovery keyframe at 35 now decodes cleanly.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(35, true), t0 + Duration::from_secs(1))), 1);
+    assert_eq!(st.next_expected(), Some(36));
+}
+
+#[test]
+fn video_receiver_survives_decoder_panic_and_falls_back_to_cpu() {
+    let (dtx, drx) = mpsc::channel();
+    let (ktx, krx) = mpsc::channel();
+    let rx = ReceiverInner::start_with_factory(
+        Box::new(|_codec, prefer_cpu| {
+            if prefer_cpu {
+                Ok(Box::new(MockDecoder {
+                    name: "mock-cpu",
+                    hw: false,
+                    flushed: false,
+                    fail_after_flush: false,
+                    fail_always: false,
+                    empty_always: false,
+                    panic_on_second: false,
+                    calls: 0,
+                }))
+            } else {
+                Ok(Box::new(MockDecoder {
+                    name: "mock-hw",
+                    hw: true,
+                    flushed: false,
+                    fail_after_flush: false,
+                    fail_always: false,
+                    empty_always: false,
+                    panic_on_second: true,
+                    calls: 0,
+                }))
+            }
+        }),
+        Box::new(move |f: DecodedFrame| {
+            let _ = dtx.send((f.width, f.height));
+        }),
+        Box::new(move || {
+            let _ = ktx.send(());
+        }),
+    );
+
+    rx.push(dummy_frame(0, true));
+    assert_eq!(drx.recv_timeout(Duration::from_secs(5)).unwrap(), (4, 4));
+    // Frame 1 triggers a panic inside the hardware decoder.
+    rx.push(dummy_frame(1, false));
+    krx.recv_timeout(Duration::from_secs(5))
+        .expect("panic recovery must request a keyframe");
+
+    // Thread must still be alive and recover on the CPU fallback for the next keyframe.
+    rx.push(dummy_frame(2, true));
+    assert_eq!(drx.recv_timeout(Duration::from_secs(5)).unwrap(), (4, 4));
+    let st = rx.stats();
+    assert_eq!(st.decode_errors, 1);
+    assert_eq!(st.decoder_name.as_deref(), Some("mock-cpu"));
+    drop(rx);
 }
 
 fn start_pipeline(fps: u32) -> (Pipeline, mpsc::Receiver<EncodedFrame>) {

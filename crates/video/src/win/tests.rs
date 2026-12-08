@@ -172,6 +172,66 @@ fn gpu_downscale() {
 }
 
 #[test]
+fn gpu_repeated_flush_recovery() {
+    let Ok(dev) = Device::new() else {
+        eprintln!("no D3D11 device: skipping");
+        return;
+    };
+    for codec in [VideoCodec::Hevc, VideoCodec::H264] {
+        if !super::decoder::available(codec) {
+            eprintln!("no Media Foundation {} decoder: skipping", codec.name());
+            continue;
+        }
+        let mut enc = match HwEncoder::open(&dev, codec, W, H, 60, 4000) {
+            Ok(e) if e.codec == codec => e,
+            Ok(_) | Err(_) => {
+                eprintln!("no hardware {} encoder: skipping", codec.name());
+                continue;
+            }
+        };
+        let out: Arc<Mutex<Vec<Encoded>>> = Arc::default();
+        let sink = out.clone();
+        enc.start(Box::new(move |e| sink.lock().unwrap().push(e)), Box::new(|| {})).unwrap();
+        let mut conv = Converter::new(&dev, W, H).unwrap();
+
+        // 60 frames with a forced keyframe every 3 frames (20 flush/recovery cycles).
+        const N: usize = 60;
+        for t in 0..N {
+            let tex = bgra_texture(&dev, W, H, &gradient(W, H, t as u32 * 4));
+            conv.convert(&tex, W, H).unwrap();
+            assert!(wait_until(Duration::from_secs(2), || enc.ready()), "encoder stalled at frame {t}");
+            enc.load(conv.output());
+            enc.encode(t as u64 * 16, t % 3 == 0, 4000, 60).unwrap();
+        }
+        assert!(wait_until(Duration::from_secs(3), || out.lock().unwrap().len() >= N));
+        assert!(!enc.failed());
+        drop(enc);
+
+        let frames = std::mem::take(&mut *out.lock().unwrap());
+        let mut dec = MfDecoder::new(codec).unwrap();
+        let mut decoded = 0usize;
+        let mut flushes = 0usize;
+        for (i, f) in frames.iter().enumerate() {
+            // Simulate a dropped delta right before each recovery keyframe by skipping
+            // frame `i` (every third frame) and flushing before the next keyframe.
+            if i % 3 == 2 {
+                continue;
+            }
+            if i > 0 && f.keyframe {
+                dec.flush().unwrap();
+                flushes += 1;
+            }
+            if let Some(d) = dec.decode(&f.data).unwrap() {
+                assert_eq!((d.width, d.height), (W, H));
+                decoded += 1;
+            }
+        }
+        assert!(flushes >= 10, "{} expected >= 10 flushes, got {flushes}", codec.name());
+        assert!(decoded >= flushes, "{} decoded only {decoded} frames across {flushes} flushes", codec.name());
+    }
+}
+
+#[test]
 fn gpu_dynamic_bitrate_and_fps_drop() {
     let Ok(dev) = Device::new() else {
         eprintln!("no D3D11 device: skipping");

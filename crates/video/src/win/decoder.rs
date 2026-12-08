@@ -16,7 +16,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER,
     MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFVideoArea, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Variant::VARIANT;
@@ -65,15 +66,23 @@ pub(crate) struct MfDecoder {
 const POLL_FOR: Duration = Duration::from_millis(2);
 /// After this many fruitless waits in a row, stop waiting (the decoder buffers).
 const MAX_POLL_MISSES: u32 = 3;
+/// Cap on consecutive stream-change / empty-incomplete `ProcessOutput` calls in one
+/// [`MfDecoder::drain`] so a wedged MFT cannot spin the decode thread forever.
+const MAX_DRAIN_CHANGES: u32 = 4;
+/// Safety cap on output pictures returned by a single [`MfDecoder::drain`].
+const MAX_DRAIN_FRAMES: u32 = 64;
 
 impl MfDecoder {
     pub(crate) fn new(codec: VideoCodec) -> Result<Self> {
         Self::new_with_dxva(codec, true)
     }
 
-    #[cfg(test)]
     pub(crate) fn new_cpu(codec: VideoCodec) -> Result<Self> {
         Self::new_with_dxva(codec, false)
+    }
+
+    pub(crate) fn is_hardware(&self) -> bool {
+        self.gpu.is_some()
     }
 
     fn new_with_dxva(codec: VideoCodec, use_dxva: bool) -> Result<Self> {
@@ -210,20 +219,31 @@ impl MfDecoder {
     /// Forget all reference frames (the next input is a keyframe).
     pub(crate) fn flush(&mut self) -> Result<()> {
         self.poll_misses = 0;
-        // SAFETY: plain COM call.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.context("flush decoder")
+        // SAFETY: plain COM calls on a valid MFT. Sending START_OF_STREAM after
+        // COMMAND_FLUSH informs MFTs (notably HEVC/AV1 DXVA decoders) that a new
+        // stream segment follows.
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                .context("flush decoder")?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .context("restart decoder stream after flush")
+        }
     }
 
     /// Decode one access unit. Returns the newest picture it produced, if any.
     pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>> {
+        anyhow::ensure!(!data.is_empty(), "empty video frame");
+        let len = u32::try_from(data.len()).context("video frame too large")?;
         // SAFETY: COM calls with valid arguments; the buffer is locked only while copying.
         let sample = unsafe {
-            let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
+            let buffer = MFCreateMemoryBuffer(len)?;
             let mut ptr = std::ptr::null_mut();
             buffer.Lock(&mut ptr, None, None)?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             buffer.Unlock()?;
-            buffer.SetCurrentLength(data.len() as u32)?;
+            buffer.SetCurrentLength(len)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(self.sample_time)?;
@@ -244,7 +264,9 @@ impl MfDecoder {
             Err(e) => return Err(e).context("decoder input"),
         }
         let mut out = self.drain()?.or(newest);
-        if out.is_none() && self.poll_misses < MAX_POLL_MISSES {
+        if out.is_some() {
+            self.poll_misses = 0;
+        } else if self.poll_misses < MAX_POLL_MISSES {
             // GPU decoders finish asynchronously: under load the picture can lag the
             // input by a fraction of a millisecond. Wait for it briefly, or it would
             // only come out with the next input, which on a static screen is up to a
@@ -262,10 +284,24 @@ impl MfDecoder {
     /// Pull every available output picture; return the last one.
     fn drain(&mut self) -> Result<Option<DecodedFrame>> {
         let mut newest = None;
+        let mut changes = 0u32;
+        let mut frames = 0u32;
         loop {
             match self.output()? {
-                Output::Frame(f) => newest = Some(f),
-                Output::Changed => continue,
+                Output::Frame(f) => {
+                    newest = Some(f);
+                    changes = 0;
+                    frames += 1;
+                    if frames >= MAX_DRAIN_FRAMES {
+                        bail!("decoder drain exceeded {MAX_DRAIN_FRAMES} frames without requesting input");
+                    }
+                }
+                Output::Changed => {
+                    changes += 1;
+                    if changes >= MAX_DRAIN_CHANGES {
+                        bail!("decoder stuck in stream change / empty output loop ({changes} iterations)");
+                    }
+                }
                 Output::NeedInput => return Ok(newest),
             }
         }
@@ -304,9 +340,24 @@ impl MfDecoder {
                 }
                 Err(e) => return Err(e).context("decoder output"),
             }
+            let flags = buf.dwStatus;
+            let no_sample = flags & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32 != 0;
+            if flags & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32 != 0 {
+                self.select_output()?;
+                return match sample {
+                    Some(s) if !no_sample => Ok(Output::Frame(self.read_frame(&s)?)),
+                    _ => Ok(Output::Changed),
+                };
+            }
+            if no_sample {
+                // No picture ready right now (even if INCOMPLETE is set while the GPU
+                // finishes async work); let `decode()`'s `POLL_FOR` loop wait briefly
+                // instead of spinning or failing inside `drain()`.
+                return Ok(Output::NeedInput);
+            }
             match sample {
                 Some(s) => Ok(Output::Frame(self.read_frame(&s)?)),
-                None => Ok(Output::Changed),
+                None => Ok(Output::NeedInput),
             }
         }
     }
@@ -417,9 +468,12 @@ impl Gpu {
             ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, &tex, index, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("map decoded frame")?;
-            // Mapped NV12: the chroma plane follows `Height` rows of luma.
-            let result =
-                copy_planes(mapped.pData.cast(), mapped.RowPitch as usize, staging_desc.Height as usize, visible);
+            let result = if mapped.pData.is_null() {
+                Err(anyhow::anyhow!("mapped staging texture returned null pointer"))
+            } else {
+                // Mapped NV12: the chroma plane follows `Height` rows of luma.
+                copy_planes(mapped.pData.cast(), mapped.RowPitch as usize, staging_desc.Height as usize, visible)
+            };
             ctx.Unmap(staging, 0);
             result
         }
