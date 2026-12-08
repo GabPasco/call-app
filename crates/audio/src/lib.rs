@@ -28,6 +28,13 @@ mod jitter;
 mod loopback;
 mod resample;
 mod share;
+mod sounds;
+mod watch;
+
+/// Ringtone, ringback and short UI cues (synthesized, no asset files), played on a
+/// dedicated thread that opens an output stream only while something plays. See
+/// [`SoundPlayer`].
+pub use sounds::{Sound, SoundOutput, SoundPlayer, SoundRouter};
 
 /// Bandwidth a running [`ShareAudioCapture`] uses on the wire, kbps: the Opus target
 /// plus packet overhead (50 datagrams a second). Budget it out of the video bitrate.
@@ -151,6 +158,63 @@ pub fn output_devices() -> Vec<String> {
     devices::list(false)
 }
 
+/// The audio devices present, as last seen by the device watcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioDevices {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    /// Current system default devices (`None` if there is none).
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
+}
+
+/// Start watching for audio devices being plugged in, unplugged or made the system
+/// default. Idempotent and non-blocking; the other device functions start it too.
+///
+/// A long-lived `audio-devices` thread rescans on OS change notifications (Windows) or
+/// every few seconds, and publishes a new snapshot only when something changed.
+pub fn watch_audio_devices() {
+    watch::start();
+}
+
+/// Latest device snapshot (cheap: an `Arc` clone, no enumeration). Empty until the first
+/// scan finishes, i.e. while [`audio_devices_generation`] is 0.
+pub fn audio_devices() -> std::sync::Arc<AudioDevices> {
+    watch::snapshot()
+}
+
+/// 0 until the first scan finishes, then incremented whenever the device snapshot
+/// changes. A single atomic load: fine to poll every frame.
+pub fn audio_devices_generation() -> u64 {
+    watch::generation()
+}
+
+/// Ask the watcher to rescan now (non-blocking), e.g. from a "Refresh" button.
+pub fn refresh_audio_devices() {
+    watch::refresh();
+}
+
+/// Call `f` (from the watcher thread) whenever the device snapshot changes, e.g. to
+/// request a UI repaint. `f` must be cheap and must not block.
+pub fn on_audio_devices_changed(f: impl Fn() + Send + Sync + 'static) {
+    watch::subscribe(Box::new(f));
+}
+
+/// Whether an engine running with `configured` (`None` = system default) on `opened`
+/// (`None` = could not open one) should be restarted to match the devices now present:
+/// the configured device came back, the system default moved, or a missing device appeared.
+fn device_mismatch(
+    configured: Option<&str>,
+    opened: Option<&str>,
+    present: &[String],
+    default: Option<&str>,
+) -> bool {
+    match configured {
+        Some(want) => opened != Some(want) && present.iter().any(|d| d == want),
+        None => default.is_some() && opened != default,
+    }
+}
+
 /// A running two-way audio pipeline. Dropping it stops capture and playback.
 pub struct AudioEngine {
     inner: engine::Running,
@@ -229,6 +293,42 @@ impl AudioEngine {
         self.inner.has_input
     }
 
+    /// True once a stream reported its device gone or invalidated (unplugged, the system
+    /// default switched, the audio service restarted). The engine stays broken or bound to
+    /// the old device until restarted. One atomic load.
+    pub fn device_lost(&self) -> bool {
+        self.inner.shared.device_lost.load(Ordering::Acquire)
+    }
+
+    /// True if the engine should be restarted (same [`AudioConfig`]) to follow the
+    /// devices: a stream reported its device gone or invalidated (unplugged, or the
+    /// system default switched), or `devices` shows that the configured device is back,
+    /// the system default moved, or a microphone appeared for a playback-only engine.
+    /// Cheap; the owner calls it on a timer and when the device generation changes.
+    pub fn needs_restart(&self, devices: &AudioDevices) -> bool {
+        if self.device_lost() {
+            return true;
+        }
+        let cfg = &self.inner.devices;
+        let info = &self.inner.info;
+        // An empty snapshot means "not scanned yet", not "everything unplugged".
+        let out = !devices.outputs.is_empty()
+            && device_mismatch(
+                cfg.output_device.as_deref(),
+                Some(info.output.name.as_str()),
+                &devices.outputs,
+                devices.default_output.as_deref(),
+            );
+        let inp = !devices.inputs.is_empty()
+            && device_mismatch(
+                cfg.input_device.as_deref(),
+                info.input.as_ref().map(|i| i.name.as_str()),
+                &devices.inputs,
+                devices.default_input.as_deref(),
+            );
+        out || inp
+    }
+
     /// Feed a packet of the peer's shared audio (from [`ShareAudioCapture`] on their
     /// side). It is mixed into playback with its own jitter buffer. Non-blocking; any thread.
     pub fn push_share_audio(&self, pkt: AudioPacket) {
@@ -305,5 +405,25 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<AudioEngine>();
         assert_send::<ShareAudioCapture>();
+        assert_send::<SoundPlayer>();
+    }
+
+    #[test]
+    fn device_mismatch_follows_configured_and_default_devices() {
+        let present = vec!["Speakers".to_string(), "Headset".to_string()];
+        // Configured device in use: nothing to do.
+        assert!(!device_mismatch(Some("Headset"), Some("Headset"), &present, Some("Speakers")));
+        // Configured device was missing at start (fell back), now plugged in: switch.
+        assert!(device_mismatch(Some("Headset"), Some("Speakers"), &present, Some("Speakers")));
+        // Configured device still missing: stay on the fallback.
+        assert!(!device_mismatch(Some("USB"), Some("Speakers"), &present, Some("Speakers")));
+        // System default followed.
+        assert!(!device_mismatch(None, Some("Speakers"), &present, Some("Speakers")));
+        assert!(device_mismatch(None, Some("Speakers"), &present, Some("Headset")));
+        // No default device at all: keep whatever runs.
+        assert!(!device_mismatch(None, Some("Speakers"), &present, None));
+        // No microphone at start, one appeared.
+        assert!(device_mismatch(None, None, &present, Some("Headset")));
+        assert!(device_mismatch(Some("Headset"), None, &present, None));
     }
 }

@@ -90,6 +90,8 @@ pub struct Shared {
     pub share_compressed_frames: AtomicU64,
     /// Frames the output callback asked for last time.
     pub out_callback_frames: Arc<AtomicUsize>,
+    /// Set by the cpal error callbacks when a stream's device is gone or invalidated.
+    pub device_lost: Arc<AtomicBool>,
 }
 
 /// Everything the worker needs from the io thread once devices are open.
@@ -113,6 +115,8 @@ pub struct Running {
     pub waker: Waker,
     pub has_input: bool,
     pub info: AudioEngineInfo,
+    /// The devices asked for (`None` = system default), to tell when to follow a change.
+    pub devices: AudioConfig,
     worker: Option<JoinHandle<()>>,
     io: Option<JoinHandle<()>>,
     io_stop: Option<mpsc::Sender<()>>,
@@ -130,6 +134,11 @@ pub fn start(
         ..Default::default()
     });
     let waker: Waker = Arc::default();
+    let devices = AudioConfig {
+        input_device: config.input_device.clone(),
+        output_device: config.output_device.clone(),
+        denoise: config.denoise,
+    };
 
     let (setup_tx, setup_rx) = mpsc::channel::<Result<Setup>>();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -138,6 +147,7 @@ pub fn start(
         let cb_frames = shared.out_callback_frames.clone();
         let input_overruns = shared.input_overruns.clone();
         let output_underruns = shared.output_underruns.clone();
+        let device_lost = shared.device_lost.clone();
         thread::Builder::new()
             .name("audio-io".into())
             .spawn(move || {
@@ -147,6 +157,7 @@ pub fn start(
                     cb_frames,
                     input_overruns,
                     output_underruns,
+                    device_lost,
                     setup_tx,
                     stop_rx,
                 )
@@ -195,6 +206,7 @@ pub fn start(
         waker,
         has_input,
         info,
+        devices,
         worker: Some(worker),
         io: Some(io),
         io_stop: Some(stop_tx),
@@ -291,22 +303,25 @@ impl Drop for Running {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_io(
     config: AudioConfig,
     waker: Waker,
     cb_frames: Arc<AtomicUsize>,
     input_overruns: Arc<AtomicU64>,
     output_underruns: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
     setup_tx: mpsc::Sender<Result<Setup>>,
     stop_rx: mpsc::Receiver<()>,
 ) {
-    let host = cpal::default_host();
+    let host = devices::host();
     let output = match devices::open_output(
         &host,
         config.output_device.as_deref(),
         waker.clone(),
         cb_frames,
         output_underruns,
+        device_lost.clone(),
     ) {
         Ok(o) => o,
         Err(e) => {
@@ -326,6 +341,7 @@ fn run_io(
         config.input_device.as_deref(),
         waker,
         input_overruns,
+        device_lost,
     ) {
         Ok(i) => match i.stream.play() {
             Ok(()) => Some(i),

@@ -682,6 +682,15 @@ impl App {
                 });
                 ui.add_space(theme::GAP);
                 widgets::card(ui, |ui| {
+                    widgets::card_title(ui, "Sounds");
+                    self.sound_settings(ui);
+                    widgets::hint(
+                        ui,
+                        "Played on your speaker at the call volume. Cues are skipped while you're deafened.",
+                    );
+                });
+                ui.add_space(theme::GAP);
+                widgets::card(ui, |ui| {
                     widgets::card_title(ui, "Accessibility");
                     let mut reduce = self.shared.config().reduce_motion;
                     if ui.checkbox(&mut reduce, "Reduce motion").changed() {
@@ -822,11 +831,8 @@ impl App {
             self.saved_share_volume = share_volume;
         }
 
-        let (inputs, outputs, error) = match &self.devices.value {
-            Some(Ok(d)) => (d.inputs.clone(), d.outputs.clone(), None),
-            Some(Err(e)) => (Vec::new(), Vec::new(), Some(e.clone())),
-            None => (Vec::new(), Vec::new(), None),
-        };
+        // Cheap Arc clone of the watcher's snapshot; it updates on hot-plug by itself.
+        let devices = self.devices.clone();
 
         let mut devices_changed = false;
         egui::Grid::new(ui.scope_id().with("audio_settings"))
@@ -834,8 +840,15 @@ impl App {
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
                 let l = ui.label(RichText::new("Microphone").color(theme::TEXT_WEAK));
-                devices_changed |=
-                    device_combo(ui, "mic_combo", l.id, "Microphone", &mut input, &inputs);
+                devices_changed |= device_combo(
+                    ui,
+                    "mic_combo",
+                    l.id,
+                    "Microphone",
+                    &mut input,
+                    &devices.inputs,
+                    devices.default_input.as_deref(),
+                );
                 ui.end_row();
                 if let Some(info) = call {
                     ui.label(RichText::new("Mic level").color(theme::TEXT_WEAK));
@@ -849,8 +862,15 @@ impl App {
                     ui.end_row();
                 }
                 let l = ui.label(RichText::new("Speaker").color(theme::TEXT_WEAK));
-                devices_changed |=
-                    device_combo(ui, "speaker_combo", l.id, "Speaker", &mut output, &outputs);
+                devices_changed |= device_combo(
+                    ui,
+                    "speaker_combo",
+                    l.id,
+                    "Speaker",
+                    &mut output,
+                    &devices.outputs,
+                    devices.default_output.as_deref(),
+                );
                 ui.end_row();
                 let vol_label = ui.label(RichText::new("Volume").color(theme::TEXT_WEAK));
                 ui.horizontal(|ui| {
@@ -906,25 +926,16 @@ impl App {
             });
 
         ui.horizontal(|ui| {
-            if self.devices.loading {
+            if self.devices_gen == 0 {
                 widgets::spinner(ui, 16.0, theme::ACCENT_HI);
                 widgets::hint(ui, "Looking for devices…");
             } else if widgets::btn(ui, Kind::Secondary, None, "Refresh devices")
-                .on_hover_text("Plugged in a headset? Refresh to see it.")
+                .on_hover_text("Devices you plug in show up on their own; this checks again now.")
                 .clicked()
             {
-                let ctx = ui.ctx().clone();
-                self.refresh_devices(&ctx);
+                self.refresh_devices();
             }
         });
-        if let Some(e) = error {
-            widgets::status_line(
-                ui,
-                Icon::Warning,
-                theme::RED_TEXT,
-                &format!("Couldn't list audio devices: {e}"),
-            );
-        }
 
         if devices_changed {
             self.shared.edit_config(|c| {
@@ -932,6 +943,27 @@ impl App {
                 c.output_device = output;
             });
             self.send(Command::RestartAudio);
+        }
+    }
+
+    /// Ringtone and sound-effect toggles.
+    pub(super) fn sound_settings(&mut self, ui: &mut egui::Ui) {
+        let (mut ring, mut cues) = {
+            let c = self.shared.config();
+            (c.ringtone_enabled, c.sounds_enabled)
+        };
+        if ui.checkbox(&mut ring, "Ringtone for incoming calls").changed() {
+            self.shared.edit_config(|c| c.ringtone_enabled = ring);
+        }
+        if ui
+            .checkbox(&mut cues, "Sound effects")
+            .on_hover_text(
+                "Dialing tone, call connected and ended, screen sharing started and stopped, \
+                 mute and deafen, connection lost and restored.",
+            )
+            .changed()
+        {
+            self.shared.edit_config(|c| c.sounds_enabled = cues);
         }
     }
 
@@ -965,7 +997,7 @@ impl App {
 
     /// Screen sharing quality and audio settings. Applies live when a share is active.
     pub(super) fn share_settings(&mut self, ui: &mut egui::Ui, call: Option<&CallInfo>) {
-        let (mut res, mut fps, mut max_bitrate, mut codec, mut audio) = {
+        let (mut res, mut fps, mut max_bitrate, mut codec, mut audio, mut hide) = {
             let c = self.shared.config();
             (
                 c.share_max_resolution,
@@ -973,8 +1005,10 @@ impl App {
                 c.share_max_bitrate_kbps,
                 c.share_codec,
                 c.share_audio,
+                c.hide_self_from_share,
             )
         };
+        let hide_before = hide;
         let before = (res, fps, max_bitrate, codec, audio);
         let encodable = call_video::encodable_codecs();
         let hw = call_video::has_hardware_encoder();
@@ -1084,7 +1118,14 @@ impl App {
                 ui.label("");
                 share_audio_checkbox(ui, &mut audio);
                 ui.end_row();
+
+                ui.label("");
+                hide_self_checkbox(ui, &mut hide);
+                ui.end_row();
             });
+        if hide != hide_before {
+            self.shared.edit_config(|c| c.hide_self_from_share = hide);
+        }
         if (res, fps, max_bitrate, codec, audio) != before {
             self.shared.edit_config(|c| {
                 c.share_max_resolution = res;
@@ -1141,6 +1182,15 @@ pub(super) fn share_audio_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Re
     )
 }
 
+/// The "hide call-app from my share" toggle, in settings and in the call menu.
+pub(super) fn hide_self_checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    ui.checkbox(on, "Hide call-app from my screen share").on_hover_text(
+        "While you share a whole screen and they share theirs, keep this window out of \
+         your share so they don't see their own screen mirrored back. It also hides the \
+         window from other recorders (e.g. OBS) during that time.",
+    )
+}
+
 /// Our own id for the avatar color, so it matches what friends see.
 fn state_id(app: &App) -> String {
     app.shared.state().my_id.clone().unwrap_or_default()
@@ -1175,14 +1225,20 @@ fn device_combo(
     label: &str,
     value: &mut Option<String>,
     devices: &[String],
+    system_default: Option<&str>,
 ) -> bool {
     let before = value.clone();
-    let selected = value.clone().unwrap_or_else(|| "System default".into());
+    // Name the current default, which follows Windows when it changes.
+    let default_label = match system_default {
+        Some(d) => format!("System default ({d})"),
+        None => "System default".to_string(),
+    };
+    let selected = value.clone().unwrap_or_else(|| default_label.clone());
     let resp = egui::ComboBox::from_id_salt(ui.scope_id().with(id))
         .selected_text(selected)
         .truncate()
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, "System default");
+            ui.selectable_value(value, None, default_label.as_str());
             for d in devices {
                 ui.selectable_value(value, Some(d.clone()), d.as_str());
             }
@@ -1191,7 +1247,7 @@ fn device_combo(
                 ui.selectable_value(value, Some(v.clone()), format!("{v} (not found)"));
             }
         });
-    let shown = value.clone().unwrap_or_else(|| "System default".into());
+    let shown = value.clone().unwrap_or(default_label);
     // labelled_by links the visible label; the explicit name below also carries the value.
     resp.response.labelled_by(label_id).widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("{label}: {shown}"))

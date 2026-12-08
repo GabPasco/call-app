@@ -1750,6 +1750,74 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Both people share at once: the peer starting/stopping its share must not touch
+    /// our share's counters, and restarting ours must not touch what we received.
+    #[test]
+    fn concurrent_local_and_remote_shares_are_summarized_independently() {
+        let mut b = SummaryBuilder::default();
+        let gens = |share| CounterGens {
+            media: 1,
+            audio: 1,
+            share,
+        };
+        let rx = |decoded| VideoRxSample {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            kbps: 900,
+            codec: Some("AV1".into()),
+            decoder: Some("test".into()),
+            received_frames: decoded,
+            decoded_frames: decoded,
+            keyframes_decoded: 1,
+            stale_frames: 0,
+            queue_dropped: 0,
+            decode_errors: 0,
+            keyframe_requests: 0,
+        };
+        let sample = |tx_frames: Option<u64>, rx_frames| {
+            let mut s = dummy_sample(20, 0, 0, tx_frames.unwrap_or(0));
+            if tx_frames.is_none() {
+                s.video_tx = None;
+            }
+            s.video_rx = Some(rx(rx_frames));
+            LogEvent::Sample(Box::new(s))
+        };
+        let remote_start = LogEvent::RemoteShareStart {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            audio: true,
+        };
+
+        b.observe(&remote_start, gens(0));
+        b.observe(&sample(None, 100), gens(0));
+        b.observe(&sample(Some(50), 130), gens(1));
+        // They stop and start again while ours keeps running.
+        b.observe(&LogEvent::RemoteShareStop, gens(0));
+        b.observe(&remote_start, gens(0));
+        b.observe(&sample(Some(80), 160), gens(1));
+        // We switch sources (a new share generation) while theirs keeps running.
+        b.observe(
+            &LogEvent::ShareStop {
+                reason: "replaced".into(),
+                captured_frames: 90,
+                dropped_frames: 0,
+                encoded_frames: 90,
+                keyframes: 1,
+                encoded_bytes: 1,
+                capturing: true,
+                share_audio: None,
+            },
+            gens(1),
+        );
+        b.observe(&sample(Some(10), 190), gens(2));
+
+        let s = b.build();
+        assert_eq!(s.video_tx_frames, 100, "90 from the first share + 10 from the second");
+        assert_eq!(s.video_rx_frames, 190, "the receiver ran through both of their shares");
+    }
+
     #[test]
     fn tagged_generations_prevent_double_counting_across_reconnect_and_audio_restart() {
         let dir = temp_dir("gen-reconnect");

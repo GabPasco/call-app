@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::call_log::CallLogConfig;
 use crate::config::{Config, ConfigStore};
+use crate::sounds::{CallSounds, SoundDigest};
 
 /// Where the app is in the call lifecycle.
 #[derive(Debug, Clone, PartialEq)]
@@ -262,6 +263,9 @@ pub struct Shared {
     pub log_config: CallLogConfig,
     pub frame: FrameSlot,
     repaint: RepaintFn,
+    /// Ringtone and cues, driven by state changes in [`Shared::update`]. `None` in
+    /// the headless CLI.
+    sounds: Option<Arc<CallSounds>>,
 }
 
 impl Shared {
@@ -278,6 +282,27 @@ impl Shared {
             log_config,
             frame: FrameSlot::default(),
             repaint,
+            sounds: None,
+        }
+    }
+
+    /// Turn on the ringtone and sound cues (the GUI does; the CLI stays silent).
+    pub fn with_sounds(mut self) -> Self {
+        self.sounds = CallSounds::start(self.config.clone()).map(Arc::new);
+        self
+    }
+
+    /// The connection is being resumed: its shares restart without share cues.
+    pub fn quiet_share_sounds(&self) {
+        if let Some(s) = &self.sounds {
+            s.quiet_shares();
+        }
+    }
+
+    /// The app is closing: stop any ringtone/ringback and play no further cues.
+    pub fn silence_sounds(&self) {
+        if let Some(s) = &self.sounds {
+            s.silence();
         }
     }
 
@@ -299,7 +324,19 @@ impl Shared {
 
     /// Mutate state and request a repaint.
     pub fn update(&self, f: impl FnOnce(&mut UiState)) {
-        f(&mut self.state());
+        {
+            let mut s = self.state();
+            match &self.sounds {
+                Some(sounds) => {
+                    let before = SoundDigest::of(&s);
+                    f(&mut s);
+                    // Under the state lock so cues keep the order of the changes.
+                    // Non-blocking: only a channel send.
+                    sounds.on_change(before, SoundDigest::of(&s));
+                }
+                None => f(&mut s),
+            }
+        }
         self.repaint();
     }
 

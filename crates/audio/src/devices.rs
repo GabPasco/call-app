@@ -5,7 +5,7 @@
 //! only convert samples, push/pop the ring and wake the worker thread: no
 //! allocation, locks or blocking.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use call_proto::SAMPLE_RATE;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{
-    BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    BufferSize, Device, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig,
 };
 use ringbuf::traits::{Consumer, Producer, Split};
@@ -40,8 +40,21 @@ pub fn device_name(d: &Device) -> Option<String> {
     d.description().ok().map(|desc| desc.name().to_string())
 }
 
+/// The cpal host. Waits (once, bounded) for the device watcher's first scan so cpal's
+/// cached device enumerator is created on that long-lived thread: on Windows that keeps
+/// it inside the process's COM MTA, where it sees devices plugged in later. Every cpal
+/// user in this crate must get its host here.
+pub fn host() -> cpal::Host {
+    crate::watch::wait_ready();
+    cpal::default_host()
+}
+
+/// Names of the devices present right now (enumerates on the calling thread).
 pub fn list(input: bool) -> Vec<String> {
-    let host = cpal::default_host();
+    names(&host(), input)
+}
+
+pub(crate) fn names(host: &cpal::Host, input: bool) -> Vec<String> {
     let devices = if input {
         host.input_devices().map(|d| d.collect::<Vec<_>>())
     } else {
@@ -184,6 +197,28 @@ macro_rules! dispatch_format {
     };
 }
 
+/// Stream errors after which the stream is dead or bound to the wrong device and must be
+/// rebuilt (device unplugged, default device switched, audio service restarted).
+pub(crate) fn is_device_lost(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::DeviceNotAvailable
+            | ErrorKind::StreamInvalidated
+            | ErrorKind::HostUnavailable
+            | ErrorKind::BackendError
+    )
+}
+
+/// cpal error callback: flags a lost device for the engine's owner to restart. It runs on
+/// cpal's stream thread, so it only stores an atomic: no logging, locks or blocking.
+fn on_stream_error(device_lost: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |e| {
+        if is_device_lost(e.kind()) {
+            device_lost.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn ring_capacity(rate: u32, channels: usize) -> usize {
     ((rate as f32 * RING_SECONDS) as usize).max(4096) * channels
 }
@@ -209,6 +244,7 @@ pub fn open_input(
     name: Option<&str>,
     waker: Waker,
     input_overruns: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
 ) -> Result<Opened<HeapCons<f32>>> {
     let device = find(host, name, true).ok_or_else(|| anyhow!("no input device available"))?;
     let name = device_name(&device).unwrap_or_else(|| "<unknown>".into());
@@ -225,7 +261,8 @@ pub fn open_input(
                 &config,
                 prod,
                 waker.clone(),
-                input_overruns.clone()
+                input_overruns.clone(),
+                device_lost.clone()
             )
         })();
         match built {
@@ -268,6 +305,7 @@ pub fn open_output(
     waker: Waker,
     callback_frames: Arc<AtomicUsize>,
     output_underruns: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
 ) -> Result<Opened<HeapProd<f32>>> {
     let device = find(host, name, false).ok_or_else(|| anyhow!("no output device available"))?;
     let name = device_name(&device).unwrap_or_else(|| "<unknown>".into());
@@ -286,7 +324,8 @@ pub fn open_output(
                 cons,
                 waker.clone(),
                 callback_frames.clone(),
-                output_underruns.clone()
+                output_underruns.clone(),
+                device_lost.clone()
             )
         })();
         match built {
@@ -329,6 +368,7 @@ fn build_input<T>(
     mut prod: HeapProd<f32>,
     waker: Waker,
     input_overruns: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -350,7 +390,7 @@ where
             }
             wake(&waker);
         },
-        |e| tracing::warn!("audio input stream error: {e}"),
+        on_stream_error(device_lost),
         None,
     )?;
     Ok(stream)
@@ -363,6 +403,7 @@ fn build_output<T>(
     waker: Waker,
     callback_frames: Arc<AtomicUsize>,
     output_underruns: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -396,8 +437,22 @@ where
             }
             wake(&waker);
         },
-        |e| tracing::warn!("audio output stream error: {e}"),
+        on_stream_error(device_lost),
         None,
     )?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_fatal_stream_errors_count_as_device_lost() {
+        assert!(is_device_lost(ErrorKind::DeviceNotAvailable));
+        assert!(is_device_lost(ErrorKind::StreamInvalidated));
+        assert!(!is_device_lost(ErrorKind::Xrun));
+        assert!(!is_device_lost(ErrorKind::DeviceChanged));
+        assert!(!is_device_lost(ErrorKind::RealtimeDenied));
+    }
 }
