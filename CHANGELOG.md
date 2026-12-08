@@ -2,6 +2,19 @@
 
 All notable changes to `call-app` are documented in this file.
 
+## [v0.4.0-beta.2] - 2026-12-08
+
+### Added
+- **Launch at sign-in, system tray, and single instance (Windows):** `call-app` can now start hidden in the system tray at Windows sign-in (`launch_at_startup`, respecting Task Manager's Startup apps toggle), minimize to the tray on window close while keeping calls active (`close_to_tray`, with Open / Mute / Hang up / Quit tray actions and automatic reveal on incoming calls), and focus the existing window instead of opening a second instance per profile. Both settings default to on. (#16)
+- **Two-way screen sharing:** Both peers can now share their screens at the same time (each direction stays within its own 1.5 Mbps cap). While sharing a monitor and viewing the peer's share, `call-app` excludes its own window from capture (`hide_self_from_share`, default on) to avoid mirror loops, and the stats overlay splits into **Your share** and **Their share**. (#13)
+- **Synthesized ringtone, ringback, and sound cues:** Built-in procedural audio cues (no asset files) for incoming calls, outgoing ringing, connect/end, connection lost/restored, local/remote screen share start/stop, mute, and deafen, with independent `ringtone_enabled` and `sounds_enabled` toggles in Settings. (#13)
+
+### Fixed
+- **Audio device hot-plug:** Plugging or unplugging microphones and output devices now updates device lists without restarting the app, and active calls automatically switch/restart onto the configured or new default device. (#13)
+- **Screen-share freezes and ProbeRTT reset storms:** Fixed permanent DXVA decoder stalls in `call-video` (bounded MFT drain loops, proper post-flush stream start, single fresh-decoder keyframe retry, per-codec DXVA→CPU runtime fallback, stream restart resync, and immediate decoder release on remote share stop) and prevented BBRv3 ProbeRTT `cwnd` dips from triggering video reset storms in `call-net` (`cwnd`-aware drain rate, bounded throttling extension, ACK-delay-aware `stale_after`, and per-reason reset counters in call logs). (#14)
+
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.4.0-beta.1...v0.4.0-beta.2
+
 ## [v0.4.0-beta.1] - 2026-12-06
 
 ### Changed
