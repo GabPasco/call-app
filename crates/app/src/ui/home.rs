@@ -822,11 +822,8 @@ impl App {
             self.saved_share_volume = share_volume;
         }
 
-        let (inputs, outputs, error) = match &self.devices.value {
-            Some(Ok(d)) => (d.inputs.clone(), d.outputs.clone(), None),
-            Some(Err(e)) => (Vec::new(), Vec::new(), Some(e.clone())),
-            None => (Vec::new(), Vec::new(), None),
-        };
+        // Cheap Arc clone of the watcher's snapshot; it updates on hot-plug by itself.
+        let devices = self.devices.clone();
 
         let mut devices_changed = false;
         egui::Grid::new(ui.scope_id().with("audio_settings"))
@@ -834,8 +831,15 @@ impl App {
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
                 let l = ui.label(RichText::new("Microphone").color(theme::TEXT_WEAK));
-                devices_changed |=
-                    device_combo(ui, "mic_combo", l.id, "Microphone", &mut input, &inputs);
+                devices_changed |= device_combo(
+                    ui,
+                    "mic_combo",
+                    l.id,
+                    "Microphone",
+                    &mut input,
+                    &devices.inputs,
+                    devices.default_input.as_deref(),
+                );
                 ui.end_row();
                 if let Some(info) = call {
                     ui.label(RichText::new("Mic level").color(theme::TEXT_WEAK));
@@ -849,8 +853,15 @@ impl App {
                     ui.end_row();
                 }
                 let l = ui.label(RichText::new("Speaker").color(theme::TEXT_WEAK));
-                devices_changed |=
-                    device_combo(ui, "speaker_combo", l.id, "Speaker", &mut output, &outputs);
+                devices_changed |= device_combo(
+                    ui,
+                    "speaker_combo",
+                    l.id,
+                    "Speaker",
+                    &mut output,
+                    &devices.outputs,
+                    devices.default_output.as_deref(),
+                );
                 ui.end_row();
                 let vol_label = ui.label(RichText::new("Volume").color(theme::TEXT_WEAK));
                 ui.horizontal(|ui| {
@@ -906,25 +917,16 @@ impl App {
             });
 
         ui.horizontal(|ui| {
-            if self.devices.loading {
+            if self.devices_gen == 0 {
                 widgets::spinner(ui, 16.0, theme::ACCENT_HI);
                 widgets::hint(ui, "Looking for devices…");
             } else if widgets::btn(ui, Kind::Secondary, None, "Refresh devices")
-                .on_hover_text("Plugged in a headset? Refresh to see it.")
+                .on_hover_text("Devices you plug in show up on their own; this checks again now.")
                 .clicked()
             {
-                let ctx = ui.ctx().clone();
-                self.refresh_devices(&ctx);
+                self.refresh_devices();
             }
         });
-        if let Some(e) = error {
-            widgets::status_line(
-                ui,
-                Icon::Warning,
-                theme::RED_TEXT,
-                &format!("Couldn't list audio devices: {e}"),
-            );
-        }
 
         if devices_changed {
             self.shared.edit_config(|c| {
@@ -1175,14 +1177,20 @@ fn device_combo(
     label: &str,
     value: &mut Option<String>,
     devices: &[String],
+    system_default: Option<&str>,
 ) -> bool {
     let before = value.clone();
-    let selected = value.clone().unwrap_or_else(|| "System default".into());
+    // Name the current default, which follows Windows when it changes.
+    let default_label = match system_default {
+        Some(d) => format!("System default ({d})"),
+        None => "System default".to_string(),
+    };
+    let selected = value.clone().unwrap_or_else(|| default_label.clone());
     let resp = egui::ComboBox::from_id_salt(ui.scope_id().with(id))
         .selected_text(selected)
         .truncate()
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, "System default");
+            ui.selectable_value(value, None, default_label.as_str());
             for d in devices {
                 ui.selectable_value(value, Some(d.clone()), d.as_str());
             }
@@ -1191,7 +1199,7 @@ fn device_combo(
                 ui.selectable_value(value, Some(v.clone()), format!("{v} (not found)"));
             }
         });
-    let shown = value.clone().unwrap_or_else(|| "System default".into());
+    let shown = value.clone().unwrap_or(default_label);
     // labelled_by links the visible label; the explicit name below also carries the value.
     resp.response.labelled_by(label_id).widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("{label}: {shown}"))

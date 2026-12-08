@@ -258,17 +258,117 @@ fn start_engine(
     }
 }
 
+/// Restarts the engine to follow audio devices: when a stream reports its device lost
+/// (unplugged, default switched) or the device watcher publishes a change that the
+/// running engine doesn't match (configured device plugged back in, new default, a mic
+/// appeared). Throttled so a flapping device can't thrash the engine.
+struct DeviceFollow {
+    seen_gen: u64,
+    last_restart: Option<Instant>,
+}
+
+impl DeviceFollow {
+    /// Minimum time between automatic restarts.
+    const MIN_GAP: Duration = Duration::from_millis(1500);
+
+    fn new(generation: u64) -> Self {
+        Self {
+            seen_gen: generation,
+            last_restart: None,
+        }
+    }
+
+    /// Why to restart now, if at all. `mismatch` (comparing the engine against the
+    /// device snapshot) only runs when the device generation changed and an engine runs.
+    fn check(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        lost: bool,
+        running: bool,
+        mismatch: impl FnOnce() -> bool,
+    ) -> Option<&'static str> {
+        let changed = generation != self.seen_gen;
+        if !changed && !lost {
+            return None;
+        }
+        if self
+            .last_restart
+            .is_some_and(|t| now.duration_since(t) < Self::MIN_GAP)
+        {
+            // Leave `seen_gen` alone so the change is looked at once the gap passes.
+            return None;
+        }
+        self.seen_gen = generation;
+        let reason = if lost {
+            Some("device lost")
+        } else if !running || mismatch() {
+            Some("device change")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            self.last_restart = Some(now);
+        }
+        reason
+    }
+}
+
+/// Stop `engine` (logging why) and start a new one with `cfg`.
+#[allow(clippy::too_many_arguments)]
+fn restart_engine(
+    engine: &mut Option<AudioEngine>,
+    engine_gen: &mut u64,
+    reason: &str,
+    call: &Call,
+    shared: &Shared,
+    cfg: AudioConfig,
+    levels: Levels,
+    call_log: Option<&CallLogHandle>,
+    audio_snap: &SharedAudioSnapshot,
+) {
+    if let Some(old) = engine.take() {
+        if let Some(log) = call_log {
+            let d = old.diagnostics();
+            log.record_with_gens(
+                LogEvent::AudioStopped {
+                    reason: reason.into(),
+                    tx_packets: d.packets_sent,
+                    rx_packets: d.packets_received,
+                    packets_lost: d.packets_lost,
+                    packets_late: d.packets_late,
+                    packets_dropped: d.packets_dropped,
+                    fec_recovered: d.fec_recovered,
+                    plc_frames: d.plc_frames,
+                    input_overruns: d.input_overruns,
+                    output_underruns: d.output_underruns,
+                },
+                CounterGens {
+                    media: 0,
+                    audio: *engine_gen,
+                    share: 0,
+                },
+            );
+        }
+        drop(old);
+    }
+    *lock(audio_snap) = None;
+    *engine_gen = NEXT_AUDIO_GEN.fetch_add(1, Ordering::Relaxed);
+    *engine = start_engine(call, shared, cfg, levels, true, call_log);
+}
+
 fn audio_thread(
     call: Call,
     shared: Shared,
-    cfg: AudioConfig,
+    mut cfg: AudioConfig,
     mut levels: Levels,
     cmds: Receiver<AudioCmd>,
     call_log: Option<CallLogHandle>,
     audio_snap: SharedAudioSnapshot,
 ) {
+    let mut follow = DeviceFollow::new(call_audio::audio_devices_generation());
     let mut engine_gen = NEXT_AUDIO_GEN.fetch_add(1, Ordering::Relaxed);
-    let mut engine = start_engine(&call, &shared, cfg, levels, false, call_log.as_ref());
+    let mut engine = start_engine(&call, &shared, cfg.clone(), levels, false, call_log.as_ref());
     let (voice_in, share_in) = (call.audio_rx(), call.share_audio_rx());
     let (mut voice_open, mut share_open) = (true, true);
     let closed: Receiver<call_net::AudioPacket> = never();
@@ -295,7 +395,10 @@ fn audio_thread(
                     levels.deafened = d;
                     if let Some(e) = &engine { e.set_output_volume(levels.effective_volume()) }
                 }
-                Ok(AudioCmd::SetDenoise(on)) => if let Some(e) = &engine { e.set_denoise(on) },
+                Ok(AudioCmd::SetDenoise(on)) => {
+                    cfg.denoise = on;
+                    if let Some(e) = &engine { e.set_denoise(on) }
+                }
                 Ok(AudioCmd::SetVolume(v)) => {
                     levels.volume = v;
                     if let Some(e) = &engine { e.set_output_volume(levels.effective_volume()) }
@@ -305,39 +408,31 @@ fn audio_thread(
                     if let Some(e) = &engine { e.set_share_volume(v) }
                 }
                 Ok(AudioCmd::EndShareAudio) => if let Some(e) = &engine { e.end_share_audio() },
-                Ok(AudioCmd::Restart(cfg)) => {
-                    if let Some(old) = engine.take() {
-                        if let Some(log) = &call_log {
-                            let d = old.diagnostics();
-                            log.record_with_gens(
-                                LogEvent::AudioStopped {
-                                    reason: "restart".into(),
-                                    tx_packets: d.packets_sent,
-                                    rx_packets: d.packets_received,
-                                    packets_lost: d.packets_lost,
-                                    packets_late: d.packets_late,
-                                    packets_dropped: d.packets_dropped,
-                                    fec_recovered: d.fec_recovered,
-                                    plc_frames: d.plc_frames,
-                                    input_overruns: d.input_overruns,
-                                    output_underruns: d.output_underruns,
-                                },
-                                CounterGens {
-                                    media: 0,
-                                    audio: engine_gen,
-                                    share: 0,
-                                },
-                            );
-                        }
-                        drop(old);
-                    }
-                    *lock(&audio_snap) = None;
-                    engine_gen = NEXT_AUDIO_GEN.fetch_add(1, Ordering::Relaxed);
-                    engine = start_engine(&call, &shared, cfg, levels, true, call_log.as_ref());
+                Ok(AudioCmd::Restart(new_cfg)) => {
+                    cfg = new_cfg;
+                    restart_engine(
+                        &mut engine, &mut engine_gen, "restart", &call, &shared,
+                        cfg.clone(), levels, call_log.as_ref(), &audio_snap,
+                    );
                 }
                 Ok(AudioCmd::Stop) | Err(_) => break,
             },
             recv(ticker) -> _ => {
+                // Follow hot-plugged/unplugged devices and default-device switches.
+                let reason = follow.check(
+                    Instant::now(),
+                    call_audio::audio_devices_generation(),
+                    engine.as_ref().is_some_and(|e| e.device_lost()),
+                    engine.is_some(),
+                    || engine.as_ref().is_some_and(|e| e.needs_restart(&call_audio::audio_devices())),
+                );
+                if let Some(reason) = reason {
+                    tracing::info!("restarting audio: {reason}");
+                    restart_engine(
+                        &mut engine, &mut engine_gen, reason, &call, &shared,
+                        cfg.clone(), levels, call_log.as_ref(), &audio_snap,
+                    );
+                }
                 let (input, output, stats) = match &engine {
                     Some(e) => {
                         let input = e.input_level();
@@ -1237,5 +1332,49 @@ fn per_sec(count: u64, interval: Duration) -> u32 {
         0
     } else {
         (count as f64 / secs).round() as u32
+    }
+}
+
+#[cfg(test)]
+mod device_follow_tests {
+    use super::*;
+
+    #[test]
+    fn restarts_when_a_stream_loses_its_device() {
+        let t0 = Instant::now();
+        let mut f = DeviceFollow::new(1);
+        assert_eq!(f.check(t0, 1, false, true, || true), None, "nothing changed");
+        assert_eq!(f.check(t0, 1, true, true, || false), Some("device lost"));
+        // Throttled right after a restart, then allowed again.
+        assert_eq!(f.check(t0 + Duration::from_millis(100), 1, true, true, || false), None);
+        assert_eq!(
+            f.check(t0 + Duration::from_secs(2), 1, true, true, || false),
+            Some("device lost")
+        );
+    }
+
+    #[test]
+    fn restarts_on_device_change_only_if_the_engine_does_not_match() {
+        let t0 = Instant::now();
+        let mut f = DeviceFollow::new(1);
+        assert_eq!(f.check(t0, 2, false, true, || false), None);
+        // The change was consumed: no re-check until the next generation.
+        assert_eq!(f.check(t0, 2, false, true, || panic!("not re-checked")), None);
+        assert_eq!(f.check(t0, 3, false, true, || true), Some("device change"));
+        // No engine (it failed to start): any device change is worth a retry.
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(f.check(later, 4, false, false, || false), Some("device change"));
+    }
+
+    #[test]
+    fn a_throttled_change_is_checked_after_the_gap() {
+        let t0 = Instant::now();
+        let mut f = DeviceFollow::new(1);
+        assert_eq!(f.check(t0, 1, true, true, || false), Some("device lost"));
+        assert_eq!(f.check(t0 + Duration::from_millis(500), 2, false, true, || true), None);
+        assert_eq!(
+            f.check(t0 + Duration::from_secs(2), 2, false, true, || true),
+            Some("device change")
+        );
     }
 }
