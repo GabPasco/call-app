@@ -160,8 +160,8 @@ const QUEUE_FULL_WARN_INTERVAL: u64 = 60;
 /// Consecutive `decode()` calls producing `Ok(None)` before treating the decoder as
 /// stalled and recreating it. Low-latency decoders buffer at most 1–2 frames.
 pub(crate) const MAX_EMPTY_DECODES: u32 = 16;
-/// Consecutive hardware keyframe decode failures (or output stalls) before falling
-/// back to CPU decoding for the current share.
+/// Consecutive hardware decode failures (or output stalls) before falling back to
+/// CPU decoding for that codec for the rest of the call.
 pub(crate) const DXVA_FALLBACK_FAILURES: u32 = 2;
 /// Consecutive stale frames without forward progress before treating `expected` as
 /// desynchronized (e.g. poisoned by a late frame from a previous share) and resyncing.
@@ -367,25 +367,24 @@ fn decode_loop(
             }
         };
         let hw_codec = state.hardware_decoder_codec();
-        let step = catch_unwind(AssertUnwindSafe(|| match msg {
-            None => state.tick(Instant::now()),
-            Some(DecodeMsg::Reset) => {
-                let cur = generation.load(Ordering::Acquire);
-                if cur > local_gen {
-                    local_gen = cur;
-                    let _ = state.reset();
-                }
-                Vec::new()
+        let step = catch_unwind(AssertUnwindSafe(|| {
+            // Check generation before matching the message so a `reset()` whose
+            // `DecodeMsg::Reset` was dropped on a full queue still drops the old
+            // decoder immediately as queued frames are drained.
+            let cur = generation.load(Ordering::Acquire);
+            if cur > local_gen {
+                local_gen = cur;
+                let _ = state.reset();
             }
-            Some(DecodeMsg::Frame(g, frame)) => {
-                if g < generation.load(Ordering::Acquire) {
-                    return Vec::new(); // pushed before a reset
+            match msg {
+                None => state.tick(Instant::now()),
+                Some(DecodeMsg::Reset) => Vec::new(),
+                Some(DecodeMsg::Frame(g, frame)) => {
+                    if g < cur {
+                        return Vec::new(); // pushed before a reset
+                    }
+                    state.handle(&frame, Instant::now())
                 }
-                if g > local_gen {
-                    local_gen = g;
-                    let _ = state.reset();
-                }
-                state.handle(&frame, Instant::now())
             }
         }));
         let outcomes = match step {

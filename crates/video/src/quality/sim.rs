@@ -83,6 +83,13 @@ pub(crate) struct SimConfig {
     /// Video frames go out whole and in order (`false`: frames in flight share the
     /// link round-robin, as noq does for streams of equal priority).
     pub fifo_frames: bool,
+    /// Simulated QUIC peer ACK delay in ms (0 = instant ACK, 25 = QUIC default max).
+    pub ack_delay_ms: u32,
+    /// Model periodic BBRv3 ProbeRTT dips (every 5 s for 200 ms + RTT, cwnd = 5808 B).
+    pub probe_rtt: bool,
+    /// Use cwnd-aware rate, bounded ProbeRTT stretch, ACK-delay slack, and exclude
+    /// keyframe-superseded resets from congestion drops (mirrors current `call-net`).
+    pub probe_rtt_aware_resets: bool,
 }
 
 impl SimConfig {
@@ -106,6 +113,9 @@ impl SimConfig {
             rate_aware_resets: true,
             path_kbps: 1500,
             fifo_frames: true,
+            ack_delay_ms: 0,
+            probe_rtt: false,
+            probe_rtt_aware_resets: true,
             tuning: Default::default(),
             cut_divisor: 1,
             repeat_divisor: 1,
@@ -121,14 +131,24 @@ impl SimConfig {
         self.max_backlog = Duration::MAX;
         self.keyframe_slack = None;
         self.rate_aware_resets = false;
+        self.probe_rtt_aware_resets = false;
         self.fifo_frames = false;
         self
     }
 }
 
 /// Mirrors call-net's in-flight reset rules (`crates/net/src/tasks.rs`).
-const SUPERSEDE_SLACK_MS: f64 = 50.0;
+const SUPERSEDE_SLACK_MIN_US: f64 = 50_000.0;
+const SUPERSEDE_SLACK_MAX_US: f64 = 150_000.0;
+const ACK_DELAY_ALLOWANCE_US: f64 = 25_000.0;
+const MAX_THROTTLE_DT_US: f64 = 100_000.0;
+const MAX_THROTTLE_EXTENSION_US: f64 = 350_000.0;
 const MIN_BACKLOG_BYTES: f64 = 64.0 * 1024.0;
+/// BBRv3 ProbeRTT parameters in `noq-proto`: 5 s interval, 200 ms + 1 RTT duration, 4 × 1452 B floor.
+const PROBE_RTT_FIRST_US: u64 = 2_000_000;
+const PROBE_RTT_INTERVAL_US: u64 = 5_000_000;
+const PROBE_RTT_HOLD_US: u64 = 200_000;
+const PROBE_RTT_CWND_BYTES: f64 = 5_808.0;
 /// One 60 Hz display refresh.
 const REFRESH_US: u64 = 16_667;
 const STEP_US: u64 = 1000;
@@ -218,10 +238,21 @@ struct Queued {
     /// When call-net expects it fully sent (its `expected_done`; = enqueued without
     /// rate-aware resets).
     done_us: f64,
+    /// Rate (bytes/s) `done_us` was computed against (mirrors `Sending.scheduled_rate`).
+    scheduled_rate: Option<f64>,
+    /// Cumulative `done_us` stretch already granted during window throttling.
+    extended_us: f64,
     bytes: f64,
     remaining: f64,
     /// All bytes sent at this time; the frame is delivered and only awaits its ACK.
     sent_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimResetReason {
+    Keyframe,
+    Late,
+    Backlog,
 }
 
 /// The source picture behind an encoded frame.
@@ -291,6 +322,15 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
     let mut drops_since_sample = 0u64;
     let mut next_sample = 1_000_000u64;
     let link_bytes_per_us = f64::from(cfg.link_kbps) * 1000.0 / 8.0 / 1e6;
+    let ack_delay_us = u64::from(cfg.ack_delay_ms) * 1000;
+    let rtt_secs = (rtt_us.max(1000)) as f64 / 1e6;
+    let normal_cwnd = (f64::from(cfg.path_kbps) * 125.0 * rtt_secs * 2.0).max(PROBE_RTT_CWND_BYTES);
+    let in_probe_rtt = |now_us: u64| -> bool {
+        cfg.probe_rtt
+            && now_us >= PROBE_RTT_FIRST_US
+            && ((now_us - PROBE_RTT_FIRST_US) % PROBE_RTT_INTERVAL_US) < (PROBE_RTT_HOLD_US + rtt_us)
+    };
+    let mut last_send_check_us: Option<u64> = None;
 
     let mut t = 0u64;
     while t < duration_us {
@@ -347,16 +387,32 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 viewer.origins.insert(frame.frame_id, Origin { y, version, captured_us });
                 // call-net: a keyframe resets everything in flight; a delta resets
                 // late deltas, or old ones while the link is backlogged. A frame whose
-                // bytes were all sent still arrives, but counts as dropped.
-                queue.retain(|q| q.sent_us.is_none_or(|s| s + rtt_us > t));
+                // bytes were all sent still arrives, but stays in flight until ACKed.
+                queue.retain(|q| q.sent_us.is_none_or(|s| s + rtt_us + ack_delay_us > t));
+                let cwnd = if in_probe_rtt(t) { PROBE_RTT_CWND_BYTES } else { normal_cwnd };
                 // call-net counts on 80% of BBR's estimate for video (`VIDEO_RATE_SHARE`).
-                let rate = cfg.rate_aware_resets.then(|| f64::from(cfg.path_kbps) * 125.0 * 0.8);
+                let bw_rate = cfg.rate_aware_resets.then(|| f64::from(cfg.path_kbps) * 125.0 * 0.8);
+                let window_rate = cfg.probe_rtt_aware_resets.then(|| cwnd / rtt_secs * 0.8);
+                let rate = match (bw_rate, window_rate) {
+                    (Some(bw), Some(win)) => Some(bw.min(win)),
+                    (Some(bw), None) => Some(bw),
+                    (None, _) => None,
+                };
+                let dt_us = last_send_check_us.map_or(0.0, |prev| t.saturating_sub(prev) as f64);
+                last_send_check_us = Some(t);
+                if cfg.probe_rtt_aware_resets {
+                    extend_queue_while_throttled(&mut queue, dt_us, window_rate);
+                }
                 cap_queue_done_us(&mut queue, t, rate);
-                let resets = inflight_resets(&queue, is_key, t, rtt_us, rate);
+                let resets = inflight_resets(&queue, is_key, t, rtt_us, rate, cfg.probe_rtt_aware_resets);
+                let congestion_resets = resets
+                    .iter()
+                    .filter(|&&(_, reason)| !cfg.probe_rtt_aware_resets || reason != SimResetReason::Keyframe)
+                    .count();
                 let before = queue.len();
                 let mut i = 0;
                 queue.retain(|q| {
-                    let reset = resets.contains(&i);
+                    let reset = resets.iter().any(|&(idx, _)| idx == i);
                     i += 1;
                     if reset && q.sent_us.is_none() {
                         lost_on_link += 1;
@@ -380,20 +436,35 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                     );
                 }
                 link_drops += dropped;
-                drops_since_sample += dropped as u64;
+                drops_since_sample += congestion_resets as u64;
                 let bytes = frame.data.len() as f64;
                 let done_us = match rate {
                     Some(r) => queue.back().map_or(t as f64, |q| q.done_us.max(t as f64)) + bytes / r * 1e6,
                     None => t as f64,
                 };
-                queue.push_back(Queued { frame, enqueued_us: t, done_us, bytes, remaining: bytes, sent_us: None });
+                queue.push_back(Queued {
+                    frame,
+                    enqueued_us: t,
+                    done_us,
+                    scheduled_rate: rate,
+                    extended_us: 0.0,
+                    bytes,
+                    remaining: bytes,
+                    sent_us: None,
+                });
             }
         }
 
         // Link: in order, or shared equally by the frames being sent (noq round-robins
-        // streams of the same priority, packet by packet). Delivered frames arrive
-        // half an RTT later.
-        let mut budget = link_bytes_per_us * STEP_US as f64;
+        // streams of the same priority, packet by packet). During ProbeRTT, throughput
+        // is capped by `cwnd / rtt` (sharing the window with voice/audio). Delivered
+        // frames arrive half an RTT later.
+        let active_bytes_per_us = if in_probe_rtt(t) {
+            link_bytes_per_us.min((PROBE_RTT_CWND_BYTES * 0.8) / rtt_us.max(1000) as f64)
+        } else {
+            link_bytes_per_us
+        };
+        let mut budget = active_bytes_per_us * STEP_US as f64;
         loop {
             let sending = queue.iter().filter(|q| q.sent_us.is_none()).count();
             if sending == 0 || budget <= 1e-9 {
@@ -472,6 +543,30 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
     report
 }
 
+/// Mirrors `extend_inflight_while_throttled` in `crates/net/src/tasks.rs`.
+fn extend_queue_while_throttled(
+    queue: &mut VecDeque<Queued>,
+    dt_us: f64,
+    window_rate: Option<f64>,
+) {
+    let Some(win) = window_rate else { return };
+    if dt_us <= 0.0 {
+        return;
+    }
+    let step = dt_us.min(MAX_THROTTLE_DT_US);
+    for q in queue {
+        let Some(sched) = q.scheduled_rate else { continue };
+        if win >= sched || sched <= 0.0 {
+            continue;
+        }
+        let extra = step * (1.0 - win / sched);
+        let remaining = (MAX_THROTTLE_EXTENSION_US - q.extended_us).max(0.0);
+        let add = extra.min(remaining);
+        q.done_us += add;
+        q.extended_us += add;
+    }
+}
+
 /// Mirrors `cap_inflight_done_at` in `crates/net/src/tasks.rs`.
 fn cap_queue_done_us(queue: &mut VecDeque<Queued>, t: u64, rate: Option<f64>) {
     let Some(r) = rate else { return };
@@ -481,33 +576,53 @@ fn cap_queue_done_us(queue: &mut VecDeque<Queued>, t: u64, rate: Option<f64>) {
         let cap = t as f64 + prefix / r * 1e6;
         if q.done_us > cap {
             q.done_us = cap;
+            q.scheduled_rate = Some(r);
         }
     }
 }
 
 /// Mirrors `select_inflight_resets` in `crates/net/src/tasks.rs`: which in-flight
-/// frames (oldest first) a new frame resets. `rate`: the path's send rate estimate in
-/// bytes/s, from which each frame's unsent bytes follow (`None`: all of them).
-fn inflight_resets(queue: &VecDeque<Queued>, new_keyframe: bool, t: u64, rtt_us: u64, rate: Option<f64>) -> Vec<usize> {
+/// frames (oldest first) a new frame resets, and why. `rate`: the path's send rate
+/// estimate in bytes/s, from which each frame's unsent bytes follow (`None`: all of them).
+fn inflight_resets(
+    queue: &VecDeque<Queued>,
+    new_keyframe: bool,
+    t: u64,
+    rtt_us: u64,
+    rate: Option<f64>,
+    probe_rtt_aware: bool,
+) -> Vec<(usize, SimResetReason)> {
     let unsent = |q: &Queued| match rate {
         Some(r) => ((q.done_us - t as f64).max(0.0) / 1e6 * r).min(q.bytes),
         None => q.bytes,
     };
     let mut delta_unsent: f64 = queue.iter().filter(|q| !q.frame.keyframe).map(unsent).sum();
-    let stale_after_us = rtt_us as f64 + SUPERSEDE_SLACK_MS * 1000.0;
+    let stale_after_us = if probe_rtt_aware {
+        let jitter = (rtt_us as f64 * 0.5).clamp(SUPERSEDE_SLACK_MIN_US, SUPERSEDE_SLACK_MAX_US);
+        rtt_us as f64 + jitter + ACK_DELAY_ALLOWANCE_US
+    } else {
+        rtt_us as f64 + SUPERSEDE_SLACK_MIN_US
+    };
     let backlog_age_us = rtt_us.clamp(30_000, 150_000);
     let mut out = Vec::new();
     for (i, q) in queue.iter().enumerate() {
         let backlogged = delta_unsent > MIN_BACKLOG_BYTES;
         let age = t - q.enqueued_us;
         let overdue = t as f64 - q.done_us;
-        let reset = new_keyframe
-            || (!q.frame.keyframe && (overdue > stale_after_us || (backlogged && age >= backlog_age_us)));
-        if reset {
+        let reason = if !q.frame.keyframe && overdue > stale_after_us {
+            Some(SimResetReason::Late)
+        } else if !q.frame.keyframe && backlogged && age >= backlog_age_us {
+            Some(SimResetReason::Backlog)
+        } else if new_keyframe {
+            Some(SimResetReason::Keyframe)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             if !q.frame.keyframe {
                 delta_unsent -= unsent(q);
             }
-            out.push(i);
+            out.push((i, reason));
         }
     }
     out

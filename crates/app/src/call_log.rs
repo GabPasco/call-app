@@ -200,6 +200,12 @@ pub struct NetSample {
     pub audio_rx_dropped: u64,
     pub video_tx_queued_dropped: u64,
     pub video_tx_inflight_reset: u64,
+    #[serde(default)]
+    pub video_tx_inflight_reset_late: u64,
+    #[serde(default)]
+    pub video_tx_inflight_reset_backlog: u64,
+    #[serde(default)]
+    pub video_tx_inflight_reset_keyframe: u64,
     pub video_rx_reset: u64,
     pub video_rx_dropped: u64,
 }
@@ -1416,6 +1422,9 @@ mod tests {
                 audio_rx_dropped: 0,
                 video_tx_queued_dropped: 0,
                 video_tx_inflight_reset: 1,
+                video_tx_inflight_reset_late: 1,
+                video_tx_inflight_reset_backlog: 0,
+                video_tx_inflight_reset_keyframe: 0,
                 video_rx_reset: 0,
                 video_rx_dropped: 0,
             },
