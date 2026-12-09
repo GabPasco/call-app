@@ -275,6 +275,9 @@ pub struct VideoRxSample {
     pub stale_frames: u64,
     pub queue_dropped: u64,
     pub decode_errors: u64,
+    /// Decoders replaced because a call into them never returned.
+    #[serde(default)]
+    pub decoder_stalls: u64,
     pub keyframe_requests: u64,
 }
 
@@ -309,6 +312,8 @@ pub struct CallSummary {
     pub video_tx_net_dropped: u64,
     pub video_rx_frames: u64,
     pub video_rx_decode_errors: u64,
+    #[serde(default)]
+    pub video_rx_decoder_stalls: u64,
     pub video_rx_keyframe_requests: u64,
     pub warn_count: u64,
     pub error_count: u64,
@@ -738,6 +743,7 @@ struct SummaryBuilder {
     video_tx_net_dropped: MonotonicSum,
     video_rx_frames: MonotonicSum,
     video_rx_decode_errors: MonotonicSum,
+    video_rx_decoder_stalls: MonotonicSum,
     video_rx_keyframe_requests: MonotonicSum,
     reconnects: u32,
     warn_count: u64,
@@ -786,6 +792,8 @@ impl SummaryBuilder {
                     self.video_rx_frames.observe(gens.media, v.decoded_frames);
                     self.video_rx_decode_errors
                         .observe(gens.media, v.decode_errors);
+                    self.video_rx_decoder_stalls
+                        .observe(gens.media, v.decoder_stalls);
                     self.video_rx_keyframe_requests
                         .observe(gens.media, v.keyframe_requests);
                 }
@@ -850,6 +858,7 @@ impl SummaryBuilder {
                     self.video_tx_net_dropped.reset_untagged();
                     self.video_rx_frames.reset_untagged();
                     self.video_rx_decode_errors.reset_untagged();
+                    self.video_rx_decoder_stalls.reset_untagged();
                     self.video_rx_keyframe_requests.reset_untagged();
                 }
             }
@@ -890,6 +899,7 @@ impl SummaryBuilder {
             video_tx_net_dropped: self.video_tx_net_dropped.total,
             video_rx_frames: self.video_rx_frames.total,
             video_rx_decode_errors: self.video_rx_decode_errors.total,
+            video_rx_decoder_stalls: self.video_rx_decoder_stalls.total,
             video_rx_keyframe_requests: self.video_rx_keyframe_requests.total,
             warn_count: self.warn_count,
             error_count: self.error_count,
@@ -1782,6 +1792,7 @@ mod tests {
             stale_frames: 0,
             queue_dropped: 0,
             decode_errors: 0,
+            decoder_stalls: 0,
             keyframe_requests: 0,
         };
         let sample = |tx_frames: Option<u64>, rx_frames| {
@@ -1868,6 +1879,7 @@ mod tests {
             stale_frames: 0,
             queue_dropped: 0,
             decode_errors: 1,
+            decoder_stalls: 1,
             keyframe_requests: 1,
         });
         handle.record_with_gens(LogEvent::Sample(Box::new(s1)), gen1);
@@ -1894,6 +1906,7 @@ mod tests {
             stale_frames: 0,
             queue_dropped: 0,
             decode_errors: 1,
+            decoder_stalls: 1,
             keyframe_requests: 1,
         });
         handle.record_with_gens(LogEvent::Sample(Box::new(s1_final)), gen1);
@@ -1936,6 +1949,7 @@ mod tests {
             stale_frames: 0,
             queue_dropped: 0,
             decode_errors: 2,
+            decoder_stalls: 2,
             keyframe_requests: 1,
         });
         handle.record_with_gens(LogEvent::Sample(Box::new(s2.clone())), gen2);
@@ -1974,6 +1988,7 @@ mod tests {
                 assert_eq!(reason, "hung up");
                 assert_eq!(summary.video_rx_frames, 652);
                 assert_eq!(summary.video_rx_decode_errors, 3);
+                assert_eq!(summary.video_rx_decoder_stalls, 3);
                 assert_eq!(summary.video_tx_frames, 345);
                 assert_eq!(summary.audio_packets_lost, 10);
                 assert_eq!(summary.audio_output_underruns, 8);
@@ -1981,6 +1996,45 @@ mod tests {
             other => panic!("expected CallEnd, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_from_before_decoder_stalls_still_parse() {
+        fn without(value: serde_json::Value, key: &str) -> serde_json::Value {
+            let serde_json::Value::Object(mut map) = value else {
+                panic!("not an object");
+            };
+            assert!(map.remove(key).is_some(), "{key} is written");
+            map.into()
+        }
+
+        let rx = VideoRxSample {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            kbps: 900,
+            codec: Some("HEVC".into()),
+            decoder: Some("test".into()),
+            received_frames: 10,
+            decoded_frames: 9,
+            keyframes_decoded: 1,
+            stale_frames: 0,
+            queue_dropped: 0,
+            decode_errors: 0,
+            decoder_stalls: 7,
+            keyframe_requests: 0,
+        };
+        let old = without(serde_json::to_value(rx).unwrap(), "decoder_stalls");
+        let rx: VideoRxSample = serde_json::from_value(old).unwrap();
+        assert_eq!((rx.decoded_frames, rx.decoder_stalls), (9, 0));
+
+        let summary = SummaryBuilder::default().build();
+        let old = without(
+            serde_json::to_value(summary).unwrap(),
+            "video_rx_decoder_stalls",
+        );
+        let summary: CallSummary = serde_json::from_value(old).unwrap();
+        assert_eq!(summary.video_rx_decoder_stalls, 0);
     }
 
     #[test]

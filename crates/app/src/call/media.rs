@@ -1301,6 +1301,7 @@ impl SampleLogger {
                         stale_frames: rx_st.stale_frames,
                         queue_dropped: rx_st.queue_dropped_frames,
                         decode_errors: rx_st.decode_errors,
+                        decoder_stalls: rx_st.decoder_stalls,
                         keyframe_requests: rx_st.keyframe_requests,
                     }
                 },

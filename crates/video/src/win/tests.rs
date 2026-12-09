@@ -301,7 +301,7 @@ fn mf_cpu_h264_roundtrip() {
         .collect();
 
     let mut dec = MfDecoder::new_cpu(VideoCodec::H264).unwrap();
-    assert!(!dec.name.contains("(DXVA)"), "expected CPU decoder, got {}", dec.name);
+    assert!(!dec.name.contains("(DXVA"), "expected CPU decoder, got {}", dec.name);
     let mut decoded = Vec::new();
     for data in &encoded {
         if let Some(d) = dec.decode(data).unwrap() {

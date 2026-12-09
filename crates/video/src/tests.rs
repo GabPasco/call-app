@@ -9,10 +9,12 @@ use openh264::formats::YUVBuffer;
 use crate::convert::bgra_to_i420;
 use crate::decoder::{
     DXVA_FALLBACK_FAILURES, DecodeState, DecoderChoice, FrameDecoder, KEYFRAME_REQUEST_INTERVAL,
-    MAX_EMPTY_DECODES, Outcome, REORDER_WAIT, ReceiverInner, STALE_RESYNC_THRESHOLD,
+    MAX_EMPTY_DECODES, MAX_PENDING, MAX_STUCK_THREADS, MOCK_STEP_LIMIT, Outcome, PENDING_EXPIRY, REORDER_WAIT,
+    ReceiverInner, STALE_RESYNC_THRESHOLD,
 };
 use crate::encoder::H264Encoder;
 use crate::sharer::{IDLE_REPEAT, KEYFRAME_REQUEST_SLACK, Pipeline, REFINE};
+use crate::watchdog::Step;
 use crate::{DecodedFrame, EncodedFrame, VideoCodec, VideoReceiver};
 
 const W: u32 = 320;
@@ -203,33 +205,192 @@ fn lasting_gap_requests_keyframe() {
     assert!(st.tick(ms(100)).is_empty());
     // The gap lasted REORDER_WAIT: now we're stuck.
     assert!(asks_keyframe(&st.tick(t0 + REORDER_WAIT)));
-    assert!(!st.has_pending());
-    // Waiting for the keyframe: deltas (even the late lost one) aren't decoded.
+    // Frame 4 doesn't help. Requests are rate limited to one per 500 ms.
     assert!(st.handle(&frames[4], ms(200)).is_empty());
-    assert!(st.handle(&frames[2], ms(250)).is_empty());
-    // Stuck again, but requests are rate limited to one per 500 ms.
     assert!(st.tick(ms(400)).is_empty());
-    assert!(st.handle(&frames[4], ms(450)).is_empty());
     assert!(asks_keyframe(&st.tick(t0 + REORDER_WAIT + KEYFRAME_REQUEST_INTERVAL)));
-    // The keyframe recovers.
+    // The keyframe recovers, and replaces what was held.
     let out = st.handle(&frames[5], ms(1000));
+    assert_eq!(n_decoded(&out), 1);
     let d = out.into_iter().find_map(decoded).expect("keyframe should decode");
     assert!(mean_abs_diff(&d.to_rgba(), &gradient(W, H, 5)) < 8.0);
+    assert!(!st.has_pending());
+    assert!(st.handle(&frames[2], ms(1010)).is_empty(), "too late now");
+}
+
+#[test]
+fn late_frame_releases_everything_held_behind_it() {
+    // A lost packet delays its frame by more than a round trip, and the rest of the
+    // stream keeps arriving meanwhile: at 60 fps, many frames.
+    let frames = encode_with_keyframes(20, &[]);
+    let mut st = DecodeState::new().unwrap();
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 1);
+    let mut outs = vec![];
+    for (i, f) in frames.iter().enumerate().skip(2) {
+        outs.extend(st.handle(f, ms(16 * i as u64)));
+    }
+    assert_eq!(n_decoded(&outs), 0);
+    assert_eq!(outs.iter().filter(|o| matches!(o, Outcome::NeedKeyframe)).count(), 1);
+    // Even after a keyframe was requested, the missing frame is as good.
+    let out = st.handle(&frames[1], ms(330));
+    let got: Vec<DecodedFrame> = out.into_iter().filter_map(decoded).collect();
+    assert_eq!(got.len(), 19);
+    for (t, d) in got.iter().enumerate() {
+        let err = mean_abs_diff(&d.to_rgba(), &gradient(W, H, t as u32 + 1));
+        assert!(err < 8.0, "frame {} out of order or corrupt: error {err}", t + 1);
+    }
     assert!(!st.has_pending());
 }
 
 #[test]
-fn too_far_ahead_requests_keyframe_immediately() {
-    let frames = encode_with_keyframes(5, &[]);
+fn deltas_overtaking_a_late_keyframe_are_kept() {
+    let frames = encode_with_keyframes(12, &[5]);
     let mut st = DecodeState::new().unwrap();
     let t0 = Instant::now();
-    assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 1);
-    // Frame 1 missing; 2 and 3 are within MAX_AHEAD and get buffered.
-    assert!(st.handle(&frames[2], t0).is_empty());
-    assert!(st.handle(&frames[3], t0).is_empty());
-    // Frame 4 is three ahead of the next expected (1): give up without waiting.
-    assert!(asks_keyframe(&st.handle(&frames[4], t0)));
+    let ms = |n| t0 + Duration::from_millis(n);
+    for f in &frames[..3] {
+        assert_eq!(n_decoded(&st.handle(f, t0)), 1);
+    }
+    // 3 and 4 are lost for good. Keyframe 5 is on its way, but the deltas after it
+    // arrive first, for longer than REORDER_WAIT.
+    for (i, f) in frames.iter().enumerate().skip(6) {
+        assert_eq!(n_decoded(&st.handle(f, ms(40 * i as u64))), 0);
+    }
+    let out = st.handle(&frames[5], ms(500));
+    assert_eq!(n_decoded(&out), 7, "the keyframe and the six deltas after it");
+    assert!(!asks_keyframe(&out) && !st.has_pending());
+
+    // The same when the decoder has to start over: after a reset, and an error.
+    st.reset().unwrap();
+    assert!(st.handle(&frames[6], ms(600)).is_empty());
+    assert_eq!(n_decoded(&st.handle(&frames[5], ms(800))), 2);
+    let mut bad = frames[7].clone();
+    bad.data = vec![];
+    bad.codec = VideoCodec::H264;
+    let mut st = DecodeState::with_factory(Box::new(|_, _| Ok(Box::new(RejectEmpty))));
+    assert_eq!(n_decoded(&st.handle(&frames[5], t0)), 1);
+    assert_eq!(n_decoded(&st.handle(&frames[6], t0)), 1);
+    assert!(asks_keyframe(&st.handle(&bad, t0)));
+    assert_eq!(n_decoded(&st.handle(&frames[9], ms(10))), 0);
+    let mut key = frames[5].clone();
+    key.frame_id = 8;
+    assert_eq!(n_decoded(&st.handle(&key, ms(200))), 2, "keyframe 8 and delta 9");
+
+    // And when the error comes after the deltas.
+    for id in [11, 12] {
+        assert!(st.handle(&EncodedFrame { frame_id: id, ..frames[9].clone() }, ms(210)).is_empty());
+    }
+    bad.frame_id = 10;
+    st.handle(&EncodedFrame { frame_id: 14, ..frames[9].clone() }, ms(220));
+    st.handle(&bad, ms(230));
+    key.frame_id = 13;
+    assert_eq!(n_decoded(&st.handle(&key, ms(300))), 2, "keyframe 13 and delta 14");
+}
+
+#[test]
+fn late_frames_of_the_last_share_dont_disturb_the_next() {
+    const OLD: u8 = 9;
+    let old = |id, codec| EncodedFrame { data: vec![OLD], codec, ..dummy_frame(id, false) };
+    // Frames travel on their own streams: a delta of the share that just ended can
+    // arrive after the reset for the new one, before or after its first keyframe.
+    // A still screen sends a frame a second.
+    for (late, before_keyframe, interval_ms, most_requests) in [
+        (old(500, VideoCodec::Hevc), true, 1000, 0),
+        (old(10, VideoCodec::H264), true, 1000, 0),
+        (old(500, VideoCodec::Hevc), false, 1000, 4),
+        (old(10, VideoCodec::H264), false, 1000, 4),
+        (old(10, VideoCodec::Hevc), false, 1000, 4),
+        (old(500, VideoCodec::Hevc), true, 16, 0),
+        (old(500, VideoCodec::Hevc), false, 16, 0),
+    ] {
+        let what = format!(
+            "{} {:?}, before the keyframe: {before_keyframe}, every {interval_ms} ms",
+            late.frame_id, late.codec
+        );
+        let mut st = DecodeState::with_factory(Box::new(|_, _| Ok(Box::new(RejectEmpty))));
+        let t0 = Instant::now();
+        let mut outs = vec![];
+        if before_keyframe {
+            outs.extend(st.handle(&late, t0));
+        }
+        for id in 0..600u32 {
+            let at = t0 + Duration::from_millis(50 + interval_ms * u64::from(id));
+            outs.extend(st.handle(&dummy_frame(id, id == 0), at));
+            if id == 0 && !before_keyframe {
+                outs.extend(st.handle(&late, at));
+            }
+            // As the decode thread does, while it waits for the next one.
+            for ms in (25..interval_ms).step_by(25) {
+                if st.has_pending() {
+                    outs.extend(st.tick(at + Duration::from_millis(ms)));
+                }
+            }
+        }
+        let requests = outs.iter().filter(|o| matches!(o, Outcome::NeedKeyframe)).count();
+        assert!(requests <= most_requests, "{what}: {requests} requests");
+        let shown: Vec<DecodedFrame> = outs.into_iter().filter_map(decoded).collect();
+        assert_eq!(shown.len(), 600, "{what}");
+        assert!(shown.iter().all(|d| d.y[0] != OLD), "{what}: decoded a frame of the old share");
+    }
+}
+
+#[test]
+fn a_held_frame_gives_way_to_a_newer_one_with_its_id() {
+    let mut st = DecodeState::with_factory(Box::new(|_, _| Ok(Box::new(RejectEmpty))));
+    let t0 = Instant::now();
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0)), 1);
+    for (id, data, codec) in [
+        (2, 7, VideoCodec::Hevc), // the last share's
+        (2, 8, VideoCodec::Hevc),
+        (3, 7, VideoCodec::H264), // the last share's
+    ] {
+        let f = EncodedFrame { data: vec![data], codec, ..dummy_frame(id, false) };
+        assert!(st.handle(&f, t0).is_empty());
+    }
+    let shown: Vec<u8> = st.handle(&dummy_frame(1, false), t0).into_iter().filter_map(decoded).map(|d| d.y[0]).collect();
+    assert_eq!(shown, [1, 8]);
+    assert_eq!(st.next_expected(), Some(3), "a delta of another codec isn't next");
+}
+
+#[test]
+fn held_frames_are_bounded() {
+    let mut st = DecodeState::with_factory(Box::new(|_, _| Ok(Box::new(RejectEmpty))));
+    let t0 = Instant::now();
+    let total = MAX_PENDING as u32 + 10;
+    // Wrapping ids: "oldest" is about the stream's order, not the number.
+    let id = |i: u32| (u32::MAX - 20).wrapping_add(i);
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(id(0), true), t0)), 1);
+    for i in 2..2 + total {
+        assert_eq!(n_decoded(&st.handle(&dummy_frame(id(i), false), t0)), 0);
+    }
+    // The oldest ten went, so the late frame 1 leads nowhere...
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(id(1), false), t0)), 1);
+    assert_eq!(st.next_expected(), Some(id(2)));
+    // ...but a keyframe before the rest releases it.
+    assert_eq!(n_decoded(&st.handle(&dummy_frame(id(11), true), t0)), 1 + MAX_PENDING);
     assert!(!st.has_pending());
+}
+
+#[test]
+fn held_frames_are_forgotten_when_the_stream_ends() {
+    let mut st = DecodeState::with_factory(Box::new(|_, _| Ok(Box::new(RejectEmpty))));
+    let t0 = Instant::now();
+    // The last deltas of a share that was just stopped.
+    assert!(st.handle(&dummy_frame(70, false), t0).is_empty());
+    assert!(st.handle(&dummy_frame(71, false), t0).is_empty());
+    let mut requests = 0;
+    for tick in 0..400u64 {
+        requests += st.tick(t0 + Duration::from_millis(25 * tick)).len() as u64;
+    }
+    assert!(!st.has_pending());
+    let most = PENDING_EXPIRY.as_millis().div_ceil(KEYFRAME_REQUEST_INTERVAL.as_millis()) as u64;
+    assert!((1..=most).contains(&requests), "{requests} requests");
+    // A stream that goes on after such a pause is waited for as usual.
+    let later = t0 + Duration::from_secs(20);
+    assert!(st.handle(&dummy_frame(72, false), later).is_empty());
+    assert!(asks_keyframe(&st.tick(later + REORDER_WAIT)));
 }
 
 #[test]
@@ -298,16 +459,14 @@ fn starts_waiting_for_keyframe_and_reset() {
     // Joined mid-stream: deltas only. No request until the wait has lasted.
     assert!(st.handle(&frames[1], t0).is_empty());
     assert!(asks_keyframe(&st.tick(t0 + REORDER_WAIT)));
-    assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 1);
-    assert_eq!(n_decoded(&st.handle(&frames[1], t0)), 1);
+    assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 2);
+    assert_eq!(n_decoded(&st.handle(&frames[2], t0)), 1);
     st.reset().unwrap();
-    // After a reset, more than MAX_AHEAD undecodable deltas also means stuck.
+    // After a reset too, what is held waits for the keyframe.
     assert!(st.handle(&frames[1], t0).is_empty());
     assert!(st.handle(&frames[2], t0).is_empty());
-    let mut f3 = frames[2].clone();
-    f3.frame_id = 3;
-    assert!(asks_keyframe(&st.handle(&f3, t0)));
-    assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 1);
+    assert!(asks_keyframe(&st.tick(t0 + REORDER_WAIT)));
+    assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 3);
 }
 
 #[test]
@@ -362,7 +521,7 @@ fn video_receiver_thread() {
 fn dummy_frame(id: u32, keyframe: bool) -> EncodedFrame {
     EncodedFrame {
         frame_id: id,
-        timestamp_ms: id * 16,
+        timestamp_ms: id.wrapping_mul(16),
         keyframe,
         data: vec![1, 2, 3, 4],
         codec: VideoCodec::Hevc,
@@ -371,6 +530,22 @@ fn dummy_frame(id: u32, keyframe: bool) -> EncodedFrame {
 
 fn dummy_decoded() -> DecodedFrame {
     DecodedFrame { width: 4, height: 4, y: vec![128; 16], uv: vec![128; 8] }
+}
+
+/// Decodes anything but an empty frame, to a picture filled with its first byte.
+struct RejectEmpty;
+
+impl FrameDecoder for RejectEmpty {
+    fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+        anyhow::ensure!(!data.is_empty(), "empty frame");
+        Ok(Some(DecodedFrame { y: vec![data[0]; 16], ..dummy_decoded() }))
+    }
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn name(&self) -> &str {
+        "mock"
+    }
 }
 
 struct MockDecoder {
@@ -442,11 +617,11 @@ fn decode_recreates_on_reset_and_retries_reused_keyframe_error() {
     assert_eq!(n_decoded(&out), 1);
     assert!(!asks_keyframe(&out));
     assert_eq!(created.load(Ordering::Relaxed), 2);
-    assert_eq!(st.decode_errors, 0);
+    assert_eq!(st.decode_errors(), 0);
 
     // Share reset drops instance #2 instead of reusing it.
     st.reset().unwrap();
-    assert!(st.decoder_info().is_none());
+    assert!(st.decoder_name().is_none());
     assert_eq!(n_decoded(&st.handle(&dummy_frame(0, true), t0)), 1);
     assert_eq!(created.load(Ordering::Relaxed), 3);
 }
@@ -491,7 +666,7 @@ fn single_bad_keyframe_on_reused_hw_decoder_counts_once_and_stays_hw() {
     let out = st.handle(&bad, t0);
     assert_eq!(n_decoded(&out), 0);
     assert!(asks_keyframe(&out));
-    assert_eq!(st.decode_errors, 1);
+    assert_eq!(st.decode_errors(), 1);
 
     // Next valid keyframe still uses hardware.
     assert_eq!(n_decoded(&st.handle(&dummy_frame(6, true), t0 + Duration::from_secs(1))), 1);
@@ -656,8 +831,8 @@ fn decode_recovers_from_wedged_empty_output() {
     // The MAX_EMPTY_DECODES-th silent frame triggers error + decoder drop + keyframe request.
     let out = st.handle(&dummy_frame(MAX_EMPTY_DECODES - 1, false), t0);
     assert!(asks_keyframe(&out));
-    assert_eq!(st.decode_errors, 1);
-    assert!(st.decoder_info().is_none());
+    assert_eq!(st.decode_errors(), 1);
+    assert!(st.decoder_name().is_none());
 
     // Recovery keyframe creates instance #2 and resumes decoding.
     let out = st.handle(&dummy_frame(MAX_EMPTY_DECODES, true), t0 + Duration::from_secs(1));
@@ -755,6 +930,351 @@ fn video_receiver_survives_decoder_panic_and_falls_back_to_cpu() {
     assert_eq!(st.decode_errors, 1);
     assert_eq!(st.decoder_name.as_deref(), Some("mock-cpu"));
     drop(rx);
+}
+
+#[test]
+fn panic_in_a_callback_isnt_the_decoders_fault() {
+    let (dtx, drx) = mpsc::channel();
+    let mut first = true;
+    let rx = ReceiverInner::start_with_factory(
+        Box::new(|_codec, prefer_cpu| {
+            Ok(Box::new(MockDecoder {
+                name: if prefer_cpu { "mock-cpu" } else { "mock-hw" },
+                hw: !prefer_cpu,
+                flushed: false,
+                fail_after_flush: false,
+                fail_always: false,
+                empty_always: false,
+                panic_on_second: false,
+                calls: 0,
+            }))
+        }),
+        Box::new(move |_| {
+            let _ = dtx.send(());
+            if std::mem::take(&mut first) {
+                panic!("simulated panic in a callback");
+            }
+        }),
+        Box::new(|| {}),
+    );
+    for id in 0..2 {
+        rx.push(dummy_frame(id, true));
+        drx.recv_timeout(SECS_5).unwrap();
+    }
+    assert_eq!(rx.stats().decoder_name.as_deref(), Some("mock-hw"));
+}
+
+/// Where decoders get stuck, until released.
+#[derive(Default)]
+struct Trap {
+    caught: AtomicBool,
+    release: AtomicBool,
+}
+
+impl Trap {
+    fn enter(&self) {
+        self.caught.store(true, Ordering::Relaxed);
+        while !self.release.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_caught(&self) {
+        let start = Instant::now();
+        while !self.caught.load(Ordering::Relaxed) {
+            assert!(start.elapsed() < SECS_5, "the decoder never got stuck");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::Relaxed);
+    }
+
+    /// Catch decoders again.
+    fn set(&self) {
+        self.release.store(false, Ordering::Relaxed);
+    }
+}
+
+/// A hardware decoder whose driver never returns from one kind of call (until the test
+/// lets it). The CPU decoder works.
+struct Stuck {
+    at: Step,
+    hw: bool,
+    calls: usize,
+    trap: Arc<Trap>,
+}
+
+impl Stuck {
+    fn at(&self, step: Step) {
+        if self.hw && self.at == step {
+            self.trap.enter();
+        }
+    }
+}
+
+impl FrameDecoder for Stuck {
+    fn decode(&mut self, _data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+        self.calls += 1;
+        if self.calls > 1 {
+            self.at(Step::Input);
+        }
+        Ok(Some(dummy_decoded()))
+    }
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.at(Step::Flush);
+        Ok(())
+    }
+    fn name(&self) -> &str {
+        if self.hw { "mock-hw" } else { "mock-cpu" }
+    }
+    fn is_hardware(&self) -> bool {
+        self.hw
+    }
+}
+
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        self.at(Step::Close);
+    }
+}
+
+struct StuckReceiver {
+    rx: ReceiverInner,
+    decoded: mpsc::Receiver<()>,
+    need_keyframe: mpsc::Receiver<()>,
+    trap: Arc<Trap>,
+    /// Held by the callbacks, like the app's hold the call.
+    held: std::sync::Weak<()>,
+}
+
+impl StuckReceiver {
+    /// Push frames until one sets off a keyframe request: a stuck decoder was replaced.
+    fn push_until_replaced(&self, id: &mut u32) {
+        let start = Instant::now();
+        while self.need_keyframe.try_recv().is_err() {
+            assert!(start.elapsed() < SECS_5, "nobody noticed");
+            self.rx.push(dummy_frame(*id, false));
+            *id += 1;
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+
+    /// Start a new share; the decoder it gets.
+    fn new_share(&self) -> Option<String> {
+        self.rx.reset();
+        self.rx.push(dummy_frame(0, true));
+        self.decoded.recv_timeout(SECS_5).expect("new share");
+        self.rx.stats().decoder_name
+    }
+}
+
+/// A receiver whose decoders get stuck in `at`: the hardware one, or (`cpu_too`) all.
+fn stuck_receiver(at: Step, cpu_too: bool) -> StuckReceiver {
+    let trap = Arc::new(Trap::default());
+    let trap2 = trap.clone();
+    let (dtx, decoded) = mpsc::channel();
+    let (ktx, need_keyframe) = mpsc::channel();
+    let call = Arc::new(());
+    let held = Arc::downgrade(&call);
+    let rx = ReceiverInner::start_with_factory(
+        Box::new(move |_, prefer_cpu| {
+            let d = Stuck { at, hw: !prefer_cpu || cpu_too, calls: 0, trap: trap2.clone() };
+            d.at(Step::Open);
+            Ok(Box::new(d))
+        }),
+        Box::new(move |_| {
+            let _ = (&call, dtx.send(()));
+        }),
+        Box::new(move || {
+            let _ = ktx.send(());
+        }),
+    );
+    StuckReceiver { rx, decoded, need_keyframe, trap, held }
+}
+
+const SECS_5: Duration = Duration::from_secs(5);
+
+#[test]
+fn receiver_replaces_a_decoder_that_never_returns() {
+    for at in [Step::Open, Step::Flush, Step::Input, Step::Close] {
+        let stuck = stuck_receiver(at, false);
+        let StuckReceiver { rx, decoded, need_keyframe, trap, held } = &stuck;
+        let mut shown = 0;
+        rx.push(dummy_frame(0, true));
+        if at != Step::Open {
+            decoded.recv_timeout(SECS_5).unwrap();
+            shown += 1;
+        }
+        if at == Step::Close {
+            rx.reset(); // the share restarts: the old decoder goes
+        }
+        // A keyframe after a gap flushes the decoder.
+        let mut id = if at == Step::Flush { 5 } else { 1 };
+        let start = Instant::now();
+        rx.push(dummy_frame(id, at != Step::Input));
+        id += 1;
+        // The stream goes on. The stall is noticed, and a new decoder asks for a keyframe.
+        stuck.push_until_replaced(&mut id);
+        assert!(start.elapsed() >= MOCK_STEP_LIMIT, "{at:?}: given up too early");
+        assert!(decoded.try_recv().is_err(), "{at:?}");
+        rx.push(dummy_frame(id, true));
+        rx.push(dummy_frame(id + 1, false));
+        // Being slow to close doesn't make it a bad decoder.
+        let next = if at == Step::Close { "mock-hw" } else { "mock-cpu" };
+        for _ in 0..2 {
+            decoded.recv_timeout(SECS_5).unwrap_or_else(|_| panic!("{at:?}: didn't recover"));
+            shown += 1;
+        }
+        let st = rx.stats();
+        assert_eq!(st.decoder_stalls, 1, "{at:?}");
+        assert_eq!(st.decoder_name.as_deref(), Some(next), "{at:?}");
+        assert!(st.queue_dropped_frames < 32, "{at:?}");
+
+        // The driver returns after all: the old thread must end without a trace.
+        trap.release();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(decoded.try_recv().is_err() && need_keyframe.try_recv().is_err(), "{at:?}");
+        assert_eq!(rx.stats().decoded_frames, shown, "{at:?}");
+        let held = held.clone();
+        drop(stuck);
+        assert!(held.upgrade().is_none());
+    }
+}
+
+#[test]
+fn hung_hardware_is_avoided_until_it_returns() {
+    let stuck = stuck_receiver(Step::Input, false);
+    let hang = || {
+        stuck.trap.set();
+        let mut id = 1;
+        stuck.push_until_replaced(&mut id);
+    };
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
+    hang();
+    for _ in 0..2 {
+        assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"), "still stuck");
+    }
+    // It was only slow: later shares use it again.
+    let wait_returned = || {
+        stuck.trap.release();
+        std::thread::sleep(Duration::from_millis(100));
+        stuck.rx.push(dummy_frame(1, false));
+        stuck.decoded.recv_timeout(SECS_5).unwrap();
+    };
+    wait_returned();
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
+    // But not if it happens again.
+    hang();
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
+    wait_returned();
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
+    assert_eq!(stuck.rx.stats().decoder_stalls, 2);
+}
+
+#[test]
+fn hardware_that_hangs_on_every_close_is_avoided() {
+    let stuck = stuck_receiver(Step::Close, false);
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
+    let mut id = 1;
+    for next in ["mock-hw", "mock-cpu"] {
+        stuck.rx.reset(); // closes the hardware decoder
+        stuck.push_until_replaced(&mut id);
+        stuck.rx.push(dummy_frame(id, true));
+        stuck.decoded.recv_timeout(SECS_5).unwrap();
+        assert_eq!(stuck.rx.stats().decoder_name.as_deref(), Some(next));
+    }
+    stuck.trap.release();
+}
+
+#[test]
+fn new_share_recovers_a_receiver_stuck_in_the_old_one() {
+    let StuckReceiver { rx, decoded, need_keyframe, trap, .. } = stuck_receiver(Step::Input, false);
+    rx.push(dummy_frame(0, true));
+    decoded.recv_timeout(SECS_5).unwrap();
+    for id in 1..100 {
+        rx.push(dummy_frame(id, false)); // the queue fills up
+    }
+    trap.wait_caught();
+    rx.reset();
+    std::thread::sleep(MOCK_STEP_LIMIT);
+    // The new share's first frames already go to the new decoder.
+    rx.push(dummy_frame(0, true));
+    rx.push(dummy_frame(1, false));
+    for _ in 0..2 {
+        decoded.recv_timeout(SECS_5).expect("new share");
+    }
+    need_keyframe.recv_timeout(SECS_5).unwrap();
+    assert_eq!(rx.stats().decoded_frames, 3);
+    trap.release();
+}
+
+#[test]
+fn receiver_drops_promptly_while_the_decoder_is_stuck() {
+    let StuckReceiver { rx, decoded, trap, held, .. } = stuck_receiver(Step::Input, false);
+    rx.push(dummy_frame(0, true));
+    decoded.recv_timeout(SECS_5).unwrap();
+    rx.push(dummy_frame(1, false));
+    trap.wait_caught();
+    let start = Instant::now();
+    drop(rx);
+    assert!(start.elapsed() < Duration::from_secs(2), "hung for {:?}", start.elapsed());
+    assert!(held.upgrade().is_none(), "the stuck thread must not keep the call alive");
+    trap.release();
+}
+
+#[test]
+fn stopping_while_frames_are_queued_is_quick() {
+    let (dtx, drx) = mpsc::channel();
+    let rx = ReceiverInner::start_with_factory(
+        Box::new(|_, _| Ok(Box::new(RejectEmpty))),
+        Box::new(move |_| {
+            let _ = dtx.send(());
+            std::thread::sleep(Duration::from_millis(100)); // a slow viewer
+        }),
+        Box::new(|| {}),
+    );
+    for id in 0..20 {
+        rx.push(dummy_frame(id, id == 0));
+    }
+    drx.recv_timeout(SECS_5).unwrap();
+    drop(rx);
+    assert!(drx.iter().count() <= 2, "the queue was decoded for nobody");
+}
+
+#[test]
+fn receiver_gives_up_on_decoders_that_keep_getting_stuck() {
+    let StuckReceiver { rx, decoded, trap, .. } = stuck_receiver(Step::Input, true);
+    let start = Instant::now();
+    let mut id = 0;
+    // Every decoder manages one keyframe.
+    while rx.stats().decoder_stalls < MAX_STUCK_THREADS as u64 {
+        assert!(start.elapsed() < 4 * SECS_5);
+        rx.push(dummy_frame(id, true));
+        id += 1;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let before = rx.stats();
+    for _ in 0..40 {
+        rx.push(dummy_frame(id, true));
+        id += 1;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let after = rx.stats();
+    assert_eq!(after.decoder_stalls, MAX_STUCK_THREADS as u64);
+    assert_eq!(after.queue_dropped_frames, before.queue_dropped_frames + 40);
+
+    // Once the stuck ones return, so does the video.
+    trap.release();
+    while decoded.try_recv().is_ok() {}
+    let start = Instant::now();
+    while decoded.try_recv().is_err() {
+        assert!(start.elapsed() < SECS_5, "no video");
+        rx.push(dummy_frame(id, true));
+        id += 1;
+        std::thread::sleep(Duration::from_millis(16));
+    }
 }
 
 fn start_pipeline(fps: u32) -> (Pipeline, mpsc::Receiver<EncodedFrame>) {

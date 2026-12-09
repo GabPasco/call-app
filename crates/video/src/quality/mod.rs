@@ -131,6 +131,8 @@ pub(crate) fn variant(base: SimConfig, spec: &str) -> SimConfig {
             c.probe_rtt = true;
         } else if let Some(ms) = num("ack") {
             c.ack_delay_ms = ms as u32;
+        } else if let Some(permille) = num("loss") {
+            c.loss_permille = permille as u32;
         } else if m == "fifo" {
             c.fifo_frames = true;
         } else if m == "rr" {
@@ -284,6 +286,8 @@ mod tests {
     fn video_keeps_moving_under_the_cap() {
         // Before: keyframes took ~0.5 s, deltas overtook them, the viewer asked for a new
         // keyframe that reset the one on its way: ~5% of frames shown, ~0.3 s behind.
+        // (The receiver now keeps those deltas, so the old sender does better today, but
+        // still pays in keyframes and picture quality.)
         let r = quick(SceneKind::Video, 30);
         assert!(r.shown_ratio > 0.75, "{r:?}");
         assert_eq!(r.keyframe_requests, 0, "{r:?}");
@@ -291,7 +295,8 @@ mod tests {
         assert!(r.psnr > 38.0, "{r:?}");
         assert!(r.latency_p95 < 250.0, "{r:?}");
         let legacy = run_software(&SimConfig::capped(SceneKind::Video, W, H, 30).legacy(), "legacy");
-        assert!(legacy.shown_ratio < 0.3 && legacy.keyframe_requests > 3, "{legacy:?}");
+        assert!(legacy.keyframe_requests >= 3 && legacy.link_drops > 10, "{legacy:?}");
+        assert!(legacy.shown_ratio < r.shown_ratio - 0.05 && legacy.psnr < r.psnr - 3.0, "{legacy:?} vs {r:?}");
     }
 
     #[test]
@@ -300,6 +305,20 @@ mod tests {
         assert!(r.shown_ratio > 0.75, "{r:?}");
         assert_eq!(r.keyframe_requests, 0, "{r:?}");
         assert!(r.psnr > 37.0, "{r:?}");
+    }
+
+    #[test]
+    fn packet_loss_costs_neither_frames_nor_keyframes() {
+        // A lost packet holds its frame up for a round trip while the link keeps
+        // delivering the ones behind it: 5 or more at 60 fps. Before, the receiver gave
+        // up at 3 and threw them away, then did the same to the deltas overtaking the
+        // keyframe it had asked for: 67% of frames shown, 4 requests.
+        let clean = SimConfig { rtt_ms: 90, ..SimConfig::capped(SceneKind::Video, W, H, 60) };
+        let lossy = SimConfig { loss_permille: 10, ..clean.clone() };
+        let (clean, lossy) = (run_software(&clean, "rtt90"), run_software(&lossy, "rtt90+loss10"));
+        assert_eq!((lossy.keyframes, lossy.keyframe_requests), (1, 0), "{lossy:?}");
+        assert!(lossy.shown_ratio > clean.shown_ratio - 0.03, "{lossy:?} vs {clean:?}");
+        assert!(lossy.psnr > clean.psnr - 0.5, "{lossy:?} vs {clean:?}");
     }
 
     #[test]
