@@ -314,6 +314,12 @@ impl Node {
     }
 }
 
+/// The public id that a ticket or bare id (as accepted by [`Node::dial`]) leads to,
+/// without connecting. Errors if `target` is neither.
+pub fn target_id(target: &str) -> Result<String> {
+    Ok(parse_target(target)?.id.to_string())
+}
+
 fn make_key(bytes: Option<[u8; 32]>) -> SecretKey {
     match bytes {
         Some(b) => SecretKey::from_bytes(&b),
@@ -627,6 +633,16 @@ mod tests {
             codec: Default::default(),
             data: vec![id as u8; len],
         }
+    }
+
+    #[test]
+    fn target_id_reads_tickets_and_bare_ids() {
+        let id = make_key(Some([7; 32])).public();
+        let ticket = EndpointTicket::new(EndpointAddr::from(id)).to_string();
+        assert_eq!(target_id(&ticket).unwrap(), id.to_string());
+        assert_eq!(target_id(&format!(" {id}
+")).unwrap(), id.to_string());
+        assert!(target_id("not a ticket").is_err());
     }
 
     /// A call that tries to send ~25 Mbps of video plus voice is held to the cap.

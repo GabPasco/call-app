@@ -204,6 +204,9 @@ impl GpuShare {
     pub(crate) fn request_keyframe(&self) {
         self.pipeline.request_keyframe();
     }
+    pub(crate) fn force_keyframe(&self) {
+        self.pipeline.force_keyframe();
+    }
     pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
         self.pipeline.set_bitrate_kbps(kbps);
     }

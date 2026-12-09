@@ -70,6 +70,8 @@ pub(crate) struct Shared<F> {
     wake: Condvar,
     stop: AtomicBool,
     keyframe_requested: AtomicBool,
+    /// Like `keyframe_requested`, but served even while the last keyframe is in flight.
+    keyframe_forced: AtomicBool,
     bitrate_kbps: AtomicU32,
     fps: AtomicU32,
     max_fps: u32,
@@ -272,6 +274,7 @@ impl<F: Captured> Pipeline<F> {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             keyframe_requested: AtomicBool::new(false),
+            keyframe_forced: AtomicBool::new(false),
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps.max(1)),
             fps: AtomicU32::new(cfg.fps.clamp(1, max_fps)),
             max_fps,
@@ -300,6 +303,11 @@ impl<F> Pipeline<F> {
 
     pub(crate) fn request_keyframe(&self) {
         self.shared.keyframe_requested.store(true, Ordering::Release);
+        self.shared.notify();
+    }
+
+    pub(crate) fn force_keyframe(&self) {
+        self.shared.keyframe_forced.store(true, Ordering::Release);
         self.shared.notify();
     }
 
@@ -572,6 +580,7 @@ impl<B: Backend> Worker<B> {
                 shared.keyframe_requested.store(false, Ordering::Release);
                 keyframe = false;
             }
+            keyframe |= shared.keyframe_forced.load(Ordering::Acquire);
             let Some(wait_until) =
                 self.pacing.due(now, fps, kbps, slot.latest.is_some(), self.have_picture, keyframe)
             else {
@@ -581,8 +590,9 @@ impl<B: Backend> Worker<B> {
             };
             if now >= wait_until {
                 if self.backend.ready() {
+                    let forced = shared.keyframe_forced.swap(false, Ordering::AcqRel);
                     let consume_keyframe =
-                        if useful { shared.keyframe_requested.swap(false, Ordering::AcqRel) } else { false };
+                        (useful && shared.keyframe_requested.swap(false, Ordering::AcqRel)) || forced;
                     return Some((slot.latest.take().map_or(Job::Repeat, Job::New), consume_keyframe));
                 }
                 // The encoder is busy; it wakes us when it wants input. The timeout

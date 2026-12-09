@@ -307,6 +307,17 @@ impl ScreenSharer {
         }
     }
 
+    /// Make the next encoded frame an IDR keyframe even if the last one is still on its
+    /// way. For a viewer that just started watching: it was never sent that keyframe, so
+    /// the reasoning behind [`request_keyframe`](Self::request_keyframe) doesn't apply.
+    pub fn force_keyframe(&self) {
+        match &self.inner {
+            #[cfg(windows)]
+            Sharing::Gpu(g) => g.force_keyframe(),
+            Sharing::Cpu { pipeline, .. } => pipeline.force_keyframe(),
+        }
+    }
+
     pub fn set_bitrate_kbps(&self, kbps: u32) {
         match &self.inner {
             #[cfg(windows)]

@@ -826,6 +826,28 @@ fn pipeline_ids_keyframes_scaling() {
     assert_eq!(stats.captured_frames, 6);
 }
 
+/// A viewer who joins right after a keyframe went out never got it: unlike a plain
+/// request, a forced one is served at once.
+#[test]
+fn forced_keyframe_is_served_while_the_last_one_is_in_flight() {
+    let (mut p, rx) = start_pipeline(30);
+    p.sink().push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().keyframe);
+    p.force_keyframe();
+    // Refinement repeats already under way may come first, but only a few.
+    let wait = KEYFRAME_REQUEST_SLACK / 2;
+    let start = std::time::Instant::now();
+    while !rx.recv_timeout(Duration::from_secs(5)).unwrap().keyframe {
+        assert!(start.elapsed() < wait * 8, "no keyframe after {:?}", start.elapsed());
+    }
+    // Served once: what follows are deltas again.
+    for _ in 0..5 {
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().keyframe);
+    }
+    p.stop();
+    assert_eq!(p.stats().keyframes, 2);
+}
+
 #[test]
 fn pipeline_repeats_static_frame_and_paces_fps() {
     let (mut p, rx) = start_pipeline(10);
