@@ -1,6 +1,7 @@
 //! Wire protocol for call-app.
 //!
-//! One QUIC connection per call carries three kinds of traffic:
+//! One QUIC connection per pair of people in a call carries three kinds of traffic (a
+//! group call is a full mesh: everyone has one connection to everyone else):
 //! * **Control**: one bidirectional stream of length-prefixed postcard [`Control`] messages.
 //! * **Audio**: unreliable QUIC datagrams, one [`AudioPacket`] (one Opus frame) each.
 //!   The first byte tells the [`AudioStream`]: the microphone, or the audio of a screen share.
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// ALPN identifying this protocol on the iroh endpoint.
 pub const ALPN: &[u8] = b"call-app/1";
 /// Bumped on any incompatible wire change. Sent in [`Control::Hello`].
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// All audio runs at 48 kHz: voice is mono, shared audio is stereo.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -28,12 +29,46 @@ pub const MAX_CONTROL_LEN: usize = 64 * 1024;
 /// Largest encoded video frame accepted (a 4K keyframe fits comfortably).
 pub const MAX_VIDEO_FRAME_LEN: usize = 16 * 1024 * 1024;
 
+/// Identifies one call ("room"). Random, made by whoever answers the first call; knowing
+/// it is what lets a peer join the mesh without being asked for again.
+pub type RoomId = [u8; 16];
+
+/// Most people in one call, ourselves included.
+pub const MAX_ROOM_SIZE: usize = 8;
+/// Most members a [`Control::Roster`] may list; receivers ignore the rest.
+pub const MAX_ROSTER_MEMBERS: usize = MAX_ROOM_SIZE;
+
+/// One person in a call, as listed in a [`Control::Roster`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMember {
+    /// The peer's endpoint id.
+    pub id: String,
+    /// A ticket to reach them with, when the sender knows one.
+    pub ticket: Option<String>,
+    pub display_name: String,
+}
+
 /// Messages on the control stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Control {
     /// First message from each side. The caller sends it right after connecting;
     /// the callee replies with its own `Hello` to accept, or [`Control::Decline`].
-    Hello { version: u16, display_name: String },
+    /// `version` and `display_name` stay first, so every version can read them and
+    /// decline an incompatible peer politely.
+    Hello {
+        version: u16,
+        display_name: String,
+        /// The call the sender is in. `None` when calling from outside any call; the
+        /// callee's reply then names the room both are in from now on.
+        room_id: Option<RoomId>,
+        /// The sender's own ticket, so others in the room can be told how to reach it.
+        ticket: Option<String>,
+        /// The sender was already in this room and is restoring a dropped connection.
+        rejoin: bool,
+        /// Names of the other people already in the sender's room, to show on the
+        /// incoming-call screen.
+        room_peers: Vec<String>,
+    },
     /// The callee rejected the call (or the version is incompatible).
     Decline { reason: String },
     /// The sender started sharing its screen at this encoded resolution. With `audio`,
@@ -52,6 +87,18 @@ pub enum Control {
     /// The video codecs the sender of this message can decode, best first. Sent by both
     /// sides once the call is established; until it arrives, assume only H.264.
     VideoDecoders(Vec<VideoCodec>),
+    /// Everyone the sender has in the room, itself included. The receiver connects to
+    /// whoever it doesn't know yet.
+    Roster { room_id: RoomId, members: Vec<PeerMember> },
+    /// Whether the sender of this message wants the receiver's screen share. Video and
+    /// shared audio go only to peers that asked for them.
+    WatchShare(bool),
+}
+
+/// [`Control::Hello`] as sent before protocol 4, which had only these fields.
+#[derive(Deserialize)]
+enum LegacyControl {
+    Hello { version: u16, display_name: String },
 }
 
 /// A video compression format. Every receiver can decode H.264.
@@ -100,6 +147,16 @@ impl VideoCodec {
             .find(|c| ours.contains(c) && theirs.contains(c))
             .unwrap_or(VideoCodec::H264)
     }
+
+    /// The best codec in `PREFERENCE` order that `ours` (encoders) and every one of
+    /// `peers` (their decoders) have. H.264 when there is nothing better; with no peers,
+    /// our best encoder.
+    pub fn best_common_all(ours: &[VideoCodec], peers: &[&[VideoCodec]]) -> VideoCodec {
+        Self::PREFERENCE
+            .into_iter()
+            .find(|c| ours.contains(c) && peers.iter().all(|p| p.contains(c)))
+            .unwrap_or(VideoCodec::H264)
+    }
 }
 
 impl Control {
@@ -119,9 +176,30 @@ impl Control {
         Ok(len)
     }
 
-    /// Deserialize a message body (without the length prefix).
+    /// Deserialize a message body (without the length prefix). The shorter `Hello` of
+    /// older versions is understood too, so they can be told they are incompatible.
     pub fn decode(body: &[u8]) -> Result<Self> {
-        postcard::from_bytes(body).context("invalid control message")
+        match postcard::from_bytes(body) {
+            Ok(msg) => Ok(msg),
+            Err(e) => match postcard::from_bytes(body) {
+                Ok(LegacyControl::Hello { version, display_name }) if version < PROTOCOL_VERSION => {
+                    Ok(Control::hello(version, display_name))
+                }
+                _ => Err(e).context("invalid control message"),
+            },
+        }
+    }
+
+    /// A `Hello` from outside any room.
+    pub fn hello(version: u16, display_name: String) -> Self {
+        Control::Hello {
+            version,
+            display_name,
+            room_id: None,
+            ticket: None,
+            rejoin: false,
+            room_peers: Vec::new(),
+        }
     }
 }
 
@@ -254,7 +332,15 @@ mod tests {
     #[test]
     fn control_roundtrip() {
         let msgs = [
-            Control::Hello { version: PROTOCOL_VERSION, display_name: "Gabriel".into() },
+            Control::hello(PROTOCOL_VERSION, "Gabriel".into()),
+            Control::Hello {
+                version: PROTOCOL_VERSION,
+                display_name: "Gabriel".into(),
+                room_id: Some([7; 16]),
+                ticket: Some("endpointabc".into()),
+                rejoin: true,
+                room_peers: vec!["Bob".into(), "Carol".into()],
+            },
             Control::Decline { reason: "busy".into() },
             Control::ScreenShareStarted { width: 1920, height: 1080, fps: 30, audio: true },
             Control::ScreenShareStopped,
@@ -264,6 +350,16 @@ mod tests {
             Control::Pong(42),
             Control::Bye,
             Control::VideoDecoders(vec![VideoCodec::Av1, VideoCodec::H264]),
+            Control::Roster {
+                room_id: [0xab; 16],
+                members: vec![
+                    PeerMember { id: "id1".into(), ticket: None, display_name: "Bob".into() },
+                    PeerMember { id: "id2".into(), ticket: Some("t2".into()), display_name: "Zoë".into() },
+                ],
+            },
+            Control::Roster { room_id: [0; 16], members: vec![] },
+            Control::WatchShare(true),
+            Control::WatchShare(false),
         ];
         for m in msgs {
             let enc = m.encode();
@@ -276,6 +372,67 @@ mod tests {
     #[test]
     fn control_rejects_oversized() {
         assert!(Control::decode_len((MAX_CONTROL_LEN as u32 + 1).to_be_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_full_roster_fits_in_one_control_message() {
+        let member = PeerMember {
+            id: "f".repeat(64),
+            ticket: Some("t".repeat(2048)),
+            display_name: "\u{1F600}".repeat(64),
+        };
+        let msg = Control::Roster { room_id: [1; 16], members: vec![member; MAX_ROSTER_MEMBERS] };
+        let enc = msg.encode();
+        assert!(Control::decode_len(enc[..4].try_into().unwrap()).is_ok());
+        assert_eq!(Control::decode(&enc[4..]).unwrap(), msg);
+    }
+
+    #[test]
+    fn hello_is_readable_across_versions() {
+        /// The whole control enum a protocol 3 peer knows starts like this.
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        enum V3 {
+            Hello { version: u16, display_name: String },
+            Decline { reason: String },
+        }
+        // Their `Hello` reads as one from outside any room, with their version.
+        let old = postcard::to_stdvec(&V3::Hello { version: 3, display_name: "Old".into() }).unwrap();
+        assert_eq!(Control::decode(&old).unwrap(), Control::hello(3, "Old".into()));
+        // They can read ours (the added fields trail) and our `Decline`.
+        let ours = Control::Hello {
+            version: PROTOCOL_VERSION,
+            display_name: "New".into(),
+            room_id: Some([9; 16]),
+            ticket: Some("t".into()),
+            rejoin: false,
+            room_peers: vec!["Bob".into()],
+        };
+        assert_eq!(
+            postcard::from_bytes::<V3>(&ours.encode()[4..]).unwrap(),
+            V3::Hello { version: PROTOCOL_VERSION, display_name: "New".into() }
+        );
+        let no = Control::Decline { reason: "update".into() };
+        assert_eq!(
+            postcard::from_bytes::<V3>(&no.encode()[4..]).unwrap(),
+            V3::Decline { reason: "update".into() }
+        );
+        // A cut-off `Hello` claiming the current version is not an old one: it's garbage.
+        let cut = postcard::to_stdvec(&V3::Hello { version: PROTOCOL_VERSION, display_name: "X".into() }).unwrap();
+        assert!(Control::decode(&cut).is_err());
+    }
+
+    #[test]
+    fn control_rejects_garbage() {
+        assert!(Control::decode(&[]).is_err());
+        assert!(Control::decode(&[0xff, 0xff]).is_err());
+        let roster = Control::Roster {
+            room_id: [1; 16],
+            members: vec![PeerMember { id: "a".into(), ticket: None, display_name: "A".into() }],
+        }
+        .encode();
+        for cut in 5..roster.len() {
+            assert!(Control::decode(&roster[4..cut]).is_err(), "cut at {cut}");
+        }
     }
 
     #[test]
@@ -319,6 +476,28 @@ mod tests {
         assert_eq!(VideoCodec::best_common(&[H264, Av1], &[Av1, H264]), Av1);
         assert_eq!(VideoCodec::best_common(&[H264], &[Av1]), H264);
         assert_eq!(VideoCodec::best_common(&[], &[]), H264);
+    }
+
+    #[test]
+    fn codec_choice_for_a_group() {
+        use VideoCodec::*;
+        let all = |ours: &[VideoCodec], peers: &[&[VideoCodec]]| VideoCodec::best_common_all(ours, peers);
+        // Everyone can decode it, in preference order whatever the lists' order.
+        assert_eq!(all(&[H264, Hevc, Av1], &[&[H264, Av1, Hevc], &[Av1, H264]]), Av1);
+        assert_eq!(all(&[H264, Hevc, Av1], &[&[Av1, Hevc, H264], &[Hevc, H264]]), Hevc);
+        // One H.264-only viewer brings the share down to H.264.
+        assert_eq!(all(&[H264, Hevc, Av1], &[&[Av1, Hevc, H264], &[H264]]), H264);
+        assert_eq!(all(&[H264, Hevc, Av1], &[&[Av1], &[Hevc]]), H264);
+        // Our own encoders limit it too.
+        assert_eq!(all(&[H264, Hevc], &[&[Av1, Hevc, H264]]), Hevc);
+        // Alone, the best we can encode; nothing known still means H.264.
+        assert_eq!(all(&[H264, Hevc], &[]), Hevc);
+        assert_eq!(all(&[], &[]), H264);
+        assert_eq!(all(&[Av1, H264], &[&[]]), H264);
+        // Matches the two-person choice.
+        for peer in [&[H264][..], &[Hevc, H264], &[Av1, H264]] {
+            assert_eq!(all(&[Av1, Hevc, H264], &[peer]), VideoCodec::best_common(&[Av1, Hevc, H264], peer));
+        }
     }
 
     #[test]

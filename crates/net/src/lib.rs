@@ -29,6 +29,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use tasks::WriterCmd;
@@ -39,6 +40,8 @@ pub const CONTROL_PREAMBLE: &[u8; 4] = b"CALL";
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an accepted connection may take to open the control stream and send the preamble.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Incoming connections that may be in their handshake at once; more wait their turn.
+const MAX_PENDING_HANDSHAKES: usize = 32;
 /// Upper bound for [`Node::ticket`] waiting on address discovery.
 pub const TICKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard ceiling on what one call sends, in kbps of QUIC packets (voice, shared audio,
@@ -156,6 +159,9 @@ pub struct Node {
     endpoint: Endpoint,
     /// Whether relays are configured (so `ticket` should wait to be online).
     relays: bool,
+    /// Incoming connections still in their handshake. They run side by side, so a peer
+    /// that stalls can't hold up the others joining a group call at the same moment.
+    handshakes: Arc<tokio::sync::Mutex<JoinSet<Result<Call>>>>,
 }
 
 impl Node {
@@ -170,7 +176,7 @@ impl Node {
             .await
             .context("binding iroh endpoint")?;
         info!(id = %endpoint.id(), "node bound");
-        Ok(Node { endpoint, relays: true })
+        Ok(Node::from_endpoint(endpoint, true))
     }
 
     /// Like [`Node::bind`] but fully offline: no relays, no address lookup, bound to
@@ -201,13 +207,13 @@ impl Node {
             .await
             .context("binding local iroh endpoint")?;
         debug!(id = %endpoint.id(), "local node bound");
-        Ok(Node { endpoint, relays: false })
+        Ok(Node::from_endpoint(endpoint, false))
     }
 
     /// Wrap an endpoint configured elsewhere (advanced use and tests). It must accept
     /// [`call_proto::ALPN`]. `has_relays` makes [`Node::ticket`] wait for a relay connection.
     pub fn from_endpoint(endpoint: Endpoint, has_relays: bool) -> Node {
-        Node { endpoint, relays: has_relays }
+        Node { endpoint, relays: has_relays, handshakes: Arc::default() }
     }
 
     /// The 32-byte secret key, so the app can save it and keep the same identity.
@@ -256,13 +262,18 @@ impl Node {
     /// Incoming connections that fail the handshake or don't send the control
     /// preamble within [`PREAMBLE_TIMEOUT`] are logged and skipped.
     pub async fn accept(&self) -> Result<Option<Call>> {
+        let mut handshakes = self.handshakes.lock().await;
         loop {
-            let Some(incoming) = self.endpoint.accept().await else {
-                return Ok(None);
-            };
-            match accept_incoming(incoming).await {
-                Ok(call) => return Ok(Some(call)),
-                Err(e) => warn!("rejected incoming connection: {e:#}"),
+            tokio::select! {
+                Some(done) = handshakes.join_next() => match done {
+                    Ok(Ok(call)) => return Ok(Some(call)),
+                    Ok(Err(e)) => warn!("rejected incoming connection: {e:#}"),
+                    Err(e) => warn!("incoming handshake failed: {e}"),
+                },
+                incoming = self.endpoint.accept(), if handshakes.len() < MAX_PENDING_HANDSHAKES => {
+                    let Some(incoming) = incoming else { return Ok(None) };
+                    handshakes.spawn(accept_incoming(incoming));
+                }
             }
         }
     }
@@ -323,10 +334,10 @@ fn parse_target(target: &str) -> Result<EndpointAddr> {
 }
 
 async fn accept_incoming(incoming: iroh::endpoint::Incoming) -> Result<Call> {
-    let conn = incoming
-        .accept()
-        .context("accepting connection")?
+    let connecting = incoming.accept().context("accepting connection")?;
+    let conn = tokio::time::timeout(PREAMBLE_TIMEOUT, connecting)
         .await
+        .map_err(|_| anyhow!("handshake timed out"))?
         .context("handshake failed")?;
     let remote = conn.remote_id();
     let fut = async {
