@@ -20,10 +20,10 @@ Treat the rules below as hard engineering constraints.
 2. **Fixed internal format:**
    - Resample all devices to **48 kHz** on `audio-worker` via `rubato` (avoids 44.1 vs 48 kHz distortion).
    - 20 ms frames (`960` samples). Voice = mono 32 kbps Opus; Shared audio = stereo 96 kbps Opus music mode.
-3. **Bounded queues & latency drain:**
-   - Capture backlog capped (`MAX_CAPTURE_BACKLOG = 10` frames); excess captured audio is dropped instead of adding permanent delay.
-   - Incoming packet queue bounded (`INCOMING_QUEUE = 256`).
-   - Adaptive jitter buffer targets `40–200 ms` (starts at `60 ms`): drains mild excess (`> target + 40 ms`) via gentle time-compression (`COMPRESSED_FRAME = 95%` length), and hard-skips frames on severe bursts (`> target + 200 ms`, capped at `100` packets / 2 s).
+3. **Bounded queues, multi-peer mixing & latency drain:**
+   - Capture backlog capped (`MAX_CAPTURE_BACKLOG = 10` frames); excess captured audio is dropped instead of adding permanent delay. The microphone is encoded once and broadcast to connected peers via an `Arc<Vec<Call>>` snapshot (lock dropped before sending).
+   - Incoming packet queue bounded (`INCOMING_QUEUE = 512`, over a second even with a full 8-person room).
+   - Each remote peer has its own independent Opus decoder, adaptive jitter buffer (`40–200 ms`, starting at `60 ms`, draining mild excess via `95%` time-compression and hard-skipping severe bursts), per-peer gain (`0–200%`), and peak meter in `crates/audio/src/mixer.rs`; peers sending nothing cost zero decode work, and mixed voices + watched share audio pass through a soft limiter rather than hard clipping.
    - Voice enables Opus in-band FEC (recovered from the next packet when present) with PLC fallback; shared audio uses PLC. Never retransmit audio.
 4. **Voice priority:**
    - Audio travels over unreliable QUIC datagrams independent of video streams.
@@ -59,7 +59,7 @@ Critical invariants:
 - **GPU color conversion in UI:** `DecodedFrame` stays tightly packed NV12 (`y` + interleaved `uv`, 1.5 bytes/pixel vs 4 bytes/pixel RGBA). `RemoteVideo` uploads `R8Unorm` + `Rg8Unorm` textures and converts NV12 → RGB in a `wgpu` fragment shader (`crates/app/src/ui/video.rs`). At 1440p120, CPU NV12→RGBA would burn an entire core.
 - **Latest-frame-only slot:** `FrameSlot` holds at most 1 decoded frame so UI rendering always displays the freshest picture.
 - **Idle while in the tray:** With the window hidden (close-to-tray / `--background`), `App::ui` draws nothing, the call view's repaint timers and texture uploads stop, and decoded video doesn't wake the UI; only controller state changes (~1/s in a call) wake it, each running a couple of empty passes throttled to ≥100 ms.
-- **Both sharing at once:** the encode and decode pipelines run side by side (one hardware encoder session and one DXVA decoder per peer; checked with two local instances sharing AV1 on NVENC at once). There is no local self-preview: it would need a second decode or a readback of captured frames, so the "You're sharing" banner stands in for it. While we share a whole monitor and the peer's screen is on display, `ui/self_capture.rs` sets `WDA_EXCLUDEFROMCAPTURE` on our window so it isn't captured (unless the user turned off "Hide call-app from my screen share"): otherwise the peer would get their own screen mirrored back and the encoder would spend the call's bitrate on that moving picture. Per-direction bandwidth: see *Both peers sharing at once* in [PROTOCOL.md](PROTOCOL.md).
+- **Multiple sharers & small-group fan-out:** A room runs at most one hardware encoder (`ScreenSharer`) and one DXVA decoder (`VideoReceiver`) per client regardless of group size. Outgoing video and shared audio are encoded once and sent **only** to peers that sent `WatchShare(true)` (moving `EncodedFrame` without cloning when there is a single watcher; forcing an immediate keyframe via `force_keyframe()` when a new watcher joins). Incoming frames from non-watched peers are discarded without decoding, and switching sharers is 1-click. There is no local self-preview: it would need a second decode or a readback of captured frames, so the "You're sharing" banner stands in for it. While we share a whole monitor and a watched remote screen is on display, `ui/self_capture.rs` sets `WDA_EXCLUDEFROMCAPTURE` on our window so it isn't captured (unless the user turned off "Hide call-app from my screen share"). Per-connection bandwidth: see [PROTOCOL.md](PROTOCOL.md).
 
 ## 4. Network & Build Performance Rules
 
