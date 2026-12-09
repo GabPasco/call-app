@@ -255,6 +255,8 @@ pub struct VideoTxSample {
     pub keyframes: u64,
     pub capturing: bool,
     pub net_dropped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchers: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_audio_tx: Option<ShareAudioTxSample>,
 }
@@ -279,8 +281,23 @@ pub struct VideoRxSample {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerNetSample {
+    pub peer_id: String,
+    pub path: String,
+    pub rtt_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ping_ms: Option<u32>,
+    pub loss_pct: f32,
+    pub sent_kbps: u32,
+    pub recv_kbps: u32,
+    pub watching_our_share: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSample {
     pub net: NetSample,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerNetSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +340,8 @@ pub struct CallStartInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_id: Option<String>,
     pub peer_id: String,
@@ -379,7 +398,25 @@ pub enum LogEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         share_volume: Option<f32>,
     },
+    PeerJoined {
+        peer_id: String,
+        peer_name: String,
+        how: String,
+    },
+    PeerLeft {
+        peer_id: String,
+        peer_name: String,
+        reason: String,
+    },
+    WatchedShareChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_name: Option<String>,
+    },
     PeerDecoders {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
         codecs: Vec<String>,
     },
     ShareStart {
@@ -422,16 +459,25 @@ pub enum LogEvent {
         dropped_frames_delta: u64,
     },
     RemoteShareStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
         width: u32,
         height: u32,
         fps: u32,
         audio: bool,
     },
-    RemoteShareStop,
+    RemoteShareStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
+    },
     KeyframeRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
         direction: String,
     },
     Reconnect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
         phase: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -866,11 +912,10 @@ impl SummaryBuilder {
     }
 
     fn build(&self) -> CallSummary {
-        let avg_rtt_ms = if self.rtt_samples > 0 {
-            (self.rtt_sum / self.rtt_samples).min(u64::from(u32::MAX)) as u32
-        } else {
-            0
-        };
+        let avg_rtt_ms = self
+            .rtt_sum
+            .checked_div(self.rtt_samples)
+            .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
         CallSummary {
             avg_rtt_ms,
             max_rtt_ms: self.max_rtt_ms,
@@ -1324,6 +1369,15 @@ pub fn round3(v: f32) -> f32 {
     }
 }
 
+/// Format a 16-byte [`call_proto::RoomId`] as lowercase hex.
+pub fn format_room_id(id: &call_proto::RoomId) -> String {
+    let mut s = String::with_capacity(id.len() * 2);
+    for b in id {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 /// Format a `SystemTime` as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
 pub fn format_utc_iso(t: SystemTime) -> String {
     let (y, m, d, hh, mm, ss, ms) = split_utc(t);
@@ -1383,6 +1437,7 @@ mod tests {
             arch: "x86_64".into(),
             profile: Some("test".into()),
             role: "caller".into(),
+            room_id: Some("0102030405060708090a0b0c0d0e0f10".into()),
             local_id: Some("local123".into()),
             peer_id: "peer456".into(),
             peer_name: "Bob".into(),
@@ -1428,6 +1483,7 @@ mod tests {
                 video_rx_reset: 0,
                 video_rx_dropped: 0,
             },
+            peers: Vec::new(),
             audio: Some(AudioSample {
                 input_level: 0.25,
                 output_level: 0.1,
@@ -1468,6 +1524,7 @@ mod tests {
                 keyframes: 1,
                 capturing: true,
                 net_dropped: 1,
+                watchers: Some(1),
                 share_audio_tx: None,
             }),
             video_rx: None,
@@ -1500,6 +1557,7 @@ mod tests {
 
         session.record(LogEvent::Sample(Box::new(dummy_sample(20, 2, 1, 60))));
         session.record(LogEvent::Reconnect {
+            peer_id: None,
             phase: "started".into(),
             reason: Some("timed out".into()),
             attempt: None,
@@ -1793,6 +1851,7 @@ mod tests {
             LogEvent::Sample(Box::new(s))
         };
         let remote_start = LogEvent::RemoteShareStart {
+            peer_id: Some("peer456".into()),
             width: 1920,
             height: 1080,
             fps: 30,
@@ -1803,7 +1862,7 @@ mod tests {
         b.observe(&sample(None, 100), gens(0));
         b.observe(&sample(Some(50), 130), gens(1));
         // They stop and start again while ours keeps running.
-        b.observe(&LogEvent::RemoteShareStop, gens(0));
+        b.observe(&LogEvent::RemoteShareStop { peer_id: Some("peer456".into()) }, gens(0));
         b.observe(&remote_start, gens(0));
         b.observe(&sample(Some(80), 160), gens(1));
         // We switch sources (a new share generation) while theirs keeps running.
@@ -1874,6 +1933,7 @@ mod tests {
 
         // Controller logs Reconnect("started") BEFORE old video_thread emits its final sample.
         session.record(LogEvent::Reconnect {
+            peer_id: None,
             phase: "started".into(),
             reason: Some("timed out".into()),
             attempt: None,
@@ -1918,6 +1978,7 @@ mod tests {
         // Connection 2 resumes and emits samples, then audio restarts with trailing counters
         // captured via AudioStopped (plus an out-of-order stale gen-2 audio sample afterwards).
         session.record(LogEvent::Reconnect {
+            peer_id: None,
             phase: "resumed".into(),
             reason: None,
             attempt: Some(1),
@@ -2007,6 +2068,81 @@ mod tests {
                 other => panic!("expected CallEnd, got {other:?}"),
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_events_and_peer_samples_roundtrip() {
+        let dir = temp_dir("group-events");
+        let mut session = CallLogSession::start_with_options(
+            &dir,
+            dummy_start(),
+            MAX_LOG_FILES,
+            MAX_TOTAL_BYTES,
+            MAX_FILE_BYTES,
+            false,
+        )
+        .unwrap();
+        let path = session.path().to_path_buf();
+
+        session.record(LogEvent::PeerJoined {
+            peer_id: "carol-id".into(),
+            peer_name: "Carol".into(),
+            how: "mesh".into(),
+        });
+        session.record(LogEvent::WatchedShareChanged {
+            peer_id: Some("carol-id".into()),
+            peer_name: Some("Carol".into()),
+        });
+        let mut s = dummy_sample(30, 0, 0, 30);
+        s.peers = vec![
+            PeerNetSample {
+                peer_id: "bob-id".into(),
+                path: "direct".into(),
+                rtt_ms: 20,
+                ping_ms: Some(21),
+                loss_pct: 0.0,
+                sent_kbps: 500,
+                recv_kbps: 40,
+                watching_our_share: true,
+            },
+            PeerNetSample {
+                peer_id: "carol-id".into(),
+                path: "relay".into(),
+                rtt_ms: 85,
+                ping_ms: Some(90),
+                loss_pct: 1.0,
+                sent_kbps: 40,
+                recv_kbps: 900,
+                watching_our_share: false,
+            },
+        ];
+        session.record(LogEvent::Sample(Box::new(s)));
+        session.record(LogEvent::PeerLeft {
+            peer_id: "carol-id".into(),
+            peer_name: "Carol".into(),
+            reason: "peer hung up".into(),
+        });
+        let rx = session.finish_and_flush("hung up").unwrap();
+        rx.blocking_recv().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: Vec<LogEnvelope> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(matches!(
+            &parsed[0].event,
+            LogEvent::CallStart(start) if start.room_id.as_deref() == Some("0102030405060708090a0b0c0d0e0f10")
+        ));
+        assert!(matches!(&parsed[1].event, LogEvent::PeerJoined { peer_id, .. } if peer_id == "carol-id"));
+        assert!(matches!(
+            &parsed[2].event,
+            LogEvent::WatchedShareChanged { peer_id: Some(id), .. } if id == "carol-id"
+        ));
+        assert!(matches!(&parsed[3].event, LogEvent::Sample(s) if s.peers.len() == 2));
+        assert!(matches!(&parsed[4].event, LogEvent::PeerLeft { peer_id, .. } if peer_id == "carol-id"));
+        assert_eq!(format_room_id(&[0x0a, 0xff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]), "0aff000102030405060708090a0b0c0d");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -63,7 +63,9 @@ pub enum Control {
         room_id: Option<RoomId>,
         /// The sender's own ticket, so others in the room can be told how to reach it.
         ticket: Option<String>,
-        /// The sender was already in this room and is restoring a dropped connection.
+        /// The sender takes the receiver to be in this room already: it is connecting a
+        /// newcomer to the mesh, or restoring a dropped connection. Someone who left the
+        /// room since then declines instead of ringing.
         rejoin: bool,
         /// Names of the other people already in the sender's room, to show on the
         /// incoming-call screen.

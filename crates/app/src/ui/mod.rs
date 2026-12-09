@@ -11,6 +11,7 @@ mod update_view;
 mod video;
 mod widgets;
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -251,6 +252,12 @@ pub struct App {
     picker_draft: PickerDraft,
     /// Filter query inside the source picker modal.
     source_filter: String,
+    /// In-call "+ Add" invite modal.
+    invite_open: bool,
+    invite_input: String,
+    invite_error: Option<String>,
+    /// Last non-zero per-peer volume, for one-click mute/unmute toggles.
+    saved_peer_volumes: HashMap<String, f32>,
     /// Tabbed in-call settings panel (Audio, Screen share, Call).
     call_settings_open: bool,
     call_settings_tab: CallSettingsTab,
@@ -342,6 +349,10 @@ impl App {
             picker_selected: None,
             picker_draft,
             source_filter: String::new(),
+            invite_open: false,
+            invite_input: String::new(),
+            invite_error: None,
+            saved_peer_volumes: HashMap::new(),
             call_settings_open: false,
             call_settings_tab: CallSettingsTab::Audio,
             call_settings_rect: None,
@@ -476,12 +487,20 @@ impl App {
         preselect: Option<call_video::CaptureSource>,
     ) {
         self.call_settings_open = false;
+        self.invite_open = false;
         self.picker_open = true;
         self.picker_selected = preselect;
         self.picker_draft = PickerDraft::from_config(&self.shared.config());
         self.source_filter.clear();
         self.sources.value = None;
         self.refresh_sources(ctx);
+    }
+
+    pub fn open_invite_modal(&mut self) {
+        self.call_settings_open = false;
+        self.picker_open = false;
+        self.invite_open = true;
+        self.invite_error = None;
     }
 
     pub fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
@@ -777,6 +796,7 @@ impl App {
                 self.call_settings_open = !self.call_settings_open;
                 if self.call_settings_open {
                     self.picker_open = false;
+                    self.invite_open = false;
                 }
             }
             if pressed(&keys::SHARE) {
@@ -804,6 +824,7 @@ impl App {
         // Esc leaves full screen (unless a dialog wants Esc to close itself).
         if fullscreen
             && !self.picker_open
+            && !self.invite_open
             && !self.call_settings_open
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -860,16 +881,24 @@ const TRAY_ICON_SIZE: u32 = 32;
 
 /// The window title, also used as the tray tooltip: what's going on, then the app.
 fn status_title(base: &str, state: &UiState) -> String {
-    let peer = state
+    let call_title = state
         .call
         .as_ref()
-        .map(|c| c.peer_name.as_str())
-        .unwrap_or("your friend");
+        .map(crate::call::CallInfo::title)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "your friend".into());
     match &state.phase {
+        Phase::Incoming {
+            peer_name,
+            room_peers,
+            ..
+        } if !room_peers.is_empty() => {
+            format!("{peer_name} is inviting you to a call — {base}")
+        }
         Phase::Incoming { peer_name, .. } => format!("{peer_name} is calling — {base}"),
         Phase::Outgoing { peer_label, .. } => format!("Calling {peer_label}… — {base}"),
-        Phase::InCall => format!("In call with {peer} — {base}"),
-        Phase::Reconnecting { .. } => format!("Reconnecting to {peer}… — {base}"),
+        Phase::InCall => format!("In call with {call_title} — {base}"),
+        Phase::Reconnecting { .. } => format!("Reconnecting to {call_title}… — {base}"),
         _ => base.to_string(),
     }
 }
@@ -973,6 +1002,10 @@ impl eframe::App for App {
         };
         if !in_call {
             self.picker_open = false;
+            self.invite_open = false;
+            self.invite_input.clear();
+            self.invite_error = None;
+            self.saved_peer_volumes.clear();
             self.call_settings_open = false;
             self.contact_name_edit = None;
             self.remote_video.clear();
@@ -1017,14 +1050,16 @@ impl eframe::App for App {
         }
         if let Some(call) = &state.call
             && state.phase.is_in_call()
+            && !call.is_group()
+            && let Some(peer) = call.peers.first()
             && self
                 .last_peer
                 .as_ref()
-                .is_none_or(|p| p.target != call.peer_id || p.label != call.peer_name)
+                .is_none_or(|p| p.target != peer.id || p.label != peer.name)
         {
             self.last_peer = Some(LastPeer {
-                target: call.peer_id.clone(),
-                label: call.peer_name.clone(),
+                target: peer.id.clone(),
+                label: peer.name.clone(),
                 since: Instant::now(),
             });
         }
@@ -1079,8 +1114,13 @@ impl eframe::App for App {
             }
         }
 
-        if let Phase::Incoming { peer_name, peer_id } = &state.phase {
-            self.incoming_modal(&ctx, peer_name, peer_id);
+        if let Phase::Incoming {
+            peer_name,
+            peer_id,
+            room_peers,
+        } = &state.phase
+        {
+            self.incoming_modal(&ctx, peer_name, peer_id, room_peers);
         }
         self.notice_toast(&ctx, &state);
     }

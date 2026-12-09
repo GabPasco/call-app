@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use call_net::PathKind;
+use call_proto::MAX_ROOM_SIZE;
 use call_video::{CaptureSource, SourceKind};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, Rect, RichText,
@@ -11,8 +12,8 @@ use eframe::egui::{
 
 use super::widgets::{Icon, Kind, ROUND_SLOT, RoundBtn};
 use super::{App, CallSettingsTab, keys, shortcut_text, theme, widgets};
-use crate::call::logic::{format_duration, short_id};
-use crate::call::{CallInfo, Command, NoticeKind, Phase, UiState};
+use crate::call::logic::{format_duration, join_names, normalize_target, short_id};
+use crate::call::{CallInfo, Command, NoticeKind, PeerInfo, PeerStatus, Phase, UiState};
 use crate::firewall::{FixOutcome, Status as FwStatus};
 use crate::config::{
     SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_hint,
@@ -218,7 +219,13 @@ impl App {
             });
     }
 
-    pub(super) fn incoming_modal(&mut self, ctx: &egui::Context, peer_name: &str, peer_id: &str) {
+    pub(super) fn incoming_modal(
+        &mut self,
+        ctx: &egui::Context,
+        peer_name: &str,
+        peer_id: &str,
+        room_peers: &[String],
+    ) {
         let still = self.reduce_motion();
         ctx.request_repaint_after(Duration::from_millis(if still { 250 } else { 33 }));
         let since = self.incoming_since.unwrap_or_else(Instant::now);
@@ -258,7 +265,19 @@ impl App {
                             .strong()
                             .color(theme::TEXT),
                     );
-                    ui.label(RichText::new("is calling you").color(theme::TEXT_WEAK));
+                    if room_peers.is_empty() {
+                        ui.label(RichText::new("is calling you").color(theme::TEXT_WEAK));
+                    } else {
+                        ui.label(
+                            RichText::new("is inviting you to a group call")
+                                .color(theme::TEXT_WEAK),
+                        );
+                        ui.label(
+                            RichText::new(format!("With {}", join_names(room_peers, 3)))
+                                .size(theme::SIZE_SMALL)
+                                .color(theme::ACCENT_HI),
+                        );
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let w = 200.0;
@@ -375,7 +394,8 @@ impl App {
                 || (keyboard_last && focused)
                 || egui::Popup::is_any_open(&ctx)
                 || self.call_settings_open
-                || self.picker_open;
+                || self.picker_open
+                || self.invite_open;
             if show {
                 ctx.request_repaint_after(Duration::from_millis(250));
                 let area = egui::Area::new(egui::Id::unique("fs_controls"))
@@ -433,6 +453,10 @@ impl App {
         if self.picker_open {
             self.source_picker(&ctx, &info);
         }
+
+        if self.invite_open {
+            self.invite_modal(&ctx, state, &info);
+        }
     }
 
     /// Full screen hides the header and banners, so the states that need
@@ -444,13 +468,16 @@ impl App {
             }
             _ => None,
         };
+        let single_peer_muted = (!info.is_group())
+            .then(|| info.peers.first().filter(|p| p.muted))
+            .flatten();
         let any = reconnect_left.is_some()
             || info.sharing.is_some()
             || info.share_starting
             || info.audio_error.is_some()
             || info.deafened
             || info.muted
-            || info.peer_muted;
+            || single_peer_muted.is_some();
         if !any {
             return;
         }
@@ -530,12 +557,12 @@ impl App {
                                 )
                                 .on_hover_text(shortcut_text(ctx, &keys::MUTE));
                             }
-                            if info.peer_muted {
+                            if let Some(peer) = single_peer_muted {
                                 widgets::status_line(
                                     ui,
                                     Icon::MicOff,
                                     theme::TEXT_WEAK,
-                                    &format!("{} is muted", info.peer_name),
+                                    &format!("{} is muted", peer.name),
                                 );
                             }
                         });
@@ -544,7 +571,7 @@ impl App {
     }
 
     fn update_remote_texture(&mut self, ctx: &egui::Context, info: &CallInfo) {
-        if info.remote_share.is_none() {
+        if info.watched().is_none() {
             self.remote_video.clear();
             return;
         }
@@ -555,39 +582,56 @@ impl App {
 
     fn call_header(&mut self, ui: &mut egui::Ui, info: &CallInfo, reconnecting: bool) {
         let narrow = ui.available_width() < 720.0;
+        let single_peer = (!info.is_group()).then(|| info.peers.first()).flatten();
         let status = |ui: &mut egui::Ui| {
             connection_pill(ui, info, reconnecting);
+            if info.is_group() {
+                widgets::pill(
+                    ui,
+                    theme::ACCENT_HI,
+                    &format!("{} / {MAX_ROOM_SIZE}", info.size()),
+                )
+                .on_hover_text(format!(
+                    "{} people in this call (up to {MAX_ROOM_SIZE})",
+                    info.size()
+                ));
+            }
             if info.deafened {
                 widgets::icon_pill(ui, Icon::HeadphonesOff, theme::RED_TEXT, "Deafened");
             }
-            if info.peer_muted {
+            if let Some(peer) = single_peer
+                && peer.muted
+            {
                 widgets::icon_pill(ui, Icon::MicOff, theme::RED_TEXT, "Muted");
             }
         };
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-            widgets::paint_avatar(
-                ui.painter(),
-                rect.center(),
-                40.0,
-                &info.peer_name,
-                &info.peer_id,
-                info.output_level.sqrt(),
-            );
+            if let Some(peer) = single_peer {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                widgets::paint_avatar(
+                    ui.painter(),
+                    rect.center(),
+                    40.0,
+                    &peer.name,
+                    &peer.id,
+                    peer.audio_level.max(info.output_level).sqrt(),
+                );
+            }
+            let title = info.title();
             ui.vertical(|ui| {
                 ui.set_max_width((ui.available_width() * 0.4).clamp(120.0, 280.0));
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(3.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(&info.peer_name)
+                        RichText::new(&title)
                             .size(18.0)
                             .strong()
                             .color(theme::TEXT),
                     )
                     .truncate(),
                 )
-                .on_hover_text(&info.peer_name);
+                .on_hover_text(&title);
                 ui.label(
                     RichText::new(format_duration(info.started.elapsed()))
                         .monospace()
@@ -614,25 +658,50 @@ impl App {
                     self.set_always_on_top(&ctx, !self.always_on_top);
                 }
 
-                let save = |ui: &mut egui::Ui| {
-                    if narrow {
-                        widgets::icon_btn(ui, Kind::Secondary, Icon::UserPlus, "Save contact")
+                let can_add = !info.is_full() && !reconnecting;
+                let add_resp = ui
+                    .add_enabled_ui(can_add, |ui| {
+                        if narrow {
+                            widgets::icon_btn(ui, Kind::Secondary, Icon::UserPlus, "Add people")
+                        } else {
+                            widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "+ Add")
+                        }
+                    })
+                    .inner
+                    .on_hover_text(format!(
+                        "Invite someone to this call ({} / {MAX_ROOM_SIZE})",
+                        info.size()
+                    ))
+                    .on_disabled_hover_text(if info.is_full() {
+                        "This call is full"
                     } else {
-                        widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "Save contact")
-                    }
-                };
-                if self.shared.config().is_contact(&info.peer_id) {
-                    widgets::status_line(ui, Icon::Check, theme::TEXT_WEAK, "In contacts");
-                } else if save(ui)
-                    .on_hover_text("Save contact: call them later without an invite code")
-                    .clicked()
-                {
-                    let (name, id) = (info.peer_name.clone(), info.peer_id.clone());
-                    self.shared.edit_config(|c| {
-                        c.upsert_contact(&name, &id);
+                        "Wait for the call to reconnect"
                     });
-                    self.shared
-                        .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                if add_resp.clicked() {
+                    self.open_invite_modal();
+                }
+
+                if let Some(peer) = single_peer {
+                    let save = |ui: &mut egui::Ui| {
+                        if narrow {
+                            widgets::icon_btn(ui, Kind::Secondary, Icon::UserPlus, "Save contact")
+                        } else {
+                            widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "Save contact")
+                        }
+                    };
+                    if self.shared.config().is_contact(&peer.id) {
+                        widgets::status_line(ui, Icon::Check, theme::TEXT_WEAK, "In contacts");
+                    } else if save(ui)
+                        .on_hover_text("Save contact: call them later without an invite code")
+                        .clicked()
+                    {
+                        let (name, id) = (peer.name.clone(), peer.id.clone());
+                        self.shared.edit_config(|c| {
+                            c.upsert_contact(&name, &id);
+                        });
+                        self.shared
+                            .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                    }
                 }
             });
         });
@@ -645,6 +714,34 @@ impl App {
     }
 
     fn call_banners(&mut self, ui: &mut egui::Ui, state: &UiState, info: &CallInfo) {
+        for join in &info.incoming_joins {
+            widgets::banner(ui, theme::ACCENT.linear_multiply(0.22), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked() {
+                        self.send(Command::DeclineJoin(join.peer_id.clone()));
+                    }
+                    let add = ui
+                        .add_enabled_ui(!info.is_full(), |ui| {
+                            widgets::btn(ui, Kind::Success, Some(Icon::UserPlus), "Add to call")
+                        })
+                        .inner
+                        .on_disabled_hover_text("This call is full");
+                    if add.clicked() {
+                        self.send(Command::AcceptJoin(join.peer_id.clone()));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        widgets::icon(ui, Icon::Phone, 16.0, theme::ACCENT_HI);
+                        ui.label(
+                            RichText::new(format!("{} wants to join the call", join.peer_name))
+                                .strong()
+                                .color(theme::TEXT),
+                        )
+                        .on_hover_text(short_id(&join.peer_id));
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
         if let Phase::Reconnecting { deadline } = state.phase {
             let left = deadline.saturating_duration_since(Instant::now()).as_secs();
             widgets::banner(ui, theme::AMBER.linear_multiply(0.22), |ui| {
@@ -721,13 +818,16 @@ impl App {
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         widgets::icon(ui, Icon::ShareScreen, 18.0, Color32::WHITE);
-                        let text = sharing_text(
+                        let mut text = sharing_text(
                             "You're sharing",
                             src,
                             info.sharing_resolution,
                             info.sharing_fps,
                             info.sharing_audio,
                         );
+                        if info.is_group() {
+                            text.push_str(&format!(" · {} watching", info.share_watchers));
+                        }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&text).strong().color(Color32::WHITE),
@@ -903,7 +1003,26 @@ impl App {
     }
 
     fn remote_view(&mut self, ui: &mut egui::Ui, info: &CallInfo, fullscreen: bool) {
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        let watched = info.watched().cloned();
+        let sharers: Vec<&PeerInfo> = info.sharers().collect();
+
+        // When watching a share in a group (or when multiple people are sharing), show a
+        // compact 1-click sharer switcher bar above the video stage.
+        if !fullscreen && watched.is_some() && (sharers.len() > 1 || info.is_group()) {
+            self.sharer_switcher_bar(ui, info, &sharers);
+            ui.add_space(6.0);
+        }
+
+        // Reserve space at the bottom for the compact participant strip while watching a
+        // share in a group call (non-fullscreen).
+        let show_strip = !fullscreen && watched.is_some() && info.is_group();
+        let strip_h = if show_strip { 64.0 } else { 0.0 };
+        let stage_size = Vec2::new(
+            ui.available_width(),
+            (ui.available_height() - strip_h).max(120.0),
+        );
+
+        let (rect, resp) = ui.allocate_exact_size(stage_size, Sense::click());
         let radius = if fullscreen {
             CornerRadius::ZERO
         } else {
@@ -911,188 +1030,203 @@ impl App {
         };
         ui.painter().rect_filled(rect, radius, theme::SURFACE);
 
-        if let (Some((tex_id, tex_size)), Some(_)) = (self.remote_video.texture(), info.remote_share) {
-            let size = fit_size(
-                tex_size,
-                rect.size() - Vec2::splat(if fullscreen { 0.0 } else { 8.0 }),
-            );
-            let img_rect = Rect::from_center_size(rect.center(), size);
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().rect_filled(
-                rect.shrink(if fullscreen { 0.0 } else { 1.0 }),
-                radius,
-                Color32::BLACK,
-            );
-            ui.painter().image(tex_id, img_rect, uv, Color32::WHITE);
-            resp.widget_info(|| {
-                WidgetInfo::labeled(
-                    Role::Image,
-                    true,
-                    format!("{}'s shared screen", info.peer_name),
-                )
-            });
-            if resp.double_clicked() {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-            }
-
-            // Hover toolbar: stream info pill on the left, quick share sound / refresh / pin / full screen on the right.
-            if ui.rect_contains_pointer(rect) {
-                let ctx = ui.ctx().clone();
-                if !self.show_stats
-                    && let Some((w, h)) = info.remote_share
-                {
-                    let fps = if info.stats.video_recv_fps > 0 {
-                        info.stats.video_recv_fps
-                    } else {
-                        info.remote_share_fps
-                    };
-                    let badge = if fps > 0 {
-                        format!("{w}×{h} · {fps} fps")
-                    } else {
-                        format!("{w}×{h}")
-                    };
-                    let badge_rect = Rect::from_min_size(
-                        rect.left_top() + Vec2::new(12.0, 12.0),
-                        Vec2::new(220.0, 32.0),
-                    );
-                    let mut child = ui.new_child(UiBuilder::new().max_rect(badge_rect));
-                    egui::Frame::new()
-                        .fill(theme::SURFACE.gamma_multiply(0.85))
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(&mut child, |ui| {
-                            ui.label(
-                                RichText::new(badge)
-                                    .monospace()
-                                    .size(theme::SIZE_SMALL)
-                                    .color(theme::TEXT),
-                            );
-                        });
+        if let Some(watched_peer) = &watched {
+            if let (Some((tex_id, tex_size)), Some((w, h))) =
+                (self.remote_video.texture(), watched_peer.remote_share)
+            {
+                let size = fit_size(
+                    tex_size,
+                    rect.size() - Vec2::splat(if fullscreen { 0.0 } else { 8.0 }),
+                );
+                let img_rect = Rect::from_center_size(rect.center(), size);
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().rect_filled(
+                    rect.shrink(if fullscreen { 0.0 } else { 1.0 }),
+                    radius,
+                    Color32::BLACK,
+                );
+                ui.painter().image(tex_id, img_rect, uv, Color32::WHITE);
+                resp.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Image,
+                        true,
+                        format!("{}'s shared screen", watched_peer.name),
+                    )
+                });
+                if resp.double_clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                 }
 
-                let bar_w = (rect.width() - 24.0).clamp(160.0, 360.0);
-                let at = Rect::from_min_size(
-                    rect.right_top() + Vec2::new(-bar_w - 12.0, 12.0),
-                    Vec2::new(bar_w, theme::CONTROL_H + 12.0),
-                );
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(at)
-                        .layout(Layout::right_to_left(Align::Center)),
-                );
-                egui::Frame::new()
-                    .fill(theme::SURFACE.gamma_multiply(0.88))
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(&mut child, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            // Quick screen-share sound mute & mini slider.
-                            let mut share_vol = self.shared.config().share_volume;
-                            let muted = share_vol <= 0.001;
-                            let sound_icon = if muted {
-                                Icon::VolumeOff
-                            } else {
-                                Icon::Volume
-                            };
-                            let sound_tip = if muted {
-                                "Unmute screen share sound"
-                            } else {
-                                "Mute screen share sound"
-                            };
-                            if widgets::icon_btn(ui, Kind::Ghost, sound_icon, sound_tip).clicked() {
-                                self.toggle_share_sound_mute();
-                                share_vol = self.shared.config().share_volume;
-                            }
-                            ui.scope(|ui| {
-                                ui.spacing_mut().slider_width = 76.0;
-                                let s = super::home::volume_slider(ui, &mut share_vol)
-                                    .on_hover_text("Screen share sound volume");
-                                self.apply_volume(&s, |c| c.share_volume = share_vol);
+                // Hover toolbar: stream info pill on the left, quick share sound / refresh / pin / full screen on the right.
+                if ui.rect_contains_pointer(rect) {
+                    let ctx = ui.ctx().clone();
+                    if !self.show_stats {
+                        let fps = if info.stats.video_recv_fps > 0 {
+                            info.stats.video_recv_fps
+                        } else {
+                            watched_peer.remote_share_fps
+                        };
+                        let res_text = if fps > 0 {
+                            format!("{w}×{h} · {fps} fps")
+                        } else {
+                            format!("{w}×{h}")
+                        };
+                        let badge = if info.is_group() {
+                            format!("{} · {res_text}", watched_peer.name)
+                        } else {
+                            res_text
+                        };
+                        let badge_rect = Rect::from_min_size(
+                            rect.left_top() + Vec2::new(12.0, 12.0),
+                            Vec2::new(280.0, 32.0),
+                        );
+                        let mut child = ui.new_child(UiBuilder::new().max_rect(badge_rect));
+                        egui::Frame::new()
+                            .fill(theme::SURFACE.gamma_multiply(0.85))
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(&mut child, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(badge)
+                                            .monospace()
+                                            .size(theme::SIZE_SMALL)
+                                            .color(theme::TEXT),
+                                    )
+                                    .truncate(),
+                                );
                             });
+                    }
 
-                            if widgets::icon_btn(
-                                ui,
-                                Kind::Secondary,
-                                Icon::Refresh,
-                                "Refresh video stream",
-                            )
-                            .clicked()
-                            {
-                                self.send(Command::RequestKeyframe);
-                            }
+                    let bar_w = (rect.width() - 24.0).clamp(160.0, 360.0);
+                    let at = Rect::from_min_size(
+                        rect.right_top() + Vec2::new(-bar_w - 12.0, 12.0),
+                        Vec2::new(bar_w, theme::CONTROL_H + 12.0),
+                    );
+                    let mut child = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(at)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    egui::Frame::new()
+                        .fill(theme::SURFACE.gamma_multiply(0.88))
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(&mut child, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                // Quick screen-share sound mute & mini slider.
+                                let mut share_vol = self.shared.config().share_volume;
+                                let muted = share_vol <= 0.001;
+                                let sound_icon = if muted {
+                                    Icon::VolumeOff
+                                } else {
+                                    Icon::Volume
+                                };
+                                let sound_tip = if muted {
+                                    "Unmute screen share sound"
+                                } else {
+                                    "Mute screen share sound"
+                                };
+                                if widgets::icon_btn(ui, Kind::Ghost, sound_icon, sound_tip)
+                                    .clicked()
+                                {
+                                    self.toggle_share_sound_mute();
+                                    share_vol = self.shared.config().share_volume;
+                                }
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().slider_width = 76.0;
+                                    let s = super::home::volume_slider(ui, &mut share_vol)
+                                        .on_hover_text("Screen share sound volume");
+                                    self.apply_volume(&s, |c| c.share_volume = share_vol);
+                                });
 
-                            let pin_kind = if self.always_on_top {
-                                Kind::Primary
-                            } else {
-                                Kind::Secondary
-                            };
-                            let pin_tip = if self.always_on_top {
-                                "Unpin window"
-                            } else {
-                                "Keep window on top"
-                            };
-                            if widgets::icon_btn(ui, pin_kind, Icon::Pin, pin_tip).clicked() {
-                                self.set_always_on_top(&ctx, !self.always_on_top);
-                            }
+                                if widgets::icon_btn(
+                                    ui,
+                                    Kind::Secondary,
+                                    Icon::Refresh,
+                                    "Refresh video stream",
+                                )
+                                .clicked()
+                                {
+                                    self.send(Command::RequestKeyframe);
+                                }
 
-                            let (icon, label) = if fullscreen {
-                                (Icon::ExitFullscreen, "Exit full screen (Esc)")
-                            } else {
-                                (Icon::Fullscreen, "Full screen (F11 or double-click)")
-                            };
-                            if widgets::icon_btn(ui, Kind::Secondary, icon, label).clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                    !fullscreen,
-                                ));
-                            }
+                                let pin_kind = if self.always_on_top {
+                                    Kind::Primary
+                                } else {
+                                    Kind::Secondary
+                                };
+                                let pin_tip = if self.always_on_top {
+                                    "Unpin window"
+                                } else {
+                                    "Keep window on top"
+                                };
+                                if widgets::icon_btn(ui, pin_kind, Icon::Pin, pin_tip).clicked() {
+                                    self.set_always_on_top(&ctx, !self.always_on_top);
+                                }
+
+                                let (icon, label) = if fullscreen {
+                                    (Icon::ExitFullscreen, "Exit full screen (Esc)")
+                                } else {
+                                    (Icon::Fullscreen, "Full screen (F11 or double-click)")
+                                };
+                                if widgets::icon_btn(ui, Kind::Secondary, icon, label).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                        !fullscreen,
+                                    ));
+                                }
+                            });
                         });
-                    });
-            }
-        } else {
-            let c = rect.center() - Vec2::new(0.0, 20.0);
-            let d = (rect.height() * 0.3).clamp(56.0, 128.0);
-            let p = ui.painter();
-            widgets::paint_avatar(
-                p,
-                c,
-                d,
-                &info.peer_name,
-                &info.peer_id,
-                info.output_level.sqrt(),
-            );
-            if info.peer_muted {
-                // Badge on the avatar's lower right.
-                let b = c + Vec2::splat(d * 0.36);
-                p.circle_filled(b, 15.0, theme::RED);
-                p.circle_stroke(b, 15.0, Stroke::new(3.0, theme::SURFACE));
-                widgets::paint_icon(
-                    p,
-                    Rect::from_center_size(b, Vec2::splat(16.0)),
-                    Icon::MicOff,
-                    Color32::WHITE,
+                }
+            } else {
+                // Waiting for the first decoded keyframe of the watched share.
+                self.paint_single_peer_placeholder(
+                    ui,
+                    rect,
+                    watched_peer,
+                    info.output_level,
+                    true,
+                    info.sharing.is_some(),
                 );
             }
-            p.text(
-                c + Vec2::new(0.0, d / 2.0 + 14.0),
-                Align2::CENTER_TOP,
-                &info.peer_name,
-                egui::FontId::proportional(17.0),
-                theme::TEXT,
+        } else if info.is_group() {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink(12.0)));
+            self.group_participant_grid(&mut child, info);
+        } else if let Some(peer) = info.peers.first() {
+            self.paint_single_peer_placeholder(
+                ui,
+                rect,
+                peer,
+                info.output_level,
+                false,
+                info.sharing.is_some(),
             );
-            let caption =
-                remote_placeholder_caption(info.remote_share.is_some(), info.sharing.is_some());
-            p.text(
-                c + Vec2::new(0.0, d / 2.0 + 40.0),
-                Align2::CENTER_TOP,
-                caption,
-                egui::FontId::proportional(13.0),
-                theme::TEXT_WEAK,
-            );
+            // If the 1:1 peer is sharing while we chose to hide it, offer a quick button to watch again.
+            if peer.remote_share.is_some() {
+                let btn_rect = Rect::from_center_size(
+                    rect.center() + Vec2::new(0.0, (rect.height() * 0.15).clamp(40.0, 96.0) + 56.0),
+                    Vec2::new(220.0, 36.0),
+                );
+                let mut child = ui.new_child(UiBuilder::new().max_rect(btn_rect));
+                child.vertical_centered(|ui| {
+                    if widgets::btn(
+                        ui,
+                        Kind::Primary,
+                        Some(Icon::ShareScreen),
+                        &format!("Watch {}'s screen", peer.name),
+                    )
+                    .clicked()
+                    {
+                        self.send(Command::WatchShare(Some(peer.id.clone())));
+                    }
+                });
+            }
         }
+
         if !fullscreen {
             ui.painter().rect_stroke(
                 rect,
@@ -1110,6 +1244,576 @@ impl App {
             let mut child =
                 ui.new_child(UiBuilder::new().max_rect(overlay.with_max_y(rect.bottom())));
             stats_overlay(&mut child, info);
+        }
+
+        if show_strip {
+            ui.add_space(8.0);
+            self.group_participant_strip(ui, info);
+        }
+    }
+
+    fn paint_single_peer_placeholder(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        peer: &PeerInfo,
+        output_level: f32,
+        waiting_video: bool,
+        local_sharing: bool,
+    ) {
+        let c = rect.center() - Vec2::new(0.0, 20.0);
+        let d = (rect.height() * 0.3).clamp(56.0, 128.0);
+        let p = ui.painter();
+        widgets::paint_avatar(
+            p,
+            c,
+            d,
+            &peer.name,
+            &peer.id,
+            peer.audio_level.max(output_level).sqrt(),
+        );
+        if peer.muted {
+            let b = c + Vec2::splat(d * 0.36);
+            p.circle_filled(b, 15.0, theme::RED);
+            p.circle_stroke(b, 15.0, Stroke::new(3.0, theme::SURFACE));
+            widgets::paint_icon(
+                p,
+                Rect::from_center_size(b, Vec2::splat(16.0)),
+                Icon::MicOff,
+                Color32::WHITE,
+            );
+        }
+        p.text(
+            c + Vec2::new(0.0, d / 2.0 + 14.0),
+            Align2::CENTER_TOP,
+            &peer.name,
+            egui::FontId::proportional(17.0),
+            theme::TEXT,
+        );
+        let caption = remote_placeholder_caption(waiting_video, local_sharing);
+        p.text(
+            c + Vec2::new(0.0, d / 2.0 + 40.0),
+            Align2::CENTER_TOP,
+            caption,
+            egui::FontId::proportional(13.0),
+            theme::TEXT_WEAK,
+        );
+    }
+
+    /// 1-click switcher bar above the watched screen share when in a group or with multiple sharers.
+    fn sharer_switcher_bar(&mut self, ui: &mut egui::Ui, info: &CallInfo, sharers: &[&PeerInfo]) {
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    widgets::icon(ui, Icon::ShareScreen, 15.0, theme::ACCENT_HI);
+                    ui.label(
+                        RichText::new("Watching:")
+                            .size(theme::SIZE_SMALL)
+                            .color(theme::TEXT_WEAK),
+                    );
+                    for s in sharers {
+                        let active = info.watched_share.as_deref() == Some(s.id.as_str());
+                        let kind = if active {
+                            Kind::Primary
+                        } else {
+                            Kind::Secondary
+                        };
+                        let label = format!("{}'s screen", s.name);
+                        if widgets::btn(ui, kind, None, &label).clicked() && !active {
+                            self.send(Command::WatchShare(Some(s.id.clone())));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::btn(ui, Kind::Ghost, Some(Icon::Close), "Stop watching")
+                            .on_hover_text("Return to participant grid and stop receiving video")
+                            .clicked()
+                        {
+                            self.send(Command::WatchShare(None));
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Responsive participant tile grid for voice-only group calls.
+    fn group_participant_grid(&mut self, ui: &mut egui::Ui, info: &CallInfo) {
+        let count = info.peers.len();
+        if count == 0 {
+            return;
+        }
+        let gap = 12.0;
+        let cols = grid_columns(ui.available_width(), count);
+        let rows = count.div_ceil(cols);
+        let tile_w = ((ui.available_width() - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+            .max(160.0);
+        let ideal_h = ((ui.available_height() - gap * (rows.saturating_sub(1) as f32))
+            / rows as f32)
+            .clamp(168.0, 260.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("group_grid")
+                    .num_columns(cols)
+                    .spacing([gap, gap])
+                    .show(ui, |ui| {
+                        for (i, peer) in info.peers.iter().enumerate() {
+                            self.peer_tile(ui, peer, Vec2::new(tile_w, ideal_h));
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn peer_tile(&mut self, ui: &mut egui::Ui, peer: &PeerInfo, size: Vec2) {
+        if peer.volume > 0.01 {
+            self.saved_peer_volumes
+                .insert(peer.id.clone(), peer.volume);
+        }
+        let speaking = peer.is_connected() && peer.audio_level > 0.04;
+        let border_color = if speaking {
+            theme::GREEN_TEXT.linear_multiply(0.85)
+        } else {
+            theme::BORDER
+        };
+        let is_contact = self.shared.config().is_contact(&peer.id);
+        let status_text = peer_status_label(peer.status);
+
+        egui::Frame::new()
+            .fill(theme::SURFACE_HI)
+            .stroke(Stroke::new(if speaking { 1.5 } else { 1.0 }, border_color))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(size - Vec2::splat(24.0));
+                ui.set_max_size(size - Vec2::splat(24.0));
+
+                // Top-right corner: Sharing badge or Save contact icon.
+                ui.horizontal(|ui| {
+                    if let Some(status) = &status_text {
+                        widgets::pill(ui, theme::AMBER, status);
+                    } else if peer.remote_share.is_some()
+                        && widgets::btn(ui, Kind::Primary, Some(Icon::ShareScreen), "Sharing")
+                            .on_hover_text(format!("Watch {}'s screen", peer.name))
+                            .clicked()
+                    {
+                        self.send(Command::WatchShare(Some(peer.id.clone())));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !is_contact
+                            && widgets::icon_btn(
+                                ui,
+                                Kind::Ghost,
+                                Icon::UserPlus,
+                                &format!("Save {} to contacts", peer.name),
+                            )
+                            .clicked()
+                        {
+                            let (name, id) = (peer.name.clone(), peer.id.clone());
+                            self.shared.edit_config(|c| {
+                                c.upsert_contact(&name, &id);
+                            });
+                            self.shared
+                                .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                        }
+                    });
+                });
+
+                // Center: avatar + speaking ring + muted badge + name.
+                ui.vertical_centered(|ui| {
+                    let d = (size.y * 0.30).clamp(48.0, 76.0);
+                    let (av_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(d + 10.0), Sense::hover());
+                    let p = ui.painter();
+                    let level = if peer.is_connected() {
+                        peer.audio_level.sqrt()
+                    } else {
+                        0.0
+                    };
+                    widgets::paint_avatar(p, av_rect.center(), d, &peer.name, &peer.id, level);
+                    if peer.muted {
+                        let b = av_rect.center() + Vec2::splat(d * 0.36);
+                        p.circle_filled(b, 12.0, theme::RED);
+                        p.circle_stroke(b, 12.0, Stroke::new(2.5, theme::SURFACE_HI));
+                        widgets::paint_icon(
+                            p,
+                            Rect::from_center_size(b, Vec2::splat(13.0)),
+                            Icon::MicOff,
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&peer.name)
+                                .size(15.0)
+                                .strong()
+                                .color(theme::TEXT),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&peer.name);
+                });
+
+                // Bottom row: local mute toggle + compact per-peer volume slider.
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.horizontal(|ui| {
+                        let mut vol = peer.volume;
+                        let muted = vol <= 0.001;
+                        let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
+                        let tip = if muted {
+                            format!("Unmute {} for you", peer.name)
+                        } else {
+                            format!("Mute {} for you", peer.name)
+                        };
+                        if widgets::icon_btn(ui, Kind::Ghost, icon, &tip).clicked() {
+                            let next = if muted {
+                                self.saved_peer_volumes
+                                    .get(&peer.id)
+                                    .copied()
+                                    .unwrap_or(1.0)
+                                    .max(0.1)
+                            } else {
+                                0.0
+                            };
+                            self.send(Command::SetPeerVolume {
+                                peer_id: peer.id.clone(),
+                                volume: next,
+                            });
+                        }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 48.0).clamp(52.0, 120.0);
+                            let resp = super::home::volume_slider(ui, &mut vol)
+                                .on_hover_text(format!("Volume for {}", peer.name));
+                            if resp.changed() {
+                                self.send(Command::SetPeerVolume {
+                                    peer_id: peer.id.clone(),
+                                    volume: vol,
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    /// Compact horizontal participant strip shown below the video when watching a share in a group.
+    fn group_participant_strip(&mut self, ui: &mut egui::Ui, info: &CallInfo) {
+        egui::ScrollArea::horizontal()
+            .id_salt("participant_strip")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for peer in &info.peers {
+                        if peer.volume > 0.01 {
+                            self.saved_peer_volumes
+                                .insert(peer.id.clone(), peer.volume);
+                        }
+                        let speaking = peer.is_connected() && peer.audio_level > 0.04;
+                        let watching = info.watched_share.as_deref() == Some(peer.id.as_str());
+                        let border = if speaking {
+                            theme::GREEN_TEXT
+                        } else if watching {
+                            theme::ACCENT_HI
+                        } else {
+                            theme::BORDER
+                        };
+                        egui::Frame::new()
+                            .fill(theme::SURFACE)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                    widgets::paint_avatar(
+                                        ui.painter(),
+                                        r.center(),
+                                        26.0,
+                                        &peer.name,
+                                        &peer.id,
+                                        if peer.is_connected() {
+                                            peer.audio_level.sqrt()
+                                        } else {
+                                            0.0
+                                        },
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&peer.name)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(theme::TEXT),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&peer.name);
+                                        if let Some(st) = peer_status_label(peer.status) {
+                                            ui.label(
+                                                RichText::new(st)
+                                                    .size(11.0)
+                                                    .color(theme::AMBER),
+                                            );
+                                        } else if peer.muted {
+                                            ui.label(
+                                                RichText::new("Muted")
+                                                    .size(11.0)
+                                                    .color(theme::RED_TEXT),
+                                            );
+                                        } else if peer.remote_share.is_some()
+                                            && !watching
+                                            && ui
+                                                .link(
+                                                    RichText::new("Watch share")
+                                                        .size(11.0)
+                                                        .color(theme::ACCENT_HI),
+                                                )
+                                                .clicked()
+                                        {
+                                            self.send(Command::WatchShare(Some(peer.id.clone())));
+                                        }
+                                    });
+                                    let mut vol = peer.volume;
+                                    let muted = vol <= 0.001;
+                                    let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
+                                    if widgets::icon_btn(
+                                        ui,
+                                        Kind::Ghost,
+                                        icon,
+                                        &format!(
+                                            "{} {} for you",
+                                            if muted { "Unmute" } else { "Mute" },
+                                            peer.name
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        let next = if muted {
+                                            self.saved_peer_volumes
+                                                .get(&peer.id)
+                                                .copied()
+                                                .unwrap_or(1.0)
+                                                .max(0.1)
+                                        } else {
+                                            0.0
+                                        };
+                                        self.send(Command::SetPeerVolume {
+                                            peer_id: peer.id.clone(),
+                                            volume: next,
+                                        });
+                                    }
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().slider_width = 56.0;
+                                        let resp = super::home::volume_slider(ui, &mut vol)
+                                            .on_hover_text(format!("Volume for {}", peer.name));
+                                        if resp.changed() {
+                                            self.send(Command::SetPeerVolume {
+                                                peer_id: peer.id.clone(),
+                                                volume: vol,
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+            });
+    }
+
+    /// In-call "+ Add" invite modal: copy your code, invite by ticket/ID, or quick-invite contacts.
+    fn invite_modal(&mut self, ctx: &egui::Context, state: &UiState, info: &CallInfo) {
+        let mut close = false;
+        let resp = egui::Modal::new(egui::Id::unique("invite_modal")).show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.set_width((screen.width() - 80.0).clamp(320.0, 480.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Add people to the call")
+                        .size(20.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_btn(ui, Kind::Ghost, Icon::Close, "Close (Esc)").clicked() {
+                        close = true;
+                    }
+                    widgets::pill(
+                        ui,
+                        if info.is_full() {
+                            theme::AMBER
+                        } else {
+                            theme::ACCENT_HI
+                        },
+                        &format!("{} / {MAX_ROOM_SIZE}", info.size()),
+                    );
+                });
+            });
+            widgets::hint(
+                ui,
+                "Invite contacts, paste a friend's invite code, or share yours so they can join.",
+            );
+            ui.add_space(10.0);
+
+            // Invite by ticket or ID.
+            ui.label(
+                RichText::new("Invite by code or ID")
+                    .strong()
+                    .color(theme::TEXT),
+            );
+            ui.add_space(4.0);
+            let mut submit = false;
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 96.0).max(120.0);
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.invite_input)
+                        .hint_text("Paste invite code or ID")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(w)
+                        .margin(Margin::symmetric(10, 7)),
+                );
+                if te.changed() {
+                    self.invite_error = None;
+                }
+                if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                let can_invite = !info.is_full() && !self.invite_input.trim().is_empty();
+                if ui
+                    .add_enabled_ui(can_invite, |ui| {
+                        widgets::btn(ui, Kind::Success, Some(Icon::UserPlus), "Invite")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    submit = true;
+                }
+            });
+            if submit && !info.is_full() {
+                match normalize_target(&self.invite_input) {
+                    Err(e) => self.invite_error = Some(e.into()),
+                    Ok(t)
+                        if state.ticket.as_deref() == Some(t.as_str())
+                            || state.my_id.as_deref() == Some(t.as_str()) =>
+                    {
+                        self.invite_error = Some("That's your own invite code.".into());
+                    }
+                    Ok(t) => {
+                        let label = call_net::target_id(&t)
+                            .ok()
+                            .and_then(|id| {
+                                self.shared
+                                    .config()
+                                    .contact(&id)
+                                    .map(|c| c.name.clone())
+                            })
+                            .unwrap_or_else(|| "your friend".into());
+                        self.invite_input.clear();
+                        self.invite_error = None;
+                        self.send(Command::InvitePeer { target: t, label });
+                    }
+                }
+            }
+            if let Some(err) = &self.invite_error {
+                widgets::status_line(ui, Icon::Warning, theme::RED_TEXT, err);
+            }
+
+            // Saved contacts quick-invite.
+            let contacts = self.shared.config().contacts.clone();
+            let invitable: Vec<_> = contacts
+                .into_iter()
+                .filter(|c| info.peer(&c.id).is_none())
+                .collect();
+            if !invitable.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Contacts").strong().color(theme::TEXT));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for c in &invitable {
+                            ui.horizontal(|ui| {
+                                widgets::avatar(ui, &c.name, &c.id, 30.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.label(RichText::new(&c.name).strong().color(theme::TEXT));
+                                    ui.label(
+                                        RichText::new(short_id(&c.id))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(theme::TEXT_WEAK),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn = ui
+                                        .add_enabled_ui(!info.is_full(), |ui| {
+                                            widgets::btn(
+                                                ui,
+                                                Kind::Primary,
+                                                Some(Icon::UserPlus),
+                                                "Invite",
+                                            )
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text("This call is full");
+                                    if btn.clicked() {
+                                        self.send(Command::InvitePeer {
+                                            target: c.id.clone(),
+                                            label: c.name.clone(),
+                                        });
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            }
+
+            // Copy your invite code so others can call into this call.
+            if let Some(ticket) = &state.ticket {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Or share your invite code")
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                widgets::hint(
+                    ui,
+                    "Friends who call you while you're in this call can be let right in.",
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let copied = self.flash.active(ctx, "invite-ticket");
+                    let (kind, icon, label) = if copied {
+                        (Kind::Success, Icon::Check, "Copied invite code")
+                    } else {
+                        (Kind::Secondary, Icon::Copy, "Copy your invite code")
+                    };
+                    if widgets::btn(ui, kind, Some(icon), label).clicked() {
+                        ctx.copy_text(ticket.clone());
+                        self.flash.set("invite-ticket");
+                    }
+                });
+            }
+        });
+        if resp.should_close() || close {
+            self.invite_open = false;
         }
     }
 
@@ -1256,6 +1960,7 @@ impl App {
                 self.call_settings_open = !self.call_settings_open;
                 if self.call_settings_open {
                     self.picker_open = false;
+                    self.invite_open = false;
                 }
             }
 
@@ -1429,83 +2134,135 @@ impl App {
 
     fn call_tab_settings(&mut self, ui: &mut egui::Ui, state: &UiState, info: &CallInfo) {
         let ctx = ui.ctx().clone();
-        ui.label(RichText::new("Peer").strong().color(theme::TEXT));
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(short_id(&info.peer_id))
-                    .monospace()
-                    .color(theme::TEXT_WEAK),
-            )
-            .on_hover_text(&info.peer_id);
-            let copied = self.flash.active(&ctx, "peer-id");
-            let (kind, icon, label) = if copied {
-                (Kind::Success, Icon::Check, "Copied")
-            } else {
-                (Kind::Secondary, Icon::Copy, "Copy peer id")
-            };
-            if widgets::btn(ui, kind, Some(icon), label).clicked() {
-                ctx.copy_text(info.peer_id.clone());
-                self.flash.set("peer-id");
-            }
-        });
+        if !info.is_group()
+            && let Some(peer) = info.peers.first()
+        {
+            ui.label(RichText::new("Peer").strong().color(theme::TEXT));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(short_id(&peer.id))
+                        .monospace()
+                        .color(theme::TEXT_WEAK),
+                )
+                .on_hover_text(&peer.id);
+                let copied = self.flash.active(&ctx, "peer-id");
+                let (kind, icon, label) = if copied {
+                    (Kind::Success, Icon::Check, "Copied")
+                } else {
+                    (Kind::Secondary, Icon::Copy, "Copy peer id")
+                };
+                if widgets::btn(ui, kind, Some(icon), label).clicked() {
+                    ctx.copy_text(peer.id.clone());
+                    self.flash.set("peer-id");
+                }
+            });
 
-        let saved_contact = self.shared.config().contact(&info.peer_id).cloned();
-        if let Some(contact) = saved_contact {
-            let needs_init = self
-                .contact_name_edit
-                .as_ref()
-                .is_none_or(|(id, _)| id != &info.peer_id);
-            if needs_init {
-                self.contact_name_edit = Some((info.peer_id.clone(), contact.name.clone()));
-            }
-            ui.add_space(4.0);
-            if let Some((_, draft)) = self.contact_name_edit.as_mut() {
-                let mut save_name = false;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Contact name").color(theme::TEXT_WEAK));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(draft)
-                            .char_limit(48)
-                            .desired_width(180.0),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        save_name = true;
+            let saved_contact = self.shared.config().contact(&peer.id).cloned();
+            if let Some(contact) = saved_contact {
+                let needs_init = self
+                    .contact_name_edit
+                    .as_ref()
+                    .is_none_or(|(id, _)| id != &peer.id);
+                if needs_init {
+                    self.contact_name_edit = Some((peer.id.clone(), contact.name.clone()));
+                }
+                ui.add_space(4.0);
+                if let Some((_, draft)) = self.contact_name_edit.as_mut() {
+                    let mut save_name = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Contact name").color(theme::TEXT_WEAK));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(draft)
+                                .char_limit(48)
+                                .desired_width(180.0),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            save_name = true;
+                        }
+                        let dirty = !draft.trim().is_empty() && draft.trim() != contact.name;
+                        if ui
+                            .add_enabled_ui(dirty, |ui| widgets::btn(ui, Kind::Primary, None, "Save"))
+                            .inner
+                            .clicked()
+                        {
+                            save_name = true;
+                        }
+                    });
+                    if save_name {
+                        let trimmed = draft.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let id = peer.id.clone();
+                            self.shared.edit_config(|c| {
+                                c.upsert_contact(&trimmed, &id);
+                            });
+                            self.shared.update_call(|c| {
+                                if let Some(p) = c.peer_mut(&id) {
+                                    p.name = trimmed.clone();
+                                }
+                            });
+                            *draft = trimmed;
+                            self.flash.set("contact-rename");
+                        }
                     }
-                    let dirty = !draft.trim().is_empty() && draft.trim() != contact.name;
-                    if ui
-                        .add_enabled_ui(dirty, |ui| widgets::btn(ui, Kind::Primary, None, "Save"))
-                        .inner
-                        .clicked()
-                    {
-                        save_name = true;
-                    }
-                });
-                if save_name {
-                    let trimmed = draft.trim().to_string();
-                    if !trimmed.is_empty() {
-                        let id = info.peer_id.clone();
-                        self.shared.edit_config(|c| {
-                            c.upsert_contact(&trimmed, &id);
-                        });
-                        self.shared.update_call(|c| c.peer_name = trimmed.clone());
-                        *draft = trimmed;
-                        self.flash.set("contact-rename");
+                    if self.flash.active(&ctx, "contact-rename") {
+                        widgets::status_line(ui, Icon::Check, theme::GREEN_TEXT, "Contact renamed");
                     }
                 }
-                if self.flash.active(&ctx, "contact-rename") {
-                    widgets::status_line(ui, Icon::Check, theme::GREEN_TEXT, "Contact renamed");
+            } else {
+                ui.add_space(4.0);
+                if widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "Save contact").clicked()
+                {
+                    let (name, id) = (peer.name.clone(), peer.id.clone());
+                    self.shared.edit_config(|c| {
+                        c.upsert_contact(&name, &id);
+                    });
+                    self.shared
+                        .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
                 }
             }
         } else {
+            ui.label(
+                RichText::new(format!("Participants ({} / {MAX_ROOM_SIZE})", info.size()))
+                    .strong()
+                    .color(theme::TEXT),
+            );
             ui.add_space(4.0);
-            if widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "Save contact").clicked() {
-                let (name, id) = (info.peer_name.clone(), info.peer_id.clone());
-                self.shared.edit_config(|c| {
-                    c.upsert_contact(&name, &id);
+            for peer in &info.peers {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&peer.name).strong().color(theme::TEXT));
+                    ui.label(
+                        RichText::new(short_id(&peer.id))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::TEXT_WEAK),
+                    )
+                    .on_hover_text(&peer.id);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_btn(ui, Kind::Ghost, Icon::Copy, "Copy peer id").clicked()
+                        {
+                            ctx.copy_text(peer.id.clone());
+                        }
+                        if self.shared.config().is_contact(&peer.id) {
+                            widgets::status_line(ui, Icon::Check, theme::TEXT_WEAK, "Contact");
+                        } else if widgets::btn(
+                            ui,
+                            Kind::Secondary,
+                            Some(Icon::UserPlus),
+                            "Save",
+                        )
+                        .clicked()
+                        {
+                            let (name, id) = (peer.name.clone(), peer.id.clone());
+                            self.shared.edit_config(|c| {
+                                c.upsert_contact(&name, &id);
+                            });
+                            self.shared
+                                .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                        }
+                    });
                 });
-                self.shared
-                    .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                ui.add_space(2.0);
             }
         }
 
@@ -1889,6 +2646,7 @@ impl App {
                             .size(theme::SIZE_SMALL)
                             .color(theme::TEXT_WEAK),
                     );
+                    let common = info.common_decoders();
                     egui::ComboBox::from_id_salt("picker_codec")
                         .width(96.0)
                         .selected_text(draft.codec.label())
@@ -1897,7 +2655,7 @@ impl App {
                                 let label = super::home::codec_choice_label(
                                     c,
                                     &encodable,
-                                    Some(&info.peer_decoders),
+                                    Some(&common),
                                 );
                                 ui.selectable_value(&mut draft.codec, c, label);
                             }
@@ -2076,24 +2834,25 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
         });
 }
 
-type StatsRows = Vec<(&'static str, String)>;
+type StatsRows = Vec<(String, String)>;
 
 /// The stats overlay's rows: the connection first, then one titled section per share
-/// that is running. Both people can share at once, so each direction gets its own.
+/// that is running, and per-peer rows when in a group call.
 fn stats_sections(info: &CallInfo) -> Vec<(Option<&'static str>, StatsRows)> {
     let s = &info.stats;
     let ping = s
         .ping_ms
         .map(|p| format!("{p} ms"))
         .unwrap_or_else(|| "–".into());
+    let row = |k: &str, v: String| (k.to_string(), v);
     let mut sections = vec![(
         None,
         vec![
-            ("RTT (QUIC / ping)", format!("{} ms / {ping}", s.rtt_ms)),
-            ("Packet loss", format!("{:.1} %", s.loss_pct)),
-            ("Up / down", format!("{} / {} kbps", s.sent_kbps, s.recv_kbps)),
-            ("Jitter buffer", format!("{} ms", s.jitter_buffer_ms)),
-            (
+            row("RTT (QUIC / ping)", format!("{} ms / {ping}", s.rtt_ms)),
+            row("Packet loss", format!("{:.1} %", s.loss_pct)),
+            row("Up / down", format!("{} / {} kbps", s.sent_kbps, s.recv_kbps)),
+            row("Jitter buffer", format!("{} ms", s.jitter_buffer_ms)),
+            row(
                 "Audio lost / late",
                 format!("{} / {}", s.packets_lost, s.packets_late),
             ),
@@ -2103,40 +2862,94 @@ fn stats_sections(info: &CallInfo) -> Vec<(Option<&'static str>, StatsRows)> {
         sections.push((
             Some("Your share"),
             vec![
-                (
+                row(
                     "Video out",
                     format!("{} kbps · {} fps", s.video_send_kbps, s.video_send_fps),
                 ),
-                (
+                row(
                     "Target",
                     format!("{} kbps · {} fps", s.video_target_kbps, s.video_target_fps),
                 ),
-                (
+                row(
                     "Encoder",
                     s.video_encoder.clone().unwrap_or_else(|| "–".into()),
                 ),
-                ("Frames dropped", s.frames_dropped.to_string()),
+                row("Watchers", info.share_watchers.to_string()),
+                row("Frames dropped", s.frames_dropped.to_string()),
             ],
         ));
     }
-    if let Some((w, h)) = info.remote_share {
-        let size = if info.remote_share_fps > 0 {
-            format!("{w}×{h} · {} fps", info.remote_share_fps)
+    if let Some(watched) = info.watched()
+        && let Some((w, h)) = watched.remote_share
+    {
+        let size = if watched.remote_share_fps > 0 {
+            format!("{w}×{h} · {} fps", watched.remote_share_fps)
         } else {
             format!("{w}×{h}")
         };
-        sections.push((
-            Some("Their share"),
-            vec![
-                (
-                    "Video in",
-                    format!("{} kbps · {} fps", s.video_recv_kbps, s.video_recv_fps),
-                ),
-                ("Sent as", size),
-            ],
-        ));
+        let mut rows = vec![
+            row(
+                "Video in",
+                format!("{} kbps · {} fps", s.video_recv_kbps, s.video_recv_fps),
+            ),
+            row("Sent as", size),
+        ];
+        if info.is_group() {
+            rows.insert(0, row("Sharer", watched.name.clone()));
+        }
+        sections.push((Some("Their share"), rows));
+    }
+    if info.is_group() {
+        let peer_rows = info
+            .peers
+            .iter()
+            .map(|p| {
+                let summary = match peer_status_label(p.status) {
+                    Some(st) => st,
+                    None => {
+                        let path = match p.stats.path {
+                            PathKind::Direct => "direct",
+                            PathKind::Relay => "relay",
+                            PathKind::Unknown => "…",
+                        };
+                        let rtt = p.stats.ping_ms.unwrap_or(p.stats.rtt_ms);
+                        format!(
+                            "{path} · {rtt} ms · {:.1}% · {}/{}k",
+                            p.stats.loss_pct, p.stats.sent_kbps, p.stats.recv_kbps
+                        )
+                    }
+                };
+                (p.name.clone(), summary)
+            })
+            .collect();
+        sections.push((Some("Peers"), peer_rows));
     }
     sections
+}
+
+/// Number of columns in the voice-only group grid for `avail_w` and `count` remote peers.
+fn grid_columns(avail_w: f32, count: usize) -> usize {
+    if count <= 1 || avail_w < 420.0 {
+        1
+    } else if count <= 4 || avail_w < 720.0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Short status text for a peer that is not yet connected (or reconnecting).
+fn peer_status_label(status: PeerStatus) -> Option<String> {
+    match status {
+        PeerStatus::Inviting => Some("Inviting…".into()),
+        PeerStatus::Ringing => Some("Ringing…".into()),
+        PeerStatus::Connecting => Some("Connecting…".into()),
+        PeerStatus::Connected => None,
+        PeerStatus::Reconnecting { deadline } => {
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+            Some(format!("Reconnecting… {left} s"))
+        }
+    }
 }
 
 /// Tooltip for "You're sharing …", noting when our window is kept out of the share.
@@ -2260,19 +3073,46 @@ mod tests {
         assert_eq!(titles(&info), vec![None, Some("Your share")]);
 
         // Both share at once: both directions are listed.
-        info.remote_share = Some((2560, 1440));
-        info.remote_share_fps = 60;
+        info.peers[0].remote_share = Some((2560, 1440));
+        info.peers[0].remote_share_fps = 60;
+        info.watched_share = Some("peer".into());
+        info.share_watchers = 1;
         let sections = stats_sections(&info);
         assert_eq!(
             titles(&info),
             vec![None, Some("Your share"), Some("Their share")]
         );
+        let ours = &sections[1].1;
+        assert!(ours.contains(&("Watchers".to_string(), "1".to_string())));
         let theirs = &sections[2].1;
-        assert!(theirs.contains(&("Sent as", "2560×1440 · 60 fps".to_string())));
+        assert!(theirs.contains(&("Sent as".to_string(), "2560×1440 · 60 fps".to_string())));
 
         // Stopping ours keeps theirs.
         info.sharing = None;
         assert_eq!(titles(&info), vec![None, Some("Their share")]);
+
+        // Group call adds per-peer rows.
+        info.peers
+            .push(PeerInfo::new("carol".into(), "Carol".into(), PeerStatus::Ringing));
+        let group_sections = stats_sections(&info);
+        assert_eq!(
+            titles(&info),
+            vec![None, Some("Their share"), Some("Peers")]
+        );
+        let peers_rows = &group_sections[2].1;
+        assert_eq!(peers_rows.len(), 2);
+        assert_eq!(peers_rows[1], ("Carol".to_string(), "Ringing…".to_string()));
+    }
+
+    #[test]
+    fn group_grid_columns_are_responsive() {
+        assert_eq!(grid_columns(900.0, 1), 1);
+        assert_eq!(grid_columns(360.0, 4), 1);
+        assert_eq!(grid_columns(600.0, 2), 2);
+        assert_eq!(grid_columns(600.0, 6), 2);
+        assert_eq!(grid_columns(900.0, 4), 2);
+        assert_eq!(grid_columns(900.0, 5), 3);
+        assert_eq!(grid_columns(900.0, 7), 3);
     }
 
     #[test]

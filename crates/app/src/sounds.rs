@@ -55,6 +55,8 @@ pub struct CallBits {
     pub deafened: bool,
     pub sharing: bool,
     pub remote_sharing: bool,
+    /// Number of connected peers in the call (drives join/leave cues in groups).
+    pub connected_peers: usize,
 }
 
 /// What the sound rules look at in [`UiState`]. Cheap to compute and copy.
@@ -77,7 +79,8 @@ impl SoundDigest {
             muted: c.muted,
             deafened: c.deafened,
             sharing: c.sharing.is_some(),
-            remote_sharing: c.remote_share.is_some(),
+            remote_sharing: c.sharers().next().is_some(),
+            connected_peers: c.peers.iter().filter(|p| p.is_connected()).count(),
         });
         Self { phase, call }
     }
@@ -160,7 +163,15 @@ fn in_call_cues(b: CallBits, a: CallBits, quiet_shares: bool, out: &mut Vec<Acti
         };
         out.push(Action::Play(s));
     }
-    if a.deafened || quiet_shares {
+    if a.deafened {
+        return;
+    }
+    if a.connected_peers > b.connected_peers {
+        out.push(Action::Play(Sound::PeerJoined));
+    } else if a.connected_peers < b.connected_peers {
+        out.push(Action::Play(Sound::PeerLeft));
+    }
+    if quiet_shares {
         return;
     }
     if b.sharing != a.sharing {
@@ -416,11 +427,50 @@ mod tests {
     }
 
     #[test]
+    fn peer_join_and_leave_cues_in_group_calls() {
+        let one = CallBits {
+            connected_peers: 1,
+            ..Default::default()
+        };
+        let two = CallBits {
+            connected_peers: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            actions(in_call(one), in_call(two), false),
+            vec![Play(Sound::PeerJoined)]
+        );
+        assert_eq!(
+            actions(in_call(two), in_call(one), false),
+            vec![Play(Sound::PeerLeft)]
+        );
+        // Suppressed while deafened.
+        let deaf_one = CallBits {
+            deafened: true,
+            muted: true,
+            ..one
+        };
+        let deaf_two = CallBits {
+            deafened: true,
+            muted: true,
+            ..two
+        };
+        assert_eq!(actions(in_call(deaf_one), in_call(deaf_two), false), vec![]);
+        assert_eq!(actions(in_call(deaf_two), in_call(deaf_one), false), vec![]);
+        // Still plays even while share sounds are quieted.
+        assert_eq!(
+            actions(in_call(one), in_call(two), true),
+            vec![Play(Sound::PeerJoined)]
+        );
+    }
+
+    #[test]
     fn digest_reads_the_ui_state() {
         let mut s = UiState {
             phase: Phase::Incoming {
                 peer_name: "Bob".into(),
                 peer_id: "id".into(),
+                room_peers: vec![],
             },
             ..Default::default()
         };
@@ -434,6 +484,7 @@ mod tests {
             in_call(CallBits {
                 muted: true,
                 sharing: true,
+                connected_peers: 1,
                 ..Default::default()
             })
         );
