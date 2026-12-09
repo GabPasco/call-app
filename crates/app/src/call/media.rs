@@ -218,12 +218,15 @@ fn spawn_guarded(
     crash_msg: &'static str,
     f: impl FnOnce() + Send + 'static,
 ) {
+    let is_video = name == "video";
     let res = thread::Builder::new()
         .name(format!("call-{name}"))
         .spawn(move || {
             if catch_unwind(AssertUnwindSafe(f)).is_err() {
                 tracing::error!("{crash_msg}");
-                shared.update_call(|c| c.clear_sharing());
+                if is_video {
+                    shared.update_call(|c| c.clear_sharing());
+                }
                 shared.notify(NoticeKind::Error, crash_msg);
             }
         });
@@ -481,12 +484,13 @@ fn audio_thread(
         Share(usize, Result<call_net::AudioPacket, crossbeam_channel::RecvError>),
     }
 
+    let mut entries: Vec<(usize, usize, bool)> = Vec::new();
     loop {
         let ev = {
             let mut sel = Select::new();
             let cmd_idx = sel.recv(&cmds);
             let tick_idx = sel.recv(&ticker);
-            let mut entries: Vec<(usize, usize, bool)> = Vec::with_capacity(peers.len() * 2);
+            entries.clear();
             for (i, p) in peers.iter().enumerate() {
                 if p.voice_open {
                     entries.push((sel.recv(&p.voice_rx), i, true));
@@ -543,28 +547,36 @@ fn audio_thread(
                     peer_volumes.insert(peer_id.clone(), volume);
                     let voice_rx = call.audio_rx();
                     let share_rx = call.share_audio_rx();
-                    let slot = if let Some(existing) = peers.iter_mut().find(|p| p.id == peer_id) {
-                        existing.call = call;
-                        existing.voice_rx = voice_rx;
-                        existing.voice_open = true;
-                        existing.share_rx = share_rx;
-                        existing.share_open = true;
-                        existing.slot
-                    } else {
-                        let slot = next_slot;
-                        next_slot += 1;
-                        peers.push(AudioPeer {
-                            id: peer_id,
-                            slot,
-                            call,
-                            voice_rx,
-                            voice_open: true,
-                            share_rx,
-                            share_open: true,
-                        });
-                        slot
-                    };
+                    let (slot, replaced) =
+                        if let Some(existing) = peers.iter_mut().find(|p| p.id == peer_id) {
+                            existing.call = call;
+                            existing.voice_rx = voice_rx;
+                            existing.voice_open = true;
+                            existing.share_rx = share_rx;
+                            existing.share_open = true;
+                            (existing.slot, true)
+                        } else {
+                            let slot = next_slot;
+                            next_slot += 1;
+                            peers.push(AudioPeer {
+                                id: peer_id.clone(),
+                                slot,
+                                call,
+                                voice_rx,
+                                voice_open: true,
+                                share_rx,
+                                share_open: true,
+                            });
+                            (slot, false)
+                        };
                     if let Some(e) = &engine {
+                        if replaced {
+                            // Reset old jitter buffer and decoder before accepting the new stream.
+                            e.remove_peer(slot);
+                            if watched_share.as_deref() == Some(peer_id.as_str()) {
+                                e.end_share_audio();
+                            }
+                        }
                         e.set_peer_volume(slot, volume);
                     }
                     update_audio_targets(&targets, &peers);
@@ -900,6 +912,13 @@ fn update_watcher_targets(
     count
 }
 
+fn clear_watchers(peers: &mut [VideoPeer], watcher_targets: &CallTargets, shared: &Shared) {
+    for p in peers.iter_mut() {
+        p.watching_us = false;
+    }
+    update_watcher_targets(watcher_targets, peers, shared);
+}
+
 fn update_watched_target(
     watched_target: &WatchedTarget,
     watched_peer_id: Option<&str>,
@@ -1088,7 +1107,7 @@ fn start_share(
 fn maybe_renegotiate_codec(
     share: &mut Option<ActiveShare>,
     last_request: &mut Option<ShareRequest>,
-    peers: &[VideoPeer],
+    peers: &mut [VideoPeer],
     watcher_targets: &CallTargets,
     shared: &Shared,
     counters: &Arc<Counters>,
@@ -1110,6 +1129,7 @@ fn maybe_renegotiate_codec(
     if let Some(old) = share.take() {
         old.stop("codec_switch", media_gen, call_log);
     }
+    clear_watchers(peers, watcher_targets, shared);
     sample_logger.reset_share_tx();
     *share = start_share(peers, watcher_targets, shared, counters, req, call_log);
     if share.is_none() {
@@ -1181,12 +1201,13 @@ fn video_thread(
         Frame(usize, Result<call_net::EncodedFrame, crossbeam_channel::RecvError>),
     }
 
+    let mut entries: Vec<(usize, usize)> = Vec::new();
     loop {
         let ev = {
             let mut sel = Select::new();
             let cmd_idx = sel.recv(&cmds);
             let tick_idx = sel.recv(&ticker);
-            let mut entries: Vec<(usize, usize)> = Vec::with_capacity(peers.len());
+            entries.clear();
             for (i, p) in peers.iter().enumerate() {
                 if p.video_open {
                     entries.push((sel.recv(&p.video_rx), i));
@@ -1230,16 +1251,17 @@ fn video_thread(
                             audio: s.audio.is_some(),
                         });
                     }
-                    if let Some(existing) = peers.iter_mut().find(|p| p.id == peer_id) {
+                    let replaced = if let Some(existing) = peers.iter_mut().find(|p| p.id == peer_id) {
                         existing.call = call;
                         existing.video_rx = video_rx;
                         existing.video_open = true;
                         existing.decoders = vec![VideoCodec::H264];
                         existing.watching_us = false;
                         existing.prev_stats = None;
+                        true
                     } else {
                         peers.push(VideoPeer {
-                            id: peer_id,
+                            id: peer_id.clone(),
                             call,
                             video_rx,
                             video_open: true,
@@ -1247,6 +1269,12 @@ fn video_thread(
                             watching_us: false,
                             prev_stats: None,
                         });
+                        false
+                    };
+                    if replaced && watched_peer_id.as_deref() == Some(peer_id.as_str()) {
+                        receiver.reset();
+                        shared.frame.clear();
+                        recv_bytes = 0;
                     }
                     update_watcher_targets(&watcher_targets, &peers, &shared);
                     update_watched_target(&watched_target, watched_peer_id.as_deref(), &peers);
@@ -1265,7 +1293,7 @@ fn video_thread(
                         maybe_renegotiate_codec(
                             &mut share,
                             &mut last_request,
-                            &peers,
+                            &mut peers,
                             &watcher_targets,
                             &shared,
                             &counters,
@@ -1287,7 +1315,7 @@ fn video_thread(
                         maybe_renegotiate_codec(
                             &mut share,
                             &mut last_request,
-                            &peers,
+                            &mut peers,
                             &watcher_targets,
                             &shared,
                             &counters,
@@ -1325,6 +1353,7 @@ fn video_thread(
                     if let Some(old) = share.take() {
                         old.stop("replaced", media_gen, call_log.as_ref());
                     }
+                    clear_watchers(&mut peers, &watcher_targets, &shared);
                     sample_logger.reset_share_tx();
                     share = start_share(
                         &peers,
@@ -1378,6 +1407,7 @@ fn video_thread(
                                 if let Some(old) = share.take() {
                                     old.stop("settings_changed", media_gen, call_log.as_ref());
                                 }
+                                clear_watchers(&mut peers, &watcher_targets, &shared);
                                 sample_logger.reset_share_tx();
                                 share = start_share(
                                     &peers,
@@ -1403,6 +1433,7 @@ fn video_thread(
                         old.stop("user", media_gen, call_log.as_ref());
                         broadcast_control(&peers, &Control::ScreenShareStopped);
                     }
+                    clear_watchers(&mut peers, &watcher_targets, &shared);
                     sample_logger.reset_share_tx();
                     shared.update_call(|c| c.clear_sharing());
                 }

@@ -56,11 +56,11 @@ struct StreamPlayback {
     compressed: Vec<f32>,
     /// Decoded (interleaved) samples not mixed yet.
     queued: Vec<f32>,
-    last_packet: Instant,
+    last_packet: Option<Instant>,
 }
 
 impl StreamPlayback {
-    fn new(channels: usize, now: Instant) -> Result<Self> {
+    fn new(channels: usize, last_packet: Option<Instant>) -> Result<Self> {
         Ok(Self {
             channels,
             jitter: JitterBuffer::default(),
@@ -68,7 +68,7 @@ impl StreamPlayback {
             pcm: vec![0.0; MAX_DECODED * channels],
             compressed: Vec::with_capacity(FRAME_SAMPLES * channels),
             queued: Vec::with_capacity(FRAME_SAMPLES * channels * 2),
-            last_packet: now,
+            last_packet,
         })
     }
 
@@ -141,7 +141,9 @@ struct PeerPlayback {
 impl PeerPlayback {
     /// Nothing to play and nothing on its way.
     fn idle(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.voice.last_packet) > PEER_IDLE
+        self.voice
+            .last_packet
+            .is_none_or(|t| now.saturating_duration_since(t) > PEER_IDLE)
             && self.voice.jitter.buffered_ms() == 0
     }
 }
@@ -160,11 +162,11 @@ pub struct Mixer {
 }
 
 impl Mixer {
-    fn peer(&mut self, peer: u64, now: Instant) -> Option<&mut PeerPlayback> {
+    fn peer(&mut self, peer: u64, last_packet: Option<Instant>) -> Option<&mut PeerPlayback> {
         use std::collections::hash_map::Entry;
         match self.peers.entry(peer) {
             Entry::Occupied(e) => Some(e.into_mut()),
-            Entry::Vacant(e) => match StreamPlayback::new(1, now) {
+            Entry::Vacant(e) => match StreamPlayback::new(1, last_packet) {
                 Ok(voice) => Some(e.insert(PeerPlayback { voice, volume: 1.0, level: 0.0 })),
                 Err(e) => {
                     tracing::warn!("voice playback: {e:#}");
@@ -176,15 +178,15 @@ impl Mixer {
 
     /// A voice packet that arrived `at` (`arrival_ms` on the engine's clock).
     pub fn push_voice(&mut self, peer: u64, pkt: AudioPacket, at: Instant, arrival_ms: f64) {
-        if let Some(p) = self.peer(peer, at) {
-            p.voice.last_packet = at;
+        if let Some(p) = self.peer(peer, Some(at)) {
+            p.voice.last_packet = Some(at);
             p.voice.jitter.push(pkt, arrival_ms);
         }
     }
 
     pub fn push_share(&mut self, pkt: AudioPacket, at: Instant, arrival_ms: f64) {
         if self.share.is_none() {
-            match StreamPlayback::new(OUT_CHANNELS, at) {
+            match StreamPlayback::new(OUT_CHANNELS, Some(at)) {
                 Ok(s) => self.share = Some(s),
                 Err(e) => {
                     tracing::warn!("shared audio playback: {e:#}");
@@ -193,13 +195,13 @@ impl Mixer {
             }
         }
         if let Some(share) = self.share.as_mut() {
-            share.last_packet = at;
+            share.last_packet = Some(at);
             share.jitter.push(pkt, arrival_ms);
         }
     }
 
     pub fn set_volume(&mut self, peer: u64, volume: f32) {
-        if let Some(p) = self.peer(peer, Instant::now()) {
+        if let Some(p) = self.peer(peer, None) {
             p.volume = volume;
         }
     }
@@ -218,7 +220,10 @@ impl Mixer {
 
     /// Drop the shared audio's state if it stopped arriving.
     pub fn expire_share(&mut self, now: Instant) {
-        let idle = |s: &StreamPlayback| now.saturating_duration_since(s.last_packet) > SHARE_IDLE;
+        let idle = |s: &StreamPlayback| {
+            s.last_packet
+                .is_none_or(|t| now.saturating_duration_since(t) > SHARE_IDLE)
+        };
         if self.share.as_ref().is_some_and(idle) {
             self.end_share();
         }
@@ -611,5 +616,18 @@ mod tests {
         assert!(sim.mixer.share_stats().0);
         sim.mixer.expire_share(sim.now + SHARE_IDLE * 2);
         assert!(!sim.mixer.share_stats().0);
+    }
+
+    #[test]
+    fn set_volume_keeps_quiet_peer_idle() {
+        let mut sim = Sim::new();
+        sim.mixer.set_volume(99, 0.5);
+        for _ in 0..5 {
+            let out = sim.mix();
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+        let st = sim.mixer.voice_stats(sim.now);
+        assert_eq!(st.counters.silence_frames, 0);
+        assert_eq!(st.counters.plc_frames, 0);
     }
 }

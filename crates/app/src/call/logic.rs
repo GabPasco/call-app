@@ -154,6 +154,34 @@ pub fn clean_name(name: &str) -> String {
     name.trim().chars().take(MAX_NAME_CHARS).collect()
 }
 
+/// Whether `reason` from a peer's `Control::Decline` during mesh connect is transient
+/// (e.g. they haven't processed their own `Hello` yet and are still in `Ringing`).
+pub fn is_transient_mesh_decline(reason: &str) -> bool {
+    matches!(reason, BUSY | "not ready yet")
+}
+
+/// Normalize a peer's announced decoder list: unique entries in preference order,
+/// always including H.264, bounded to `VideoCodec::PREFERENCE.len()` (3 items).
+pub fn normalize_decoders(codecs: &[VideoCodec]) -> Vec<VideoCodec> {
+    VideoCodec::PREFERENCE
+        .into_iter()
+        .filter(|c| *c == VideoCodec::H264 || codecs.contains(c))
+        .collect()
+}
+
+/// Whether `id` is a canonical, valid peer endpoint ID (not a ticket or arbitrary bytes).
+pub fn is_valid_peer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_TICKET_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && call_net::target_id(id).ok().as_deref() == Some(id)
+}
+
+/// A peer-supplied ticket, dropped unless it is well-formed and resolves to `peer_id`.
+pub fn clean_ticket_for(peer_id: &str, ticket: Option<String>) -> Option<String> {
+    clean_ticket(ticket).filter(|t| call_net::target_id(t).ok().as_deref() == Some(peer_id))
+}
+
 /// A peer-supplied ticket, dropped unless it could be one.
 pub fn clean_ticket(ticket: Option<String>) -> Option<String> {
     ticket.filter(|t| {
@@ -162,8 +190,9 @@ pub fn clean_ticket(ticket: Option<String>) -> Option<String> {
 }
 
 /// The people in a received roster we still have to connect to: not us, nobody we
-/// already have (`known`, in any state) or who just left, and no more than fit in the
-/// room. Names and tickets come out cleaned.
+/// already have (`known`, in any state) or who just left, only valid endpoint IDs,
+/// and no more than fit in the room. Names and tickets come out cleaned (with tickets
+/// cryptographically verified to match each member's `id`).
 pub fn reconcile_roster(
     my_id: &str,
     known: &[&str],
@@ -177,7 +206,7 @@ pub fn reconcile_roster(
         if new.len() >= room_left {
             break;
         }
-        if id.is_empty()
+        if !is_valid_peer_id(id)
             || id == my_id
             || known.contains(&id)
             || left.contains(&id)
@@ -187,7 +216,7 @@ pub fn reconcile_roster(
         }
         new.push(PeerMember {
             id: m.id.clone(),
-            ticket: clean_ticket(m.ticket.clone()),
+            ticket: clean_ticket_for(id, m.ticket.clone()),
             display_name: clean_name(&m.display_name),
         });
     }
@@ -639,11 +668,19 @@ mod tests {
         assert!(!keep_own_dial("b", "a", false));
     }
 
-    fn member(id: &str) -> PeerMember {
+    async fn test_node_id_and_ticket(seed: u8) -> (String, String) {
+        let node = call_net::Node::bind_local(Some([seed; 32])).await.unwrap();
+        let id = node.id();
+        let ticket = node.ticket().await.unwrap();
+        node.shutdown().await;
+        (id, ticket)
+    }
+
+    fn member_with(id: &str, ticket: Option<String>, name: &str) -> PeerMember {
         PeerMember {
             id: id.into(),
-            ticket: Some(format!("ticket{id}")),
-            display_name: format!("Name {id}"),
+            ticket,
+            display_name: name.into(),
         }
     }
 
@@ -651,49 +688,127 @@ mod tests {
         members.iter().map(|m| m.id.as_str()).collect()
     }
 
-    #[test]
-    fn roster_yields_only_new_people() {
-        let members = ["me", "a", "b", "gone", "c", "b"].map(member);
-        let new = reconcile_roster("me", &["a"], &["gone"], &members);
-        assert_eq!(new, vec![member("b"), member("c")]);
-        assert!(reconcile_roster("me", &["a", "b", "c"], &["gone"], &members).is_empty());
-        assert!(reconcile_roster("me", &[], &[], &[]).is_empty());
+    #[tokio::test]
+    async fn roster_yields_only_new_people() {
+        let (me, _) = test_node_id_and_ticket(1).await;
+        let (a, ta) = test_node_id_and_ticket(2).await;
+        let (b, tb) = test_node_id_and_ticket(3).await;
+        let (gone, tg) = test_node_id_and_ticket(4).await;
+        let (c, tc) = test_node_id_and_ticket(5).await;
+        let members = [
+            member_with(&me, None, "Me"),
+            member_with(&a, Some(ta), "A"),
+            member_with(&b, Some(tb.clone()), "B"),
+            member_with(&gone, Some(tg), "Gone"),
+            member_with(&c, Some(tc.clone()), "C"),
+            member_with(&b, Some(tb.clone()), "B dup"),
+        ];
+        let new = reconcile_roster(&me, &[&a], &[&gone], &members);
+        assert_eq!(
+            new,
+            vec![
+                member_with(&b, Some(tb), "B"),
+                member_with(&c, Some(tc), "C"),
+            ]
+        );
+        assert!(reconcile_roster(&me, &[&a, &b, &c], &[&gone], &members).is_empty());
+        assert!(reconcile_roster(&me, &[], &[], &[]).is_empty());
         // Once the tombstone expired they can come back.
-        assert_eq!(ids(&reconcile_roster("me", &["a", "b", "c"], &[], &members)), ["gone"]);
+        assert_eq!(
+            ids(&reconcile_roster(&me, &[&a, &b, &c], &[], &members)),
+            [gone.as_str()]
+        );
     }
 
-    #[test]
-    fn roster_is_bounded_by_the_room() {
-        let many: Vec<PeerMember> = (0..50).map(|i| member(&format!("p{i:02}"))).collect();
+    #[tokio::test]
+    async fn roster_is_bounded_by_the_room() {
+        let (me, _) = test_node_id_and_ticket(10).await;
+        let mut many = Vec::new();
+        for seed in 11..25u8 {
+            let (id, ticket) = test_node_id_and_ticket(seed).await;
+            many.push(member_with(&id, Some(ticket), &format!("P{seed}")));
+        }
         assert_eq!(
-            reconcile_roster("me", &[], &[], &many).len(),
+            reconcile_roster(&me, &[], &[], &many).len(),
             MAX_ROOM_SIZE - 1
         );
         let known: Vec<String> = (0..MAX_ROOM_SIZE - 2).map(|i| format!("k{i}")).collect();
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
-        assert_eq!(ids(&reconcile_roster("me", &known, &[], &many)), ["p00"]);
+        assert_eq!(
+            ids(&reconcile_roster(&me, &known, &[], &many)),
+            [many[0].id.as_str()]
+        );
         let full = [known.as_slice(), &["x"]].concat();
-        assert!(reconcile_roster("me", &full, &[], &many).is_empty());
+        assert!(reconcile_roster(&me, &full, &[], &many).is_empty());
     }
 
-    #[test]
-    fn roster_names_and_tickets_are_cleaned() {
+    #[tokio::test]
+    async fn roster_names_ids_and_tickets_are_verified_and_cleaned() {
+        let (me, _) = test_node_id_and_ticket(30).await;
+        let (alice, alice_ticket) = test_node_id_and_ticket(31).await;
+        let (eve, eve_ticket) = test_node_id_and_ticket(32).await;
+
+        // Valid member ID with oversized ticket and control-char name: ticket dropped, name cleaned.
         let hostile = PeerMember {
-            id: "a".into(),
+            id: alice.clone(),
             ticket: Some("x".repeat(MAX_TICKET_LEN + 1)),
             display_name: format!(" \u{7}{}\n", "é".repeat(500)),
         };
-        let new = reconcile_roster("me", &[], &[], &[hostile]);
+        let new = reconcile_roster(&me, &[], &[], &[hostile]);
+        assert_eq!(new.len(), 1);
         assert_eq!(new[0].ticket, None);
         assert_eq!(new[0].display_name, "é".repeat(MAX_NAME_CHARS));
+
+        // Spoofed ticket: Eve's ticket attached to Alice's ID must be dropped!
+        let spoofed = PeerMember {
+            id: alice.clone(),
+            ticket: Some(eve_ticket.clone()),
+            display_name: "Alice".into(),
+        };
+        let new = reconcile_roster(&me, &[], &[], &[spoofed]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].id, alice);
+        assert_eq!(new[0].ticket, None);
+
+        // Matching ticket is kept.
+        assert_eq!(clean_ticket_for(&alice, Some(alice_ticket.clone())), Some(alice_ticket.clone()));
+        assert_eq!(clean_ticket_for(&alice, Some(eve_ticket)), None);
+        assert_eq!(clean_ticket_for(&alice, Some(alice.clone())), Some(alice.clone()));
+        assert_eq!(clean_ticket_for(&alice, Some(eve)), None);
+
+        // Invalid / non-canonical / ticket-as-id / oversized member IDs are rejected.
+        let bad_ids = [
+            member_with("", None, "Empty"),
+            member_with("not-a-valid-endpoint-id", None, "Bad"),
+            member_with(&alice_ticket, None, "TicketAsId"),
+            member_with(&"a".repeat(10_000), None, "Huge"),
+        ];
+        assert!(reconcile_roster(&me, &[], &[], &bad_ids).is_empty());
+
         assert_eq!(clean_name(" \t "), "");
         assert_eq!(clean_name("Ana\r\nMaria"), "AnaMaria");
         assert_eq!(clean_ticket(Some("endpointab12".into())), Some("endpointab12".into()));
         assert_eq!(clean_ticket(Some("with space".into())), None);
         assert_eq!(clean_ticket(Some(String::new())), None);
         assert_eq!(clean_ticket(None), None);
-        // No id, nobody to connect to.
-        assert!(reconcile_roster("me", &[], &[], &[member("")]).is_empty());
+    }
+
+    #[test]
+    fn transient_mesh_declines_and_decoder_normalization() {
+        assert!(is_transient_mesh_decline("busy in another call"));
+        assert!(is_transient_mesh_decline("not ready yet"));
+        assert!(!is_transient_mesh_decline("the call is over"));
+        assert!(!is_transient_mesh_decline("the call is full"));
+        assert!(!is_transient_mesh_decline("declined"));
+
+        use VideoCodec::{Av1, H264, Hevc};
+        assert_eq!(normalize_decoders(&[]), vec![H264]);
+        let flood = vec![Av1; 10_000];
+        assert_eq!(normalize_decoders(&flood), vec![Av1, H264]);
+        assert_eq!(
+            normalize_decoders(&[H264, Hevc, Av1, Hevc]),
+            vec![Av1, Hevc, H264]
+        );
     }
 
     #[test]

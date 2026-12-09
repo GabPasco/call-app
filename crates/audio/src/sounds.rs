@@ -87,10 +87,12 @@ pub enum Sound {
     PeerJoined,
     /// Someone left the active call (others remain).
     PeerLeft,
+    /// Someone is asking to join our active call.
+    JoinRequest,
 }
 
 impl Sound {
-    pub const ALL: [Sound; 16] = [
+    pub const ALL: [Sound; 17] = [
         Sound::Ringtone,
         Sound::Ringback,
         Sound::Connected,
@@ -107,6 +109,7 @@ impl Sound {
         Sound::Undeafened,
         Sound::PeerJoined,
         Sound::PeerLeft,
+        Sound::JoinRequest,
     ];
 
     /// Ringtone and ringback repeat until stopped; everything else plays once.
@@ -705,6 +708,13 @@ fn recipe(sound: Sound) -> Recipe {
             total_ms: 310.0,
             decay_ms: 100.0,
             peak: SOFT_CUE_PEAK,
+        },
+        // Gentle double knock when someone asks to join an active call.
+        Sound::JoinRequest => Recipe {
+            notes: &[(E5, 0.0, 120.0), (B5, 90.0, 200.0)],
+            total_ms: 300.0,
+            decay_ms: 95.0,
+            peak: CUE_PEAK,
         },
     }
 }

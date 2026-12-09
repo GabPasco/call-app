@@ -538,11 +538,13 @@ impl<B: Backend> Worker<B> {
     }
 
     fn run(&mut self) {
-        while let Some((job, keyframe)) = self.next_job() {
+        while let Some((job, keyframe, forced)) = self.next_job() {
             let new_picture = matches!(job, Job::New(_));
             if let Job::New(frame) = job {
                 if !self.backend.load(frame, &self.shared) {
-                    if keyframe {
+                    if forced {
+                        self.shared.keyframe_forced.store(true, Ordering::Release);
+                    } else if keyframe {
                         self.shared.keyframe_requested.store(true, Ordering::Release);
                     }
                     continue;
@@ -556,8 +558,9 @@ impl<B: Backend> Worker<B> {
     /// Block until there is something to encode and the backend can take it: a new
     /// frame once the fps pacing allows it, a repeat of the last picture (static
     /// screen or keyframe request), or `None` on stop. Also returns whether a
-    /// validated keyframe request was consumed for this encode.
-    fn next_job(&mut self) -> Option<(Job<B::Frame>, bool)> {
+    /// validated keyframe request was consumed for this encode, and whether it was
+    /// forced (bypasses `KEYFRAME_REQUEST_SLACK` on retry).
+    fn next_job(&mut self) -> Option<(Job<B::Frame>, bool, bool)> {
         let shared = self.shared.clone();
         let mut slot = shared.lock();
         loop {
@@ -593,7 +596,11 @@ impl<B: Backend> Worker<B> {
                     let forced = shared.keyframe_forced.swap(false, Ordering::AcqRel);
                     let consume_keyframe =
                         (useful && shared.keyframe_requested.swap(false, Ordering::AcqRel)) || forced;
-                    return Some((slot.latest.take().map_or(Job::Repeat, Job::New), consume_keyframe));
+                    return Some((
+                        slot.latest.take().map_or(Job::Repeat, Job::New),
+                        consume_keyframe,
+                        forced,
+                    ));
                 }
                 // The encoder is busy; it wakes us when it wants input. The timeout
                 // is only a safety net.

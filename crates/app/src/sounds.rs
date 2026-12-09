@@ -57,6 +57,8 @@ pub struct CallBits {
     pub remote_sharing: bool,
     /// Number of connected peers in the call (drives join/leave cues in groups).
     pub connected_peers: usize,
+    /// Pending join requests while in-call (plays a gentle cue on new knock).
+    pub incoming_joins: usize,
 }
 
 /// What the sound rules look at in [`UiState`]. Cheap to compute and copy.
@@ -81,6 +83,7 @@ impl SoundDigest {
             sharing: c.sharing.is_some(),
             remote_sharing: c.sharers().next().is_some(),
             connected_peers: c.peers.iter().filter(|p| p.is_connected()).count(),
+            incoming_joins: c.incoming_joins.len(),
         });
         Self { phase, call }
     }
@@ -165,6 +168,9 @@ fn in_call_cues(b: CallBits, a: CallBits, quiet_shares: bool, out: &mut Vec<Acti
     }
     if a.deafened {
         return;
+    }
+    if a.incoming_joins > b.incoming_joins {
+        out.push(Action::Play(Sound::JoinRequest));
     }
     if a.connected_peers > b.connected_peers {
         out.push(Action::Play(Sound::PeerJoined));
@@ -462,6 +468,21 @@ mod tests {
             actions(in_call(one), in_call(two), true),
             vec![Play(Sound::PeerJoined)]
         );
+        // Incoming join request plays a gentle knock (suppressed while deafened).
+        let knock = CallBits {
+            incoming_joins: 1,
+            ..one
+        };
+        assert_eq!(
+            actions(in_call(one), in_call(knock), false),
+            vec![Play(Sound::JoinRequest)]
+        );
+        assert_eq!(actions(in_call(knock), in_call(one), false), vec![]);
+        let deaf_knock = CallBits {
+            incoming_joins: 1,
+            ..deaf_one
+        };
+        assert_eq!(actions(in_call(deaf_one), in_call(deaf_knock), false), vec![]);
     }
 
     #[test]

@@ -23,9 +23,9 @@ use tokio::task::JoinHandle;
 
 use super::logic::{
     Activity, CloseAction, HELLO_TIMEOUT, IncomingCtx, IncomingDecision, LEFT_PEER_TTL,
-    RECONNECT_WINDOW, RING_TIMEOUT, choose_watched_share, clean_name, clean_ticket,
-    deafen_transition, decide_incoming, keep_own_dial, mesh_dial_delay, on_close,
-    reconcile_roster, room_phase, short_id, should_dial_mesh_peer,
+    RECONNECT_WINDOW, RING_TIMEOUT, choose_watched_share, clean_name, clean_ticket_for,
+    deafen_transition, decide_incoming, is_transient_mesh_decline, keep_own_dial, mesh_dial_delay,
+    normalize_decoders, on_close, reconcile_roster, room_phase, short_id, should_dial_mesh_peer,
 };
 use super::media::{AudioCmd, Media, MediaParams, ShareRequest, VideoCmd};
 use super::{
@@ -44,6 +44,8 @@ const REDIAL_BACKOFF: Duration = Duration::from_secs(2);
 const TICKET_REFRESH: Duration = Duration::from_secs(60);
 /// Cap simultaneous unaccepted join requests so a flood cannot grow memory.
 const MAX_PENDING_JOINS: usize = 8;
+/// Cap incoming connections still waiting for `Control::Hello` (each has a small event thread).
+const MAX_PENDING_HELLOS: usize = 32;
 
 enum Internal {
     Bound(Result<Node>),
@@ -1204,7 +1206,7 @@ impl Controller {
             });
         });
 
-        let ticket = clean_ticket(Some(target));
+        let ticket = clean_ticket_for(&peer_id, Some(target));
         let since = Instant::now();
         let vol = room.volume_for(&peer_id);
         room.peers.insert(
@@ -1384,21 +1386,31 @@ impl Controller {
         let my_ticket = self.my_ticket();
         let my_name = self.display_name();
 
-        let (roster_for_all, other_calls) = {
+        let (roster_for_all, other_calls, was_connected) = {
             let Session::Room(room) = &mut self.session else {
                 call.close("no active room");
                 return;
             };
             room.left_peers.remove(&peer_id);
+            if let Some(pj) = room.pending_joins.remove(&peer_id)
+                && pj.key != key
+            {
+                pj.call.close("already connected");
+            }
             let vol = room.volume_for(&peer_id);
-            let best_ticket = clean_ticket(ticket).or_else(|| {
+            let best_ticket = clean_ticket_for(&peer_id, ticket).or_else(|| {
                 room.peers
                     .get(&peer_id)
                     .and_then(|existing| existing.ticket.clone())
             });
+            let mut was_connected = false;
             if let Some(old) = room.peers.remove(&peer_id) {
+                was_connected = matches!(old.state, PeerConnState::Connected { .. });
                 old.state
                     .abort_and_close_except(Some(key), "replaced by a new connection");
+            }
+            if was_connected {
+                room.sharer_order.retain(|id| id != &peer_id);
             }
             room.peers.insert(
                 peer_id.clone(),
@@ -1428,8 +1440,16 @@ impl Controller {
                 .filter(|p| p.id != peer_id)
                 .filter_map(|p| p.state.connected_call().cloned())
                 .collect();
-            (build_roster_msg(&my_id, my_ticket, my_name, room), others)
+            (
+                build_roster_msg(&my_id, my_ticket, my_name, room),
+                others,
+                was_connected,
+            )
         };
+
+        if was_connected {
+            self.reconcile_watched_share();
+        }
 
         // Send full roster to the newcomer and broadcast updated roster to everyone else.
         self.send(&call, roster_for_all.clone());
@@ -1447,7 +1467,12 @@ impl Controller {
         };
         self.shared.update(|s| {
             if let Some(c) = s.call.as_mut() {
+                c.incoming_joins.retain(|j| j.peer_id != peer_id);
                 if let Some(existing) = c.peer_mut(&peer_id) {
+                    if was_connected {
+                        existing.disconnected();
+                        existing.decoders = vec![call_video::VideoCodec::H264];
+                    }
                     existing.name = peer_name.clone();
                     existing.status = PeerStatus::Connected;
                     existing.volume = vol;
@@ -1605,6 +1630,14 @@ impl Controller {
                     .update(|s| s.ticket_error = Some(format!("{e:#}")));
             }
             Internal::Incoming(call) => {
+                if self.pending.len() >= MAX_PENDING_HELLOS {
+                    tracing::warn!(
+                        "rejecting incoming connection from {}: too many pending hellos",
+                        call.remote_id()
+                    );
+                    call.close("too many pending connections");
+                    return;
+                }
                 let key = self.pump(&call);
                 tracing::info!("incoming connection from {}", call.remote_id());
                 self.pending.insert(
@@ -1733,6 +1766,19 @@ impl Controller {
             (Kind::Stale, Ok(call)) => call.close("cancelled"),
             (Kind::Stale, Err(_)) => {}
             (Kind::Inviting { since, name }, Ok(call)) => {
+                if call.remote_id() != peer_id {
+                    tracing::warn!(
+                        "invite dial connected to unexpected peer {} (expected {peer_id})",
+                        call.remote_id()
+                    );
+                    call.close("peer id mismatch");
+                    self.remove_room_peer(&peer_id, false, "peer id mismatch", None, None);
+                    self.shared.notify(
+                        NoticeKind::Error,
+                        format!("Couldn't reach {name}: unexpected peer identity."),
+                    );
+                    return;
+                }
                 let key = self.pump(&call);
                 self.send(&call, self.make_hello(Some(room_id), false, room_peers));
                 if let Session::Room(room) = &mut self.session
@@ -1759,6 +1805,20 @@ impl Controller {
                     .notify_detail(NoticeKind::Error, text, Some(detail));
             }
             (Kind::Mesh, Ok(call)) => {
+                if call.remote_id() != peer_id {
+                    tracing::warn!(
+                        "mesh dial connected to unexpected peer {} (expected {peer_id})",
+                        call.remote_id()
+                    );
+                    call.close("peer id mismatch");
+                    if let Session::Room(room) = &mut self.session
+                        && let Some(p) = room.peers.get_mut(&peer_id)
+                    {
+                        p.ticket = None;
+                    }
+                    self.schedule_peer_dial(&peer_id, REDIAL_BACKOFF);
+                    return;
+                }
                 let key = self.pump(&call);
                 self.send(&call, self.make_hello(Some(room_id), true, Vec::new()));
                 if let Session::Room(room) = &mut self.session
@@ -1779,6 +1839,20 @@ impl Controller {
                 self.schedule_peer_dial(&peer_id, REDIAL_BACKOFF);
             }
             (Kind::Reconnecting { .. }, Ok(call)) => {
+                if call.remote_id() != peer_id {
+                    tracing::warn!(
+                        "redial connected to unexpected peer {} (expected {peer_id})",
+                        call.remote_id()
+                    );
+                    call.close("peer id mismatch");
+                    if let Session::Room(room) = &mut self.session
+                        && let Some(p) = room.peers.get_mut(&peer_id)
+                    {
+                        p.ticket = None;
+                    }
+                    self.schedule_peer_dial(&peer_id, REDIAL_BACKOFF);
+                    return;
+                }
                 let key = self.pump(&call);
                 self.send(&call, self.make_hello(Some(room_id), true, Vec::new()));
                 if let Session::Room(room) = &mut self.session
@@ -1873,7 +1947,7 @@ impl Controller {
     ) {
         let peer_id = call.remote_id();
         let name = self.peer_name(&peer_id, announced);
-        let ticket = clean_ticket(ticket);
+        let ticket = clean_ticket_for(&peer_id, ticket);
         let room_peers: Vec<String> = room_peers
             .into_iter()
             .take(MAX_ROOM_SIZE)
@@ -2068,10 +2142,12 @@ impl Controller {
                 let id = call.remote_id();
                 let name = self.peer_name(&id, &display_name);
                 let room_id = room_id.unwrap_or_else(random_room_id);
-                let best_ticket = clean_ticket(ticket).or_else(|| clean_ticket(Some(target)));
+                let best_ticket =
+                    clean_ticket_for(&id, ticket).or_else(|| clean_ticket_for(&id, Some(target)));
                 self.enter_room(room_id, Role::Caller, key, call, Peer { id, name }, best_ticket);
             }
             NetEvent::Control(Control::Decline { reason }) => {
+                let reason = clean_name(&reason);
                 if let Session::Ringing { call, .. } =
                     std::mem::replace(&mut self.session, Session::None)
                 {
@@ -2239,33 +2315,57 @@ impl Controller {
                         .notify(NoticeKind::Info, format!("Reconnected to {name}"));
                 }
             }
-            NetEvent::Control(Control::Decline { reason }) => match kind {
-                Kind::Ringing(name) => {
-                    let text = format!("{name} declined the invite: {reason}");
-                    self.remove_room_peer(
-                        peer_id,
-                        false,
-                        "invite declined",
-                        Some((NoticeKind::Info, text.clone())),
-                        Some((NoticeKind::Info, text)),
-                    );
+            NetEvent::Control(Control::Decline { reason }) => {
+                let clean_reason = clean_name(&reason);
+                match kind {
+                    Kind::Ringing(name) => {
+                        let text = format!("{name} declined the invite: {clean_reason}");
+                        self.remove_room_peer(
+                            peer_id,
+                            false,
+                            "invite declined",
+                            Some((NoticeKind::Info, text.clone())),
+                            Some((NoticeKind::Info, text)),
+                        );
+                    }
+                    Kind::Mesh(name) => {
+                        if is_transient_mesh_decline(&reason) {
+                            tracing::debug!(
+                                "mesh dial to {name} transiently declined ({clean_reason}); retrying"
+                            );
+                            if let Session::Room(room) = &mut self.session
+                                && let Some(p) = room.peers.get_mut(peer_id)
+                                && let PeerConnState::MeshConnecting {
+                                    call, hello_sent, ..
+                                } = &mut p.state
+                            {
+                                if let Some((_, c)) = call.take() {
+                                    c.close("transient decline");
+                                }
+                                *hello_sent = false;
+                            }
+                            self.schedule_peer_dial(peer_id, REDIAL_BACKOFF);
+                        } else {
+                            tracing::info!("mesh dial to {name} declined: {clean_reason}");
+                            self.remove_room_peer(peer_id, true, "mesh declined", None, None);
+                        }
+                    }
+                    Kind::Reconnecting(name, _) => {
+                        let text = format!("{name} left the call ({clean_reason})");
+                        self.remove_room_peer(
+                            peer_id,
+                            true,
+                            "peer declined reconnect",
+                            Some((NoticeKind::Info, text.clone())),
+                            Some((
+                                NoticeKind::Info,
+                                format!("{name} ended the call ({clean_reason})"),
+                            )),
+                        );
+                    }
+                    Kind::Other => {}
                 }
-                Kind::Mesh(name) => {
-                    tracing::info!("mesh dial to {name} declined: {reason}");
-                    self.remove_room_peer(peer_id, true, "mesh declined", None, None);
-                }
-                Kind::Reconnecting(name, _) => {
-                    let text = format!("{name} left the call ({reason})");
-                    self.remove_room_peer(
-                        peer_id,
-                        true,
-                        "peer declined reconnect",
-                        Some((NoticeKind::Info, text.clone())),
-                        Some((NoticeKind::Info, format!("{name} ended the call ({reason})"))),
-                    );
-                }
-                Kind::Other => {}
-            },
+            }
             NetEvent::Closed { reason } => match kind {
                 Kind::Ringing(name) => {
                     let text = format!("Invite to {name} didn't go through.");
@@ -2399,6 +2499,7 @@ impl Controller {
                     }
                 }
                 Control::VideoDecoders(codecs) => {
+                    let list = normalize_decoders(&codecs);
                     let peer_name = match &self.session {
                         Session::Room(room) => room
                             .peers
@@ -2407,24 +2508,20 @@ impl Controller {
                             .unwrap_or_else(|| short_id(peer_id)),
                         _ => return,
                     };
-                    tracing::info!(?codecs, "{peer_name} can decode");
+                    tracing::info!(codecs = ?list, "{peer_name} can decode");
                     self.record_log(LogEvent::PeerDecoders {
                         peer_id: Some(peer_id.to_string()),
-                        codecs: codecs.iter().map(|c| c.name().to_string()).collect(),
+                        codecs: list.iter().map(|c| c.name().to_string()).collect(),
                     });
-                    let mut list = codecs.clone();
-                    if !list.contains(&call_video::VideoCodec::H264) {
-                        list.push(call_video::VideoCodec::H264);
-                    }
                     self.shared.update_call(|c| {
                         if let Some(p) = c.peer_mut(peer_id) {
-                            p.decoders = list;
+                            p.decoders = list.clone();
                         }
                     });
                     if let Session::Room(room) = &self.session {
                         room.media.video(VideoCmd::PeerDecoders {
                             peer_id: peer_id.to_string(),
-                            codecs,
+                            codecs: list,
                         });
                     }
                 }
@@ -2557,11 +2654,11 @@ impl Controller {
                 return;
             }
             room.prune_left_peers(now);
-            // Update tickets for known peers if the roster supplies a fresh one.
+            // Update tickets for known peers if the roster supplies a fresh, verified one.
             for m in &members {
                 if let Some(p) = room.peers.get_mut(&m.id)
                     && p.ticket.is_none()
-                    && let Some(t) = clean_ticket(m.ticket.clone())
+                    && let Some(t) = clean_ticket_for(&m.id, m.ticket.clone())
                 {
                     p.ticket = Some(t);
                 }

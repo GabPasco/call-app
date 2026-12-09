@@ -472,6 +472,7 @@ impl App {
             .then(|| info.peers.first().filter(|p| p.muted))
             .flatten();
         let any = reconnect_left.is_some()
+            || !info.incoming_joins.is_empty()
             || info.sharing.is_some()
             || info.share_starting
             || info.audio_error.is_some()
@@ -501,6 +502,32 @@ impl App {
                                         .strong()
                                         .color(theme::AMBER),
                                 );
+                            }
+                            for join in &info.incoming_joins {
+                                widgets::icon(ui, Icon::Phone, 15.0, theme::ACCENT_HI);
+                                ui.label(
+                                    RichText::new(format!("{} wants to join", join.peer_name))
+                                        .strong()
+                                        .color(theme::TEXT),
+                                )
+                                .on_hover_text(short_id(&join.peer_id));
+                                let add = ui
+                                    .add_enabled_ui(!info.is_full(), |ui| {
+                                        widgets::btn(
+                                            ui,
+                                            Kind::Success,
+                                            Some(Icon::UserPlus),
+                                            "Add to call",
+                                        )
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text("This call is full");
+                                if add.clicked() {
+                                    self.send(Command::AcceptJoin(join.peer_id.clone()));
+                                }
+                                if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked() {
+                                    self.send(Command::DeclineJoin(join.peer_id.clone()));
+                                }
                             }
                             if let Some(src) = &info.sharing {
                                 widgets::icon(ui, Icon::ShareScreen, 16.0, theme::RED_TEXT);
@@ -2230,7 +2257,11 @@ impl App {
             ui.add_space(4.0);
             for peer in &info.peers {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&peer.name).strong().color(theme::TEXT));
+                    ui.add(
+                        egui::Label::new(RichText::new(&peer.name).strong().color(theme::TEXT))
+                            .truncate(),
+                    )
+                    .on_hover_text(&peer.name);
                     ui.label(
                         RichText::new(short_id(&peer.id))
                             .monospace()
