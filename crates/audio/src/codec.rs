@@ -83,11 +83,6 @@ pub struct OpusDecoder {
 }
 
 impl OpusDecoder {
-    /// Mono (voice).
-    pub fn new() -> Result<Self> {
-        Self::with_channels(1)
-    }
-
     /// 1 (voice) or 2 (shared audio) channels.
     pub fn with_channels(channels: usize) -> Result<Self> {
         let dec =
@@ -146,7 +141,7 @@ mod tests {
     #[test]
     fn roundtrip_sine_keeps_energy() {
         let mut enc = OpusEncoder::new().unwrap();
-        let mut dec = OpusDecoder::new().unwrap();
+        let mut dec = OpusDecoder::with_channels(1).unwrap();
         let mut out = vec![0.0; MAX_DECODED];
         let mut total_in = 0.0;
         let mut total_out = 0.0;
@@ -192,7 +187,7 @@ mod tests {
     #[test]
     fn fec_and_plc_produce_a_frame() {
         let mut enc = OpusEncoder::new().unwrap();
-        let mut dec = OpusDecoder::new().unwrap();
+        let mut dec = OpusDecoder::with_channels(1).unwrap();
         let mut out = vec![0.0; MAX_DECODED];
         let pkts: Vec<_> = sine_frames(20)
             .iter()

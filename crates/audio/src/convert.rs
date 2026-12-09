@@ -99,15 +99,52 @@ impl AtomicF32 {
 /// Per-20 ms-frame decay of the peak meters.
 pub const LEVEL_DECAY: f32 = 0.85;
 
-/// Peak-hold meter update: jump up to a new peak, decay otherwise.
+/// Peak-hold meter: jump up to a new peak, decay otherwise.
+pub fn next_level(level: f32, frame_peak: f32) -> f32 {
+    let next = frame_peak.max(level * LEVEL_DECAY);
+    if next < 1e-4 { 0.0 } else { next.min(1.0) }
+}
+
 pub fn update_level(level: &AtomicF32, frame_peak: f32) {
-    let next = frame_peak.max(level.load() * LEVEL_DECAY);
-    level.store(if next < 1e-4 { 0.0 } else { next.min(1.0) });
+    level.store(next_level(level.load(), frame_peak));
+}
+
+/// Samples up to this pass [`soft_limit`] unchanged.
+pub const LIMIT_KNEE: f32 = 0.85;
+
+/// Keep a mixed sample within -1..=1 without the harshness of cutting it off: unchanged
+/// up to [`LIMIT_KNEE`], then bending smoothly towards full scale.
+pub fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= LIMIT_KNEE {
+        return x;
+    }
+    let room = 1.0 - LIMIT_KNEE;
+    (LIMIT_KNEE + room * ((a - LIMIT_KNEE) / room).tanh()).min(1.0).copysign(x)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_limit_is_transparent_then_smooth_and_bounded() {
+        for x in [0.0, 0.3, -0.6, 0.85, -0.85] {
+            assert_eq!(soft_limit(x), x);
+        }
+        let mut prev = -1.0;
+        for i in -400..=400 {
+            let x = i as f32 / 100.0;
+            let y = soft_limit(x);
+            assert!((-1.0..=1.0).contains(&y), "{x} -> {y}");
+            assert_eq!(y, -soft_limit(-x));
+            // Never jumps, never folds back.
+            assert!(y >= prev && y - prev <= 0.0101, "{x}: {prev} -> {y}");
+            prev = y;
+        }
+        assert!(soft_limit(1.0) < 1.0 && soft_limit(1.0) > 0.9);
+        assert_eq!(soft_limit(f32::INFINITY), 1.0);
+    }
 
     #[test]
     fn downmix_stereo_f32() {
