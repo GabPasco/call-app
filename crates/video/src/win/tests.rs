@@ -18,9 +18,11 @@ use super::d3d::Device;
 use super::decoder::MfDecoder;
 use super::encoder::{Encoded, HwEncoder};
 use super::vp::Converter;
-use crate::decoder::DecoderChoice;
-use crate::quality::scene::SceneKind;
+use crate::EncodedFrame;
+use crate::decoder::{DecodeState, DecoderChoice, Outcome, ReceiverInner, new_decoder};
+use crate::quality::scene::{Canvas, SceneKind};
 use crate::quality::sim::{self, SimConfig, SimEncoder, Source};
+use crate::watchdog::{Step, StepCell};
 
 const W: u32 = 640;
 const H: u32 = 360;
@@ -301,7 +303,7 @@ fn mf_cpu_h264_roundtrip() {
         .collect();
 
     let mut dec = MfDecoder::new_cpu(VideoCodec::H264).unwrap();
-    assert!(!dec.name.contains("(DXVA)"), "expected CPU decoder, got {}", dec.name);
+    assert!(!dec.name.contains("(DXVA"), "expected CPU decoder, got {}", dec.name);
     let mut decoded = Vec::new();
     for data in &encoded {
         if let Some(d) = dec.decode(data).unwrap() {
@@ -457,6 +459,115 @@ impl SimEncoder for HardwareShare {
         }
         self.out.lock().unwrap().pop_front().map(|e| (e.data, e.keyframe))
     }
+}
+
+/// On the CPU, Windows' HEVC decoder accepts 4K and then never returns a picture.
+#[test]
+fn hevc_4k_survives_the_cpu_fallback() {
+    let (codec, w, h) = (VideoCodec::Hevc, 3840, 2160);
+    let Some(mut share) = HardwareShare::open(codec, w, h, 30, 4000) else {
+        eprintln!("no hardware 4K HEVC encoder: skipping");
+        return;
+    };
+    if !MfDecoder::new(codec).is_ok_and(|d| d.name.contains("(DXVA")) {
+        eprintln!("no hardware HEVC decoder: skipping");
+        return;
+    }
+    let yuv = openh264::formats::YUVBuffer::new(w as usize, h as usize);
+    let mut src = Source { bgra: Canvas::new(w, h, [0, 0, 0]), yuv };
+    let mut st = DecodeState::new().unwrap();
+    st.avoid_hardware(codec);
+    let (t0, mut keyframe, mut shown) = (Instant::now(), true, 0);
+    for id in 0..40 {
+        src.bgra.px.fill(id as u8 * 6);
+        let ts = u64::from(id) * 33;
+        let (data, keyframe_sent) = share.encode(&src, ts, keyframe, true, 4000, 30).expect("encoded");
+        let f = EncodedFrame { frame_id: id, timestamp_ms: ts as u32, keyframe: keyframe_sent, codec, data };
+        let out = st.handle(&f, t0 + Duration::from_millis(ts));
+        shown += out.iter().filter(|o| matches!(o, Outcome::Decoded(_))).count();
+        keyframe = out.iter().any(|o| matches!(o, Outcome::NeedKeyframe));
+    }
+    eprintln!("{shown} of 40 pictures, at the end from {:?}", st.decoder_name());
+    assert!(shown >= 20, "only {shown} pictures");
+}
+
+/// Or the log would name the wrong step when a driver call hangs.
+#[test]
+fn decoders_tell_how_far_they_are() {
+    if !super::decoder::available(VideoCodec::H264) {
+        eprintln!("no Media Foundation H.264 decoder: skipping");
+        return;
+    }
+    let yuv = openh264::formats::YUVBuffer::new(W as usize, H as usize);
+    for prefer_cpu in [false, true] {
+        let mut enc = crate::encoder::H264Encoder::new(W, H, 30, 2000).unwrap();
+        let step = StepCell::default();
+        let mut d = new_decoder(VideoCodec::H264, DecoderChoice::Auto, prefer_cpu, &step).unwrap();
+        for t in 0..3 {
+            step.set(Step::Open);
+            d.decode(&enc.encode(&yuv, t * 33).unwrap().unwrap().data).unwrap();
+            assert_ne!(step.get(), Step::Open, "{}", d.name());
+        }
+    }
+}
+
+/// The viewer's decoder moves from the CPU back to the GPU without a hitch.
+#[test]
+fn the_gpu_takes_over_from_the_cpu_unnoticed() {
+    const FRAME: Duration = Duration::from_millis(16);
+    let (w, h) = (1280, 720);
+    let open = |codec| HardwareShare::open(codec, w, h, 60, 1200);
+    let Some(mut share) = [VideoCodec::Hevc, VideoCodec::H264].into_iter().find_map(open) else {
+        eprintln!("no hardware encoder: skipping");
+        return;
+    };
+    let codec = share.codec();
+    if !MfDecoder::new(codec).is_ok_and(|d| d.name.contains("(DXVA")) {
+        eprintln!("no hardware decoder: skipping");
+        return;
+    }
+    let shown: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let shown2 = shown.clone();
+    let (ktx, need_keyframe) = std::sync::mpsc::channel();
+    let rx = ReceiverInner::start(
+        Box::new(move |_| shown2.lock().unwrap().push(Instant::now())),
+        Box::new(move || {
+            let _ = ktx.send(());
+        }),
+    );
+    rx.avoid_hardware(codec);
+    rx.retry_gpu_after(Duration::from_millis(500));
+
+    let yuv = openh264::formats::YUVBuffer::new(w as usize, h as usize);
+    let mut src = Source { bgra: Canvas::new(w, h, [0, 0, 0]), yuv };
+    let (start, mut id, mut moved_at) = (Instant::now(), 0u32, None);
+    let mut first = None;
+    while moved_at.is_none_or(|at| id < at + 60) {
+        assert!(start.elapsed() < Duration::from_secs(20), "still on {first:?}");
+        let keyframe = id == 0 || need_keyframe.try_iter().count() > 0;
+        src.bgra.px.fill(id as u8);
+        let ts = u64::from(id) * 16;
+        let (data, keyframe) = share.encode(&src, ts, keyframe, true, 1200, 60).expect("encoded");
+        rx.push(EncodedFrame { frame_id: id, timestamp_ms: ts as u32, keyframe, codec, data });
+        id += 1;
+        std::thread::sleep((start + FRAME * id).saturating_duration_since(Instant::now()));
+        let name = rx.stats().decoder_name;
+        if moved_at.is_none() && name.as_ref().is_some_and(|n| n.contains("(DXVA")) {
+            assert!(first.is_some(), "never was on the CPU");
+            moved_at = Some(id);
+        }
+        first = first.or(name);
+    }
+    let st = rx.stats();
+    let shown = shown.lock().unwrap();
+    let gap = shown.windows(2).map(|p| p[1] - p[0]).max().unwrap_or_default();
+    eprintln!(
+        "{first:?} -> {:?} at frame {moved_at:?}; {} of {id} shown, longest gap {gap:?}, {st:?}",
+        st.decoder_name,
+        shown.len()
+    );
+    assert!(shown.len() as u32 + 4 >= id, "only {} of {id} pictures", shown.len());
+    assert_eq!((st.decode_errors, st.decoder_stalls), (0, 0));
 }
 
 /// The quality harness through every hardware encoder present (AV1, HEVC, H.264) and

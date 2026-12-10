@@ -33,6 +33,7 @@ mod geometry;
 #[cfg(test)]
 mod quality;
 mod sharer;
+mod watchdog;
 #[cfg(windows)]
 mod win;
 
@@ -420,6 +421,8 @@ pub struct ReceiverStats {
     pub queue_dropped_frames: u64,
     pub decode_errors: u64,
     pub keyframe_requests: u64,
+    /// Times the decoder stopped responding and was replaced.
+    pub decoder_stalls: u64,
     pub width: u32,
     pub height: u32,
     pub codec: Option<VideoCodec>,
@@ -436,12 +439,15 @@ impl VideoReceiver {
     /// pushed out of order: stale frames at or before the last decoded id are
     /// dropped (unless a stream restart is detected via keyframe 0 or sustained
     /// stale frames), a newer keyframe always decodes (flushing or recreating the
-    /// decoder), and deltas ahead of a gap are held briefly in case the missing
-    /// frame is still in flight. `on_need_keyframe` is called (rate-limited, at
-    /// most every ~500 ms) when the decoder is stuck: a decode error or silent
-    /// output stall, a gap lasting ~150 ms or reaching more than 2 frames ahead,
-    /// or no keyframe yet after the same wait. Non-keyframes are skipped until a
-    /// keyframe arrives.
+    /// decoder), and deltas ahead of a gap are held until the missing frame or a newer
+    /// keyframe arrives. `on_need_keyframe` is called (rate-limited, at most every
+    /// ~500 ms) when the decoder is stuck: a decode error or silent output stall, a
+    /// gap lasting ~150 ms, or no keyframe yet after the same wait.
+    ///
+    /// A decoder call that never returns is noticed by [`push`](Self::push) after a few
+    /// seconds: decoding then restarts on a new thread with a keyframe request. The
+    /// second time the GPU does this, that codec moves to the CPU, and a second thread
+    /// tries the GPU again now and then. The callbacks never run at the same time.
     pub fn start(
         on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
         on_need_keyframe: Box<dyn FnMut() + Send>,
@@ -454,7 +460,8 @@ impl VideoReceiver {
         self.inner.push(frame);
     }
 
-    /// Forget decoder state (call when the peer starts a new share).
+    /// Forget the stream: the share ended, or the next frames are from another share or
+    /// peer. What is queued or being decoded is dropped.
     pub fn reset(&self) {
         self.inner.reset();
     }

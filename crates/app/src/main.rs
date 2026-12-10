@@ -277,7 +277,7 @@ fn run_logs_cli(cfg: &CallLogConfig, latest: bool, dir_only: bool, limit: usize)
         );
         if let Some(s) = &log.summary {
             println!(
-                "    rtt avg/max {}/{} ms | max loss {:.1}% | direct/relay {}/{} | audio lost {} late {} plc {} underruns {} | video tx/rx {}/{} (dec err {}, kf req {}) | warn/err {}/{}",
+                "    rtt avg/max {}/{} ms | max loss {:.1}% | direct/relay {}/{} | audio lost {} late {} plc {} underruns {} | video tx/rx {}/{} (dec err {}, dec stalls {}, kf req {}) | warn/err {}/{}",
                 s.avg_rtt_ms,
                 s.max_rtt_ms,
                 s.max_loss_pct,
@@ -290,6 +290,7 @@ fn run_logs_cli(cfg: &CallLogConfig, latest: bool, dir_only: bool, limit: usize)
                 s.video_tx_frames,
                 s.video_rx_frames,
                 s.video_rx_decode_errors,
+                s.video_rx_decoder_stalls,
                 s.video_rx_keyframe_requests,
                 s.warn_count,
                 s.error_count,

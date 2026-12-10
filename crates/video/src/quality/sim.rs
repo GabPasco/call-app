@@ -90,6 +90,9 @@ pub(crate) struct SimConfig {
     /// Use cwnd-aware rate, bounded ProbeRTT stretch, ACK-delay slack, and exclude
     /// keyframe-superseded resets from congestion drops (mirrors current `call-net`).
     pub probe_rtt_aware_resets: bool,
+    /// Packets lost on the way, per thousand. QUIC resends them about a round trip
+    /// later, so the frame they belong to completes after frames sent behind it.
+    pub loss_permille: u32,
 }
 
 impl SimConfig {
@@ -116,6 +119,7 @@ impl SimConfig {
             ack_delay_ms: 0,
             probe_rtt: false,
             probe_rtt_aware_resets: true,
+            loss_permille: 0,
             tuning: Default::default(),
             cut_divisor: 1,
             repeat_divisor: 1,
@@ -152,6 +156,8 @@ const PROBE_RTT_CWND_BYTES: f64 = 5_808.0;
 /// One 60 Hz display refresh.
 const REFRESH_US: u64 = 16_667;
 const STEP_US: u64 = 1000;
+/// Frame bytes per QUIC packet.
+const PACKET_BYTES: f64 = 1_200.0;
 
 /// Results of one run.
 #[derive(Debug, Clone)]
@@ -246,6 +252,48 @@ struct Queued {
     remaining: f64,
     /// All bytes sent at this time; the frame is delivered and only awaits its ACK.
     sent_us: Option<u64>,
+    /// How long after `sent_us` the last lost packet was resent (0 = none lost).
+    resend_us: u64,
+}
+
+/// Packet loss for the simulated link: a fixed pseudo-random sequence, so runs repeat.
+struct Loss {
+    permille: u64,
+    state: u64,
+}
+
+impl Loss {
+    fn new(permille: u32) -> Self {
+        Self { permille: u64::from(permille), state: 0x9e37_79b9_7f4a_7c15 }
+    }
+
+    fn lost(&mut self) -> bool {
+        if self.permille == 0 {
+            return false;
+        }
+        // xorshift64
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 16) % 1000 < self.permille
+    }
+
+    /// How long after a frame was sent its last lost packet goes out again: QUIC
+    /// declares a packet lost 9/8 of a round trip after sending it, each time.
+    fn resend_us(&mut self, bytes: f64, rtt_us: u64) -> u64 {
+        let packets = (bytes / PACKET_BYTES).ceil() as u32;
+        let rounds = (0..packets)
+            .map(|_| {
+                let mut n = 0;
+                while self.lost() {
+                    n += 1;
+                }
+                n
+            })
+            .max()
+            .unwrap_or(0);
+        rounds * rtt_us * 9 / 8
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,7 +347,8 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
     let mut next_id = 0u32;
 
     let mut queue: VecDeque<Queued> = VecDeque::new();
-    let mut arriving: VecDeque<(u64, EncodedFrame)> = VecDeque::new();
+    let mut arriving: VecDeque<(u64, EncodedFrame)> = VecDeque::new(); // by arrival time
+    let mut loss = Loss::new(cfg.loss_permille);
     let mut viewer = Viewer {
         w,
         h,
@@ -388,7 +437,7 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 // call-net: a keyframe resets everything in flight; a delta resets
                 // late deltas, or old ones while the link is backlogged. A frame whose
                 // bytes were all sent still arrives, but stays in flight until ACKed.
-                queue.retain(|q| q.sent_us.is_none_or(|s| s + rtt_us + ack_delay_us > t));
+                queue.retain(|q| q.sent_us.is_none_or(|s| s + q.resend_us + rtt_us + ack_delay_us > t));
                 let cwnd = if in_probe_rtt(t) { PROBE_RTT_CWND_BYTES } else { normal_cwnd };
                 // call-net counts on 80% of BBR's estimate for video (`VIDEO_RATE_SHARE`).
                 let bw_rate = cfg.rate_aware_resets.then(|| f64::from(cfg.path_kbps) * 125.0 * 0.8);
@@ -414,8 +463,10 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 queue.retain(|q| {
                     let reset = resets.iter().any(|&(idx, _)| idx == i);
                     i += 1;
-                    if reset && q.sent_us.is_none() {
+                    if reset && q.sent_us.is_none_or(|s| s + q.resend_us > t) {
+                        // Not all of it went out (a reset stream resends nothing).
                         lost_on_link += 1;
+                        arriving.retain(|(_, f)| f.frame_id != q.frame.frame_id);
                     }
                     !reset
                 });
@@ -451,6 +502,7 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                     bytes,
                     remaining: bytes,
                     sent_us: None,
+                    resend_us: 0,
                 });
             }
         }
@@ -477,7 +529,10 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 budget -= used;
                 if q.remaining <= 1e-9 {
                     q.sent_us = Some(t);
-                    arriving.push_back((t + rtt_us / 2, q.frame.clone()));
+                    q.resend_us = loss.resend_us(q.bytes, rtt_us);
+                    let arrives = t + q.resend_us + rtt_us / 2;
+                    let i = arriving.partition_point(|(a, _)| *a <= arrives);
+                    arriving.insert(i, (arrives, q.frame.clone()));
                 }
                 if cfg.fifo_frames && budget <= 1e-9 {
                     break;
@@ -787,5 +842,25 @@ fn summarize(
         latency_p95: pct(0.95),
         shown_fps: versions_shown as f64 / secs,
         shown_ratio: versions_shown as f64 / versions_captured.max(1) as f64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_delays_the_expected_share_of_frames() {
+        let delayed = |permille, packets: u32| {
+            let mut loss = Loss::new(permille);
+            let bytes = f64::from(packets) * PACKET_BYTES;
+            let delays: Vec<u64> = (0..20_000).map(|_| loss.resend_us(bytes, 80_000)).collect();
+            assert!(delays.iter().all(|d| d % 90_000 == 0), "9/8 of a round trip each time");
+            delays.iter().filter(|d| **d > 0).count() as f64 / delays.len() as f64
+        };
+        assert_eq!(delayed(0, 10), 0.0);
+        assert!((delayed(10, 1) - 0.01).abs() < 0.003);
+        // Any of its packets holds the whole frame up: 1 - 0.99^10.
+        assert!((delayed(10, 10) - 0.096).abs() < 0.01);
     }
 }

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use super::d3d::Device;
 use super::mf;
 use crate::DecodedFrame;
+use crate::watchdog::{Step, StepCell};
 
 /// Whether a Media Foundation decoder for `codec` is installed.
 pub(crate) fn available(codec: VideoCodec) -> bool {
@@ -60,6 +61,8 @@ pub(crate) struct MfDecoder {
     sample_time: i64,
     /// Consecutive inputs for which polling for the output found nothing.
     poll_misses: u32,
+    /// Where a call is up to, for the watchdog's report if it never returns.
+    pub(crate) step: StepCell,
 }
 
 /// How long [`MfDecoder::decode`] waits for a picture that is still being decoded.
@@ -146,7 +149,10 @@ impl MfDecoder {
             mf::set_size(&input, &MF_MT_FRAME_SIZE, 1280, 720)?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             transform.SetInputType(0, &input, 0).context("set decoder input type")?;
-            let name = if manager.is_some() { format!("{name} (DXVA)") } else { name };
+            let name = match &manager {
+                Some(gpu) => format!("{name} (DXVA, {})", gpu.device.adapter_name),
+                None => name,
+            };
             let mut d = Self {
                 transform,
                 gpu: manager,
@@ -158,6 +164,7 @@ impl MfDecoder {
                 name,
                 sample_time: 0,
                 poll_misses: 0,
+                step: StepCell::default(),
             };
             d.select_output()?;
             d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -252,12 +259,14 @@ impl MfDecoder {
             sample
         };
         let mut newest = None;
+        self.step.set(Step::Input);
         // SAFETY: plain COM call.
         match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             Ok(()) => {}
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
                 // Output is pending: collect it, then the input is accepted.
                 newest = self.drain()?.or(newest);
+                self.step.set(Step::Input);
                 // SAFETY: plain COM call.
                 unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("decoder input")?;
             }
@@ -308,6 +317,7 @@ impl MfDecoder {
     }
 
     fn output(&mut self) -> Result<Output> {
+        self.step.set(Step::Output);
         // SAFETY: COM calls with valid arguments; the output buffer's owned fields are
         // taken back out of their ManuallyDrop wrappers after the call.
         unsafe {
@@ -363,6 +373,7 @@ impl MfDecoder {
     }
 
     fn read_frame(&mut self, sample: &IMFSample) -> Result<DecodedFrame> {
+        self.step.set(Step::ReadBack);
         let visible = self.visible;
         anyhow::ensure!(visible.2 > 0 && visible.3 > 0, "decoder output has no size");
         // SAFETY: COM calls on the decoder's output sample.
