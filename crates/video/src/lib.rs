@@ -460,7 +460,8 @@ impl VideoReceiver {
         self.inner.push(frame);
     }
 
-    /// Forget decoder state (call when the peer starts a new share).
+    /// Forget the stream: the share ended, or the next frames are from another share or
+    /// peer. What is queued or being decoded is dropped.
     pub fn reset(&self) {
         self.inner.reset();
     }
