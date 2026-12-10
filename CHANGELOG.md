@@ -2,12 +2,22 @@
 
 All notable changes to `call-app` are documented in this file.
 
-## [Unreleased]
+## [v0.4.0-beta.3] - 2026-12-10
+
+### Breaking / Protocol
+- Bumped wire `PROTOCOL_VERSION` from `3` to `4` for group calls. Everyone in a call must update to `v0.4.0-beta.3`: calls with older versions (`v0.4.0-beta.2`, `v0.3.0`) are declined with an incompatible-version message. (#17)
+
+### Added
+- **Small-group calls (up to 8 people):** with **+ Add** in a call, invite a saved contact, paste someone's invite code or share yours, and accept or decline those who ask to join. Everyone has their own end-to-end encrypted connection to everyone else, so the others stay connected when one person drops. (#17)
+- **Per-person controls:** group calls show who is speaking, muted or sharing, with a volume slider and local mute for each person. (#17)
+- **Several screens in one call:** switch between the people sharing with one click. Only the screen you are watching is decoded, and your own share is sent only to those watching it. (#17)
 
 ### Fixed
-- **Shared screens that froze for good:** when a GPU driver never returns from a decoder call, the viewer notices within a few seconds, replaces the decode thread and tries the GPU again, instead of staying frozen until the call ends. If the GPU hangs a second time in the same call, that codec continues on the CPU decoder, and the GPU is tried again in the background every now and then until it works. The call log records which step hung and counts these as `decoder_stalls`.
-- **No picture in 4K HEVC shares after falling back to the CPU:** Windows' CPU decoder accepts them without ever returning a picture, so the viewer now goes back to the GPU.
-- **Shared screens stuttering on links with packet loss:** one late packet no longer throws away the frames behind it. The viewer holds them until the late frame arrives instead of giving up after 2 frames and waiting for a new keyframe. In the quality harness (video in a window, 60 fps, 90 ms RTT, 1% loss), 67% → 93% of frames are shown and keyframe requests drop from 4 to 0.
+- **Shared screens that froze for good:** when a GPU driver never returns from a decoder call, the viewer notices within a few seconds, replaces the decode thread and tries the GPU again, instead of staying frozen until the call ends. If the GPU hangs a second time in the same call, that codec continues on the CPU decoder, and the GPU is tried again in the background every now and then until it works. The call log records which step hung and counts these as `decoder_stalls`. (#18)
+- **No picture in 4K HEVC shares after falling back to the CPU:** Windows' CPU decoder accepts them without ever returning a picture, so the viewer now goes back to the GPU. (#18)
+- **Shared screens stuttering on links with packet loss:** one late packet no longer throws away the frames behind it. The viewer holds them until the late frame arrives instead of giving up after 2 frames and waiting for a new keyframe. In the quality harness (video in a window, 60 fps, 90 ms RTT, 1% loss), 67% → 93% of frames are shown and keyframe requests drop from 4 to 0. (#18)
+
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.4.0-beta.2...v0.4.0-beta.3
 
 ## [v0.4.0-beta.2] - 2026-12-08
 
