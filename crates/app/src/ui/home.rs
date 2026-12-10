@@ -1049,41 +1049,49 @@ impl App {
                         if p.volume > 0.01 {
                             self.saved_peer_volumes.insert(p.id.clone(), p.volume);
                         }
-                        let lbl = ui.add(
-                            egui::Label::new(RichText::new(&p.name).color(theme::TEXT_WEAK))
-                                .truncate(),
-                        );
-                        ui.horizontal(|ui| {
-                            let mut vol = p.volume;
-                            let muted = vol <= 0.001;
-                            let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
-                            let tip = if muted {
-                                format!("Unmute {}", p.name)
-                            } else {
-                                format!("Mute {} for you", p.name)
-                            };
-                            if widgets::icon_btn(ui, Kind::Ghost, icon, &tip).clicked() {
-                                let next = if muted {
-                                    self.saved_peer_volumes
-                                        .get(&p.id)
-                                        .copied()
-                                        .unwrap_or(1.0)
-                                        .max(0.1)
+                        let lbl = ui
+                            .push_id(&p.id, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&p.name).color(theme::TEXT_WEAK),
+                                    )
+                                    .truncate(),
+                                )
+                            })
+                            .inner;
+                        ui.push_id(&p.id, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut vol = p.volume;
+                                let muted = vol <= 0.001;
+                                let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
+                                let tip = if muted {
+                                    format!("Unmute {}", p.name)
                                 } else {
-                                    0.0
+                                    format!("Mute {} for you", p.name)
                                 };
-                                self.send(Command::SetPeerVolume {
-                                    peer_id: p.id.clone(),
-                                    volume: next,
-                                });
-                            }
-                            let resp = volume_slider(ui, &mut vol).labelled_by(lbl.id);
-                            if resp.changed() {
-                                self.send(Command::SetPeerVolume {
-                                    peer_id: p.id.clone(),
-                                    volume: vol,
-                                });
-                            }
+                                if widgets::icon_btn(ui, Kind::Ghost, icon, &tip).clicked() {
+                                    let next = if muted {
+                                        self.saved_peer_volumes
+                                            .get(&p.id)
+                                            .copied()
+                                            .unwrap_or(1.0)
+                                            .max(0.1)
+                                    } else {
+                                        0.0
+                                    };
+                                    self.send(Command::SetPeerVolume {
+                                        peer_id: p.id.clone(),
+                                        volume: next,
+                                    });
+                                }
+                                let resp = volume_slider(ui, &mut vol).labelled_by(lbl.id);
+                                if resp.changed() {
+                                    self.send(Command::SetPeerVolume {
+                                        peer_id: p.id.clone(),
+                                        volume: vol,
+                                    });
+                                }
+                            });
                         });
                         ui.end_row();
                     }

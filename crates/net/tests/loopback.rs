@@ -441,3 +441,31 @@ async fn full_mesh_of_three() {
     a.send_control(Control::Ping(99)).unwrap();
     assert_eq!(control(b).await, Control::Ping(99));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn video_rejected_while_accept_video_false_and_next_event_works() {
+    init_tracing();
+    let (_na, _nb, a, b) = pair().await;
+    // Block video before any stream arrives (pre-auth / unwatched peer).
+    b.set_accept_video(false);
+    a.send_video(frame(0, true, 20_000));
+    a.send_video(frame(1, false, 20_000));
+    let blocked = drain(&b.video_rx(), Duration::from_millis(200)).await;
+    assert!(blocked.is_empty(), "expected no frames while accept_video=false, got {}", blocked.len());
+
+    // Once enabled, subsequent video frames flow normally.
+    b.set_accept_video(true);
+    a.send_video(frame(2, true, 20_000));
+    let got = drain(&b.video_rx(), Duration::from_millis(500)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].frame_id, 2);
+
+    // Async `next_event` delivers control messages and the terminal `Closed` event.
+    a.send_control(Control::Ping(123)).unwrap();
+    let ev = tokio::time::timeout(WAIT, b.next_event()).await.unwrap().unwrap();
+    assert_eq!(ev, NetEvent::Control(Control::Ping(123)));
+    a.close("bye");
+    let end = tokio::time::timeout(WAIT, b.next_event()).await.unwrap().unwrap();
+    assert!(matches!(end, NetEvent::Closed { reason } if reason == "bye"));
+    assert_eq!(tokio::time::timeout(WAIT, b.next_event()).await.unwrap(), None);
+}

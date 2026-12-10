@@ -69,6 +69,9 @@ pub(crate) struct Shared<F> {
     slot: Mutex<Slot<F>>,
     wake: Condvar,
     stop: AtomicBool,
+    /// When true (e.g. 0 active viewers), the encoder worker sleeps and resets pacing
+    /// while capture keeps updating the latest frame slot.
+    paused: AtomicBool,
     keyframe_requested: AtomicBool,
     /// Like `keyframe_requested`, but served even while the last keyframe is in flight.
     keyframe_forced: AtomicBool,
@@ -87,6 +90,10 @@ impl<F> Shared<F> {
 
     pub(crate) fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     /// Wake the worker (e.g. the encoder became ready for input).
@@ -273,6 +280,7 @@ impl<F: Captured> Pipeline<F> {
             slot: Mutex::new(Slot { latest: None, spare: Vec::new() }),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             keyframe_requested: AtomicBool::new(false),
             keyframe_forced: AtomicBool::new(false),
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps.max(1)),
@@ -309,6 +317,16 @@ impl<F> Pipeline<F> {
     pub(crate) fn force_keyframe(&self) {
         self.shared.keyframe_forced.store(true, Ordering::Release);
         self.shared.notify();
+    }
+
+    /// Pause or resume encoding without tearing down capture. While paused, the
+    /// worker resets its pacing backlog and waits for resume; the latest captured
+    /// frame stays ready in the slot.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let prev = self.shared.paused.swap(paused, Ordering::AcqRel);
+        if prev != paused {
+            self.shared.notify();
+        }
     }
 
     pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
@@ -433,6 +451,15 @@ impl Pacing {
             max_backlog,
             keyframe_slack,
         }
+    }
+
+    /// Clear pacing backlog and grid after a pause (no bytes are in flight).
+    pub(crate) fn reset(&mut self) {
+        self.next_due = None;
+        self.refine_left = 0;
+        self.backlog_bytes = 0.0;
+        self.backlog_at = None;
+        self.keyframe_through = None;
     }
 
     fn backlog_at(&self, now: Instant, kbps: u32) -> f64 {
@@ -571,6 +598,13 @@ impl<B: Backend> Worker<B> {
                 tracing::warn!("video encoder stopped working; ending the share");
                 shared.capture_ended.store(true, Ordering::Release);
                 return None;
+            }
+            if shared.paused() {
+                let kbps = shared.bitrate_kbps.load(Ordering::Acquire);
+                self.fold_output(Instant::now(), kbps);
+                self.pacing.reset();
+                slot = shared.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             let now = Instant::now();
             let fps = shared.fps.load(Ordering::Acquire).max(1);

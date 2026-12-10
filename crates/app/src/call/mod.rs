@@ -3,8 +3,8 @@
 //!
 //! Threads:
 //! * The controller itself is one async task on the tokio runtime ([`controller`]).
-//! * Each call's [`call_net::NetEvent`]s are pumped from their crossbeam channel into the
-//!   controller by a small forwarding thread.
+//! * Each call's [`call_net::NetEvent`]s are forwarded asynchronously via a lightweight
+//!   tokio task (`Call::next_event`), using zero OS threads per peer.
 //! * Media (audio engine, screen sharer, video receiver, bitrate control) runs on one
 //!   audio and one video thread per call ([`media`]), however many people are in it;
 //!   they also drain everyone's incoming audio/video channels.
@@ -409,20 +409,44 @@ pub enum Command {
 }
 
 /// The most recent decoded remote frame. The UI takes it, so each frame is uploaded once.
+///
+/// Tagged with a monotonic `generation` bumped whenever the watched remote sharer changes,
+/// so stale frames decoded from a previous sharer during the async switch window are
+/// dropped rather than shown under the new sharer's name.
 #[derive(Clone, Default)]
-pub struct FrameSlot(Arc<Mutex<Option<DecodedFrame>>>);
+pub struct FrameSlot(Arc<Mutex<FrameSlotInner>>);
+
+#[derive(Default)]
+struct FrameSlotInner {
+    generation: u64,
+    frame: Option<DecodedFrame>,
+}
 
 impl FrameSlot {
-    pub fn put(&self, frame: DecodedFrame) {
-        *lock(&self.0) = Some(frame);
+    /// Store `frame` only if `generation` matches the slot's current watched-sharer generation.
+    pub fn put_for(&self, generation: u64, frame: DecodedFrame) -> bool {
+        let mut inner = lock(&self.0);
+        if inner.generation != generation {
+            return false;
+        }
+        inner.frame = Some(frame);
+        true
+    }
+
+    /// Bump the watched-sharer generation and clear any buffered frame. Returns the new generation.
+    pub fn advance_generation(&self) -> u64 {
+        let mut inner = lock(&self.0);
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.frame = None;
+        inner.generation
     }
 
     pub fn take(&self) -> Option<DecodedFrame> {
-        lock(&self.0).take()
+        lock(&self.0).frame.take()
     }
 
     pub fn clear(&self) {
-        *lock(&self.0) = None;
+        lock(&self.0).frame = None;
     }
 }
 

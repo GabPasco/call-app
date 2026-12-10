@@ -454,6 +454,7 @@ struct Worker {
     playback: Playback,
     mixer: Mixer,
     stats: WorkerStats,
+    last_stats: Option<Instant>,
 }
 
 /// A random 16-bit start seq, so a restarted peer is unlikely to look like the old stream.
@@ -501,15 +502,25 @@ impl Worker {
             playback,
             mixer: Mixer::default(),
             stats: WorkerStats::default(),
+            last_stats: None,
         })
     }
 
     fn run(&mut self) {
+        const STATS_INTERVAL: Duration = Duration::from_millis(20);
         while self.shared.running.load(Ordering::SeqCst) {
             self.capture();
             self.receive();
-            self.play();
-            self.publish_stats();
+            let played = self.play();
+            let now = Instant::now();
+            if played
+                || self
+                    .last_stats
+                    .is_none_or(|t| now.saturating_duration_since(t) >= STATS_INTERVAL)
+            {
+                self.publish_stats(now);
+                self.last_stats = Some(now);
+            }
             thread::park_timeout(WORKER_TICK);
         }
     }
@@ -598,7 +609,8 @@ impl Worker {
     }
 
     /// Keep the output ring holding a bit more than one device callback's worth.
-    fn play(&mut self) {
+    /// Returns true if at least one frame was mixed and pushed.
+    fn play(&mut self) -> bool {
         let pb = &mut self.playback;
         let frame_dev = (pb.rate as usize / 50).max(1);
         // Slowly decaying max of recent callback sizes (the first WASAPI callback
@@ -612,10 +624,12 @@ impl Worker {
         } else {
             cb + frame_dev / 4
         };
+        let mut played = false;
         for _ in 0..8 {
             if pb.ring.occupied_len() / OUT_CHANNELS >= want {
                 break;
             }
+            played = true;
             self.mixer.mix(
                 Instant::now(),
                 self.shared.volume.load(),
@@ -631,11 +645,12 @@ impl Worker {
             let len = pb.device_buf.len().min(room);
             pb.ring.push_slice(&pb.device_buf[..len]);
         }
+        played
     }
 
-    fn publish_stats(&self) {
+    fn publish_stats(&self, now: Instant) {
         let pb = &self.playback;
-        let voice = self.mixer.voice_stats(Instant::now());
+        let voice = self.mixer.voice_stats(now);
         let (stats, buffered_ms, target_ms) = (voice.jitter, voice.buffered_ms, voice.target_ms);
         let ring_frames = (pb.ring.occupied_len() / OUT_CHANNELS) as u64;
         let ring_ms = (ring_frames * 1000 / u64::from(pb.rate.max(1))) as u32;

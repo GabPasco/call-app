@@ -915,3 +915,27 @@ fn pipeline_stop_from_callback_does_not_hang() {
     sink.push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
 }
+
+#[test]
+fn paused_pipeline_skips_encoding_and_resumes_immediately() {
+    let (tx, rx) = mpsc::channel();
+    let mut p = Pipeline::start(W, H, 30, 1000, Box::new(move |f| { let _ = tx.send(f); })).unwrap();
+    p.set_paused(true);
+    let sink = p.sink();
+    sink.push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
+    sink.push_bgra(&gradient(W, H, 1), W, H, W as usize * 4);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "paused pipeline must not encode frames"
+    );
+    assert_eq!(p.stats().encoded_frames, 0);
+
+    // Unpause + force keyframe: encodes the latest captured picture immediately with no backlog.
+    let t = Instant::now();
+    p.set_paused(false);
+    p.force_keyframe();
+    let kf = rx.recv_timeout(Duration::from_secs(2)).expect("resumed keyframe");
+    assert!(kf.keyframe);
+    assert!(t.elapsed() < Duration::from_millis(400), "resume delayed: {:?}", t.elapsed());
+    p.stop();
+}

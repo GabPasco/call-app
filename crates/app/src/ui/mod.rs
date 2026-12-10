@@ -272,8 +272,9 @@ pub struct App {
     saved_share_volume: f32,
     /// Inline contact rename draft `(peer_id, name)` in the in-call settings panel.
     contact_name_edit: Option<(String, String)>,
-    /// Where the full-screen controls were last drawn; hovering there keeps them up.
+    /// Where the full-screen controls and status bar were last drawn; hovering there keeps them up.
     fs_controls_rect: Option<egui::Rect>,
+    fs_status_rect: Option<egui::Rect>,
     show_stats: bool,
     /// Since when the call has gone through a relay (`None` while direct or unknown).
     relay_since: Option<Instant>,
@@ -284,6 +285,8 @@ pub struct App {
     /// The firewall hint was closed; stays hidden until the app restarts.
     firewall_dismissed: bool,
     remote_video: video::RemoteVideo,
+    /// Which peer owns the frame currently uploaded into `remote_video`.
+    remote_video_peer: Option<String>,
     // Notices
     dismissed_notice: Option<Instant>,
     /// (notice id, when it hides).
@@ -363,12 +366,14 @@ impl App {
             saved_share_volume: 1.0,
             contact_name_edit: None,
             fs_controls_rect: None,
+            fs_status_rect: None,
             show_stats,
             relay_since: None,
             firewall_check: Loader::default(),
             firewall_fix: Loader::default(),
             firewall_dismissed: false,
             remote_video: video::RemoteVideo::new(render_state),
+            remote_video_peer: None,
             dismissed_notice: None,
             notice_deadline: None,
             last_peer: None,
@@ -1008,7 +1013,9 @@ impl eframe::App for App {
             self.saved_peer_volumes.clear();
             self.call_settings_open = false;
             self.contact_name_edit = None;
+            self.fs_status_rect = None;
             self.remote_video.clear();
+            self.remote_video_peer = None;
         }
         self.window_status(ctx, incoming, title);
     }

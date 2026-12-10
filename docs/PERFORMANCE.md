@@ -64,7 +64,7 @@ Critical invariants:
 ## 4. Network & Build Performance Rules
 
 - **QUIC BBRv3:** Keep `Bbr3Config` enabled on `call_net`'s transport config. Do not revert to Cubic (Cubic fills router buffers and causes latency spikes on screen shares).
-- **`1.5 Mbps` send cap:** Every call is capped at `call_net::MAX_SEND_KBPS` by clamping BBRv3's pacing rate (`crates/net/src/rate_cap.rs`). Keep media budgets (`VOICE_KBPS` + `SHARE_MAX_BITRATE_KBPS` + ~8% overhead) under it so encoders, not the pacer, decide what is dropped; a compile-time assert in `crates/app/src/config.rs` enforces this.
+- **`1.5 Mbps` per-connection send cap:** Each peer QUIC connection is capped at `call_net::MAX_SEND_KBPS` by clamping BBRv3's pacing rate (`crates/net/src/rate_cap.rs`). Keep media budgets (`VOICE_KBPS` + `SHARE_MAX_BITRATE_KBPS` + ~8% overhead) under it so encoders, not the pacer, decide what is dropped; a compile-time assert in `crates/app/src/config.rs` enforces this.
 - **Keep `noq-proto` version aligned with `iroh`** in `crates/net/Cargo.toml` so `ControllerFactory` matches.
 - **Dev profile optimization (`Cargo.toml`):** `[profile.dev.package."*"]`, `call-video`, and `call-audio` MUST remain `opt-level = 3`. Without this, software scaling/codecs take hundreds of milliseconds per frame in debug builds.
 - **Release LTO:** `[profile.release]` uses `lto = "thin"` for fast binaries without slow full-LTO compile times.

@@ -29,6 +29,7 @@ use anyhow::{Context, Result};
 use call_audio::AudioDeviceInfo;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, select};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tracing::field::{Field, Visit};
 use tracing::subscriber::Interest;
@@ -1369,10 +1370,19 @@ pub fn round3(v: f32) -> f32 {
     }
 }
 
-/// Format a 16-byte [`call_proto::RoomId`] as lowercase hex.
+/// Derive a deterministic, one-way log correlation tag from a [`call_proto::RoomId`].
+///
+/// The raw `RoomId` is a bearer secret that authorizes silent `JoinMesh` entry, so
+/// diagnostic logs record only the first 8 bytes of `SHA-256("call-log-room-id:" || id)`
+/// (16 lowercase hex chars). Every participant in the same room logs the same tag
+/// without leaking the secret if a log file is shared.
 pub fn format_room_id(id: &call_proto::RoomId) -> String {
-    let mut s = String::with_capacity(id.len() * 2);
-    for b in id {
+    let mut hasher = Sha256::new();
+    hasher.update(b"call-log-room-id:");
+    hasher.update(id);
+    let digest = hasher.finalize();
+    let mut s = String::with_capacity(16);
+    for b in &digest[..8] {
         let _ = write!(s, "{b:02x}");
     }
     s
@@ -1437,7 +1447,9 @@ mod tests {
             arch: "x86_64".into(),
             profile: Some("test".into()),
             role: "caller".into(),
-            room_id: Some("0102030405060708090a0b0c0d0e0f10".into()),
+            room_id: Some(format_room_id(&[
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            ])),
             local_id: Some("local123".into()),
             peer_id: "peer456".into(),
             peer_name: "Bob".into(),
@@ -2131,10 +2143,15 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+        let expected_tag = format_room_id(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert!(matches!(
             &parsed[0].event,
-            LogEvent::CallStart(start) if start.room_id.as_deref() == Some("0102030405060708090a0b0c0d0e0f10")
+            LogEvent::CallStart(start) if start.room_id.as_deref() == Some(expected_tag.as_str())
         ));
+        // Must be deterministic, 16 hex chars, and never contain the raw room_id bytes.
+        assert_eq!(expected_tag.len(), 16);
+        assert!(expected_tag.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(expected_tag, "0102030405060708");
         assert!(matches!(&parsed[1].event, LogEvent::PeerJoined { peer_id, .. } if peer_id == "carol-id"));
         assert!(matches!(
             &parsed[2].event,
@@ -2142,7 +2159,10 @@ mod tests {
         ));
         assert!(matches!(&parsed[3].event, LogEvent::Sample(s) if s.peers.len() == 2));
         assert!(matches!(&parsed[4].event, LogEvent::PeerLeft { peer_id, .. } if peer_id == "carol-id"));
-        assert_eq!(format_room_id(&[0x0a, 0xff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]), "0aff000102030405060708090a0b0c0d");
+        assert_ne!(
+            format_room_id(&[0x0a, 0xff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            format_room_id(&[0x0a, 0xff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14]),
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

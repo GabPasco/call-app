@@ -8,7 +8,6 @@
 //! restarting, and zero extra per-peer threads are spawned. Dropping [`Media`]
 //! stops both threads without blocking.
 
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +17,8 @@ use std::time::{Duration, Instant};
 use call_audio::{AudioConfig, AudioDiagnostics, AudioEngine, ShareAudioCapture, ShareAudioTarget};
 use call_net::{Call, ConnStats, Control, NetDiagnostics, PathKind};
 use call_video::{
-    BitrateController, CaptureSource, LinkSample, ScreenSharer, ShareSettings, SourceKind,
-    VideoCodec, VideoReceiver,
+    BitrateController, CaptureSource, LinkSample, RttTracker, ScreenSharer, ShareSettings,
+    SourceKind, VideoCodec, VideoReceiver,
 };
 use crossbeam_channel::{Receiver, Select, Sender, tick, unbounded};
 
@@ -92,12 +91,18 @@ pub enum VideoCmd {
         watching: bool,
     },
     /// Decode video only from this peer (at most one remote share decoded at a time).
-    WatchPeer(Option<String>),
+    /// `watch_gen` matches `FrameSlot::advance_generation` so frames from a previous
+    /// sharer decoded in flight are discarded.
+    WatchPeer {
+        peer_id: Option<String>,
+        watch_gen: u64,
+    },
     StartShare(ShareRequest),
     /// Re-apply share settings to the active share (live audio toggle or clean restart).
     UpdateShareSettings(ShareRequest),
     StopShare,
-    RequestKeyframe,
+    /// Keyframe requested by `peer_id` (ignored unless that peer is watching our share).
+    RequestKeyframe(String),
     ResetReceiver,
     Stop,
 }
@@ -190,9 +195,9 @@ impl Media {
         self.video(VideoCmd::RemovePeer(peer_id));
     }
 
-    pub fn set_watched_peer(&self, peer_id: Option<String>) {
+    pub fn set_watched_peer(&self, peer_id: Option<String>, watch_gen: u64) {
         self.audio(AudioCmd::SetWatchedSharePeer(peer_id.clone()));
-        self.video(VideoCmd::WatchPeer(peer_id));
+        self.video(VideoCmd::WatchPeer { peer_id, watch_gen });
     }
 
     pub fn audio(&self, cmd: AudioCmd) {
@@ -255,6 +260,7 @@ impl Levels {
 struct AudioPeer {
     id: String,
     slot: u64,
+    volume: f32,
     call: Call,
     voice_rx: Receiver<call_net::AudioPacket>,
     voice_open: bool,
@@ -442,11 +448,8 @@ fn update_audio_targets(targets: &CallTargets, peers: &[AudioPeer]) {
     *lock(targets) = Arc::new(list);
 }
 
-fn peer_slot_volumes(peers: &[AudioPeer], volumes: &HashMap<String, f32>) -> Vec<(u64, f32)> {
-    peers
-        .iter()
-        .filter_map(|p| volumes.get(&p.id).map(|&v| (p.slot, v)))
-        .collect()
+fn peer_slot_volumes(peers: &[AudioPeer]) -> Vec<(u64, f32)> {
+    peers.iter().map(|p| (p.slot, p.volume)).collect()
 }
 
 fn audio_thread(
@@ -459,7 +462,6 @@ fn audio_thread(
 ) {
     let targets: CallTargets = Arc::new(Mutex::new(Arc::new(Vec::new())));
     let mut peers: Vec<AudioPeer> = Vec::new();
-    let mut peer_volumes: HashMap<String, f32> = HashMap::new();
     let mut watched_share: Option<String> = None;
     let mut next_slot: u64 = 1;
 
@@ -544,11 +546,11 @@ fn audio_thread(
                     call,
                     volume,
                 } => {
-                    peer_volumes.insert(peer_id.clone(), volume);
                     let voice_rx = call.audio_rx();
                     let share_rx = call.share_audio_rx();
                     let (slot, replaced) =
                         if let Some(existing) = peers.iter_mut().find(|p| p.id == peer_id) {
+                            existing.volume = volume;
                             existing.call = call;
                             existing.voice_rx = voice_rx;
                             existing.voice_open = true;
@@ -561,6 +563,7 @@ fn audio_thread(
                             peers.push(AudioPeer {
                                 id: peer_id.clone(),
                                 slot,
+                                volume,
                                 call,
                                 voice_rx,
                                 voice_open: true,
@@ -597,11 +600,11 @@ fn audio_thread(
                     }
                 }
                 AudioCmd::SetPeerVolume { peer_id, volume } => {
-                    peer_volumes.insert(peer_id.clone(), volume);
-                    if let Some(p) = peers.iter().find(|p| p.id == peer_id)
-                        && let Some(e) = &engine
-                    {
-                        e.set_peer_volume(p.slot, volume);
+                    if let Some(p) = peers.iter_mut().find(|p| p.id == peer_id) {
+                        p.volume = volume;
+                        if let Some(e) = &engine {
+                            e.set_peer_volume(p.slot, volume);
+                        }
                     }
                 }
                 AudioCmd::SetWatchedSharePeer(next) => {
@@ -649,7 +652,7 @@ fn audio_thread(
                 }
                 AudioCmd::Restart(new_cfg) => {
                     cfg = new_cfg;
-                    let vols = peer_slot_volumes(&peers, &peer_volumes);
+                    let vols = peer_slot_volumes(&peers);
                     restart_engine(
                         &mut engine,
                         &mut engine_gen,
@@ -676,7 +679,7 @@ fn audio_thread(
                 );
                 if let Some(reason) = reason {
                     tracing::info!("restarting audio: {reason}");
-                    let vols = peer_slot_volumes(&peers, &peer_volumes);
+                    let vols = peer_slot_volumes(&peers);
                     restart_engine(
                         &mut engine,
                         &mut engine_gen,
@@ -759,6 +762,10 @@ struct Counters {
     decoded_frames: AtomicU64,
 }
 
+/// Minimum time between forced IDR keyframes per peer on `WatchShare(false -> true)`
+/// toggles, preventing a peer from spamming forced keyframes and resetting other viewers.
+const WATCH_FORCE_KF_COOLDOWN: Duration = Duration::from_secs(2);
+
 struct VideoPeer {
     id: String,
     call: Call,
@@ -766,6 +773,8 @@ struct VideoPeer {
     video_open: bool,
     decoders: Vec<VideoCodec>,
     watching_us: bool,
+    last_forced_kf: Option<Instant>,
+    rtt_tracker: RttTracker,
     prev_stats: Option<ConnStats>,
 }
 
@@ -1005,7 +1014,11 @@ fn start_share(
                     audio: with_audio,
                 },
             );
-            sharer.request_keyframe();
+            // Pause encoding until at least one peer sends `WatchShare(true)`, avoiding
+            // wasted CPU/GPU work and ghost pacing backlog from discarded frames.
+            if peers.iter().all(|p| !p.watching_us) {
+                sharer.set_paused(true);
+            }
             tracing::info!(
                 "sharing {} at {width}x{height}@{actual_fps}, {} via {} (audio: {with_audio})",
                 src.name,
@@ -1156,15 +1169,22 @@ fn video_thread(
     let counters = Arc::new(Counters::default());
     let watcher_targets: CallTargets = Arc::new(Mutex::new(Arc::new(Vec::new())));
     let watched_target: WatchedTarget = Arc::new(Mutex::new(None));
+    let active_watch_gen = Arc::new(AtomicU64::new(0));
 
     let receiver = {
-        let (slot_shared, c) = (shared.clone(), counters.clone());
+        let (slot_shared, c, decode_gen) = (
+            shared.clone(),
+            counters.clone(),
+            active_watch_gen.clone(),
+        );
         let on_decoded = Box::new(move |frame| {
-            c.decoded_frames.fetch_add(1, Ordering::Relaxed);
-            slot_shared.frame.put(frame);
-            // Hidden in the tray: keep only the latest frame, don't wake the UI.
-            if !crate::desktop::window::is_hidden() {
-                slot_shared.repaint();
+            let generation = decode_gen.load(Ordering::Acquire);
+            if slot_shared.frame.put_for(generation, frame) {
+                c.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                // Hidden in the tray: keep only the latest frame, don't wake the UI.
+                if !crate::desktop::window::is_hidden() {
+                    slot_shared.repaint();
+                }
             }
         });
         let target_slot = watched_target.clone();
@@ -1185,6 +1205,7 @@ fn video_thread(
     };
 
     let mut peers: Vec<VideoPeer> = Vec::new();
+    let mut retired_video_dropped: u64 = 0;
     let mut watched_peer_id: Option<String> = None;
     let mut share: Option<ActiveShare> = None;
     let mut last_request: Option<ShareRequest> = None;
@@ -1252,11 +1273,15 @@ fn video_thread(
                         });
                     }
                     let replaced = if let Some(existing) = peers.iter_mut().find(|p| p.id == peer_id) {
+                        retired_video_dropped = retired_video_dropped
+                            .saturating_add(existing.call.stats().video_frames_dropped);
                         existing.call = call;
                         existing.video_rx = video_rx;
                         existing.video_open = true;
                         existing.decoders = vec![VideoCodec::H264];
                         existing.watching_us = false;
+                        existing.last_forced_kf = None;
+                        existing.rtt_tracker.reset();
                         existing.prev_stats = None;
                         true
                     } else {
@@ -1267,6 +1292,8 @@ fn video_thread(
                             video_open: true,
                             decoders: vec![VideoCodec::H264],
                             watching_us: false,
+                            last_forced_kf: None,
+                            rtt_tracker: RttTracker::default(),
                             prev_stats: None,
                         });
                         false
@@ -1276,13 +1303,21 @@ fn video_thread(
                         shared.frame.clear();
                         recv_bytes = 0;
                     }
-                    update_watcher_targets(&watcher_targets, &peers, &shared);
+                    let count = update_watcher_targets(&watcher_targets, &peers, &shared);
+                    if let Some(s) = &share {
+                        s.sharer.set_paused(count == 0);
+                    }
                     update_watched_target(&watched_target, watched_peer_id.as_deref(), &peers);
                 }
                 VideoCmd::RemovePeer(peer_id) => {
                     if let Some(pos) = peers.iter().position(|p| p.id == peer_id) {
-                        peers.swap_remove(pos);
-                        update_watcher_targets(&watcher_targets, &peers, &shared);
+                        let removed = peers.swap_remove(pos);
+                        retired_video_dropped = retired_video_dropped
+                            .saturating_add(removed.call.stats().video_frames_dropped);
+                        let count = update_watcher_targets(&watcher_targets, &peers, &shared);
+                        if let Some(s) = &share {
+                            s.sharer.set_paused(count == 0);
+                        }
                         if watched_peer_id.as_deref() == Some(peer_id.as_str()) {
                             watched_peer_id = None;
                             receiver.reset();
@@ -1326,27 +1361,53 @@ fn video_thread(
                     }
                 }
                 VideoCmd::SetPeerWatching { peer_id, watching } => {
-                    let mut became_watcher = false;
+                    let mut changed = false;
+                    let mut should_force_kf = false;
+                    let mut should_request_kf = false;
                     if let Some(p) = peers.iter_mut().find(|p| p.id == peer_id)
                         && p.watching_us != watching
                     {
                         p.watching_us = watching;
-                        became_watcher = watching;
+                        changed = true;
+                        if watching {
+                            p.rtt_tracker.reset();
+                            let now = Instant::now();
+                            if p.last_forced_kf.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= WATCH_FORCE_KF_COOLDOWN
+                            }) {
+                                p.last_forced_kf = Some(now);
+                                should_force_kf = true;
+                            } else {
+                                should_request_kf = true;
+                            }
+                        }
                     }
-                    update_watcher_targets(&watcher_targets, &peers, &shared);
-                    if became_watcher && let Some(s) = &share {
-                        // A new viewer hasn't seen our previous keyframe: force one now.
-                        s.sharer.force_keyframe();
+                    if changed {
+                        let count = update_watcher_targets(&watcher_targets, &peers, &shared);
+                        if let Some(s) = &share {
+                            s.sharer.set_paused(count == 0);
+                            if should_force_kf {
+                                // A new viewer hasn't seen our previous keyframe: force one now.
+                                s.sharer.force_keyframe();
+                            } else if should_request_kf {
+                                // Rate-limited fallback when the same peer toggles rapidly.
+                                s.sharer.request_keyframe();
+                            }
+                        }
                     }
                 }
-                VideoCmd::WatchPeer(next) => {
-                    if watched_peer_id != next {
-                        watched_peer_id = next;
+                VideoCmd::WatchPeer {
+                    peer_id: next,
+                    watch_gen,
+                } => {
+                    let changed = watched_peer_id != next;
+                    watched_peer_id = next;
+                    if changed {
                         update_watched_target(&watched_target, watched_peer_id.as_deref(), &peers);
                         receiver.reset();
-                        shared.frame.clear();
                         recv_bytes = 0;
                     }
+                    active_watch_gen.store(watch_gen, Ordering::Release);
                 }
                 VideoCmd::StartShare(req) => {
                     let had_share = share.is_some();
@@ -1437,8 +1498,16 @@ fn video_thread(
                     sample_logger.reset_share_tx();
                     shared.update_call(|c| c.clear_sharing());
                 }
-                VideoCmd::RequestKeyframe => {
-                    if let Some(s) = &share {
+                VideoCmd::RequestKeyframe(peer_id) => {
+                    if peers.iter().any(|p| p.id == peer_id && p.watching_us)
+                        && let Some(s) = &share
+                    {
+                        if let Some(log) = &call_log {
+                            log.record(LogEvent::KeyframeRequest {
+                                peer_id: Some(peer_id),
+                                direction: "received".into(),
+                            });
+                        }
                         s.sharer.request_keyframe();
                     }
                 }
@@ -1461,7 +1530,7 @@ fn video_thread(
                 (prev_sent_bytes, prev_sent_frames, prev_decoded, recv_bytes) =
                     (sent_bytes, sent_frames, decoded, 0);
 
-                let poll = poll_peers(&mut peers, interval);
+                let poll = poll_peers(&mut peers, interval, retired_video_dropped);
 
                 let mut targets = (0, 0);
                 let encoder = share
@@ -1470,8 +1539,10 @@ fn video_thread(
                 if let Some(s) = share.as_mut() {
                     let with_audio = s.audio.is_some();
                     // Adapt only to peers actively watching our share; 0 watchers pauses adaptation.
+                    // Per-peer RTT baselines avoid treating a healthy higher-RTT joiner as congestion.
                     if let Some(agg) = aggregate_link_sample(&poll.watcher_samples)
-                        && let Some((link_kbps, fps)) = s.bitrate.update(agg)
+                        && let Some((link_kbps, fps)) =
+                            s.bitrate.update_with_rtt(agg, poll.any_watcher_rtt_rising)
                     {
                         let video = video_kbps(link_kbps, with_audio);
                         tracing::debug!(
@@ -1545,7 +1616,7 @@ fn video_thread(
                 )
             })
             .unwrap_or((0, 0));
-        let poll = poll_peers(&mut peers, interval);
+        let poll = poll_peers(&mut peers, interval, retired_video_dropped);
         let meta = read_ui_meta(&shared, &poll);
         sample_logger.record(
             log,
@@ -1582,6 +1653,7 @@ struct PeerPollEntry {
 struct PollResult {
     entries: Vec<PeerPollEntry>,
     watcher_samples: Vec<LinkSample>,
+    any_watcher_rtt_rising: bool,
     watcher_count: usize,
     agg_path: PathKind,
     agg_rtt_ms: u32,
@@ -1595,9 +1667,10 @@ struct PollResult {
     diag: NetDiagnostics,
 }
 
-fn poll_peers(peers: &mut [VideoPeer], interval: Duration) -> PollResult {
+fn poll_peers(peers: &mut [VideoPeer], interval: Duration, retired_video_dropped: u64) -> PollResult {
     let mut entries = Vec::with_capacity(peers.len());
     let mut watcher_samples = Vec::new();
+    let mut any_watcher_rtt_rising = false;
     let mut watcher_count = 0usize;
     let mut agg_path = PathKind::Unknown;
     let mut agg_rtt_ms = 0u32;
@@ -1607,7 +1680,7 @@ fn poll_peers(peers: &mut [VideoPeer], interval: Duration) -> PollResult {
     let mut min_cwnd: Option<u64> = None;
     let mut total_sent_packets_delta = 0u64;
     let mut total_lost_packets_delta = 0u64;
-    let mut total_frames_dropped = 0u64;
+    let mut total_frames_dropped = retired_video_dropped;
     let mut diag = NetDiagnostics::default();
 
     for p in peers.iter_mut() {
@@ -1625,6 +1698,7 @@ fn poll_peers(peers: &mut [VideoPeer], interval: Duration) -> PollResult {
         if p.watching_us {
             watcher_count += 1;
             if p.prev_stats.is_some() {
+                any_watcher_rtt_rising |= p.rtt_tracker.observe(cur.rtt_ms);
                 watcher_samples.push(sample);
             }
         }
@@ -1665,6 +1739,7 @@ fn poll_peers(peers: &mut [VideoPeer], interval: Duration) -> PollResult {
     PollResult {
         entries,
         watcher_samples,
+        any_watcher_rtt_rising,
         watcher_count,
         agg_path,
         agg_rtt_ms,

@@ -45,6 +45,8 @@ pub enum Activity {
         room_id: RoomId,
         /// The caller is one of the people in it already (in any state).
         is_member: bool,
+        /// The caller recently left or was declined in this room (`left_peers` tombstone).
+        was_left: bool,
         /// People in it, ourselves and those still connecting included.
         size: usize,
     },
@@ -102,6 +104,7 @@ pub fn decide_incoming(ctx: IncomingCtx) -> IncomingDecision {
         Activity::InRoom {
             room_id,
             is_member,
+            was_left,
             size,
         } => match ctx.room_id {
             // They are in another call and want us there: two calls can't merge.
@@ -109,6 +112,17 @@ pub fn decide_incoming(ctx: IncomingCtx) -> IncomingDecision {
             // Also when the old connection still looks alive here, or their app was
             // restarted and forgot the room.
             _ if is_member => IncomingDecision::Resume,
+            // Someone who recently left cannot silently re-enter via `JoinMesh`; require
+            // explicit approval (and respect contacts-only) unless re-invited by us.
+            Some(_) if was_left => {
+                if stranger {
+                    decline(CONTACTS_ONLY)
+                } else if size >= MAX_ROOM_SIZE {
+                    decline(FULL)
+                } else {
+                    IncomingDecision::JoinRequest
+                }
+            }
             // The room id is proof that a member let them in.
             Some(_) if size >= MAX_ROOM_SIZE => decline(FULL),
             Some(_) => IncomingDecision::JoinMesh,
@@ -148,9 +162,24 @@ pub fn keep_own_dial(my_id: &str, peer_id: &str, hello_sent: bool) -> bool {
     hello_sent && should_dial_mesh_peer(my_id, peer_id)
 }
 
-/// A peer-supplied name, safe to show: no control characters, bounded length.
+/// A peer-supplied name, safe to show: no control, BiDi override, zero-width, or
+/// line/paragraph separator characters; bounded length.
 pub fn clean_name(name: &str) -> String {
-    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name: String = name
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
     name.trim().chars().take(MAX_NAME_CHARS).collect()
 }
 
@@ -177,9 +206,12 @@ pub fn is_valid_peer_id(id: &str) -> bool {
         && call_net::target_id(id).ok().as_deref() == Some(id)
 }
 
-/// A peer-supplied ticket, dropped unless it is well-formed and resolves to `peer_id`.
-pub fn clean_ticket_for(peer_id: &str, ticket: Option<String>) -> Option<String> {
-    clean_ticket(ticket).filter(|t| call_net::target_id(t).ok().as_deref() == Some(peer_id))
+/// A peer-supplied ticket, dropped unless it is a valid `EndpointTicket` for `peer_id`
+/// with safe addresses (trusted relays, bounded IPs, no loopback/link-local unless `allow_local`).
+/// Bare peer IDs return `None` so they never occupy `p.ticket` and block a real ticket upgrade.
+pub fn clean_ticket_for(peer_id: &str, ticket: Option<String>, allow_local: bool) -> Option<String> {
+    let t = clean_ticket(ticket)?;
+    call_net::sanitize_peer_ticket(&t, peer_id, allow_local)
 }
 
 /// A peer-supplied ticket, dropped unless it could be one.
@@ -198,6 +230,7 @@ pub fn reconcile_roster(
     known: &[&str],
     left: &[&str],
     members: &[PeerMember],
+    allow_local: bool,
 ) -> Vec<PeerMember> {
     let room_left = (MAX_ROOM_SIZE - 1).saturating_sub(known.len());
     let mut new: Vec<PeerMember> = Vec::new();
@@ -216,7 +249,7 @@ pub fn reconcile_roster(
         }
         new.push(PeerMember {
             id: m.id.clone(),
-            ticket: clean_ticket_for(id, m.ticket.clone()),
+            ticket: clean_ticket_for(id, m.ticket.clone(), allow_local),
             display_name: clean_name(&m.display_name),
         });
     }
@@ -502,6 +535,7 @@ mod tests {
         Activity::InRoom {
             room_id: ROOM,
             is_member,
+            was_left: false,
             size,
         }
     }
@@ -579,6 +613,26 @@ mod tests {
             ..c
         };
         assert!(declines_with(full, "full"));
+    }
+
+    #[test]
+    fn incoming_from_recently_left_peer_cannot_silently_join_mesh() {
+        let mut c = IncomingCtx {
+            room_id: Some(ROOM),
+            rejoin: true,
+            activity: Activity::InRoom {
+                room_id: ROOM,
+                is_member: false,
+                was_left: true,
+                size: 2,
+            },
+            ..ctx(in_room(false, 2))
+        };
+        assert_eq!(decide_incoming(c), IncomingDecision::JoinRequest);
+        c.only_contacts = true;
+        assert!(declines_with(c, "contacts"));
+        c.is_contact = true;
+        assert_eq!(decide_incoming(c), IncomingDecision::JoinRequest);
     }
 
     #[test]
@@ -703,7 +757,7 @@ mod tests {
             member_with(&c, Some(tc.clone()), "C"),
             member_with(&b, Some(tb.clone()), "B dup"),
         ];
-        let new = reconcile_roster(&me, &[&a], &[&gone], &members);
+        let new = reconcile_roster(&me, &[&a], &[&gone], &members, true);
         assert_eq!(
             new,
             vec![
@@ -711,11 +765,11 @@ mod tests {
                 member_with(&c, Some(tc), "C"),
             ]
         );
-        assert!(reconcile_roster(&me, &[&a, &b, &c], &[&gone], &members).is_empty());
-        assert!(reconcile_roster(&me, &[], &[], &[]).is_empty());
+        assert!(reconcile_roster(&me, &[&a, &b, &c], &[&gone], &members, true).is_empty());
+        assert!(reconcile_roster(&me, &[], &[], &[], true).is_empty());
         // Once the tombstone expired they can come back.
         assert_eq!(
-            ids(&reconcile_roster(&me, &[&a, &b, &c], &[], &members)),
+            ids(&reconcile_roster(&me, &[&a, &b, &c], &[], &members, true)),
             [gone.as_str()]
         );
     }
@@ -729,17 +783,17 @@ mod tests {
             many.push(member_with(&id, Some(ticket), &format!("P{seed}")));
         }
         assert_eq!(
-            reconcile_roster(&me, &[], &[], &many).len(),
+            reconcile_roster(&me, &[], &[], &many, true).len(),
             MAX_ROOM_SIZE - 1
         );
         let known: Vec<String> = (0..MAX_ROOM_SIZE - 2).map(|i| format!("k{i}")).collect();
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
         assert_eq!(
-            ids(&reconcile_roster(&me, &known, &[], &many)),
+            ids(&reconcile_roster(&me, &known, &[], &many, true)),
             [many[0].id.as_str()]
         );
         let full = [known.as_slice(), &["x"]].concat();
-        assert!(reconcile_roster(&me, &full, &[], &many).is_empty());
+        assert!(reconcile_roster(&me, &full, &[], &many, true).is_empty());
     }
 
     #[tokio::test]
@@ -754,7 +808,7 @@ mod tests {
             ticket: Some("x".repeat(MAX_TICKET_LEN + 1)),
             display_name: format!(" \u{7}{}\n", "é".repeat(500)),
         };
-        let new = reconcile_roster(&me, &[], &[], &[hostile]);
+        let new = reconcile_roster(&me, &[], &[], &[hostile], true);
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].ticket, None);
         assert_eq!(new[0].display_name, "é".repeat(MAX_NAME_CHARS));
@@ -765,16 +819,21 @@ mod tests {
             ticket: Some(eve_ticket.clone()),
             display_name: "Alice".into(),
         };
-        let new = reconcile_roster(&me, &[], &[], &[spoofed]);
+        let new = reconcile_roster(&me, &[], &[], &[spoofed], true);
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].id, alice);
         assert_eq!(new[0].ticket, None);
 
-        // Matching ticket is kept.
-        assert_eq!(clean_ticket_for(&alice, Some(alice_ticket.clone())), Some(alice_ticket.clone()));
-        assert_eq!(clean_ticket_for(&alice, Some(eve_ticket)), None);
-        assert_eq!(clean_ticket_for(&alice, Some(alice.clone())), Some(alice.clone()));
-        assert_eq!(clean_ticket_for(&alice, Some(eve)), None);
+        // Matching local ticket is kept when allow_local=true, dropped when allow_local=false.
+        assert_eq!(
+            clean_ticket_for(&alice, Some(alice_ticket.clone()), true),
+            Some(alice_ticket.clone())
+        );
+        assert_eq!(clean_ticket_for(&alice, Some(alice_ticket.clone()), false), None);
+        assert_eq!(clean_ticket_for(&alice, Some(eve_ticket), true), None);
+        // Bare IDs are not tickets (so they don't occupy `p.ticket` and block ticket upgrades).
+        assert_eq!(clean_ticket_for(&alice, Some(alice.clone()), true), None);
+        assert_eq!(clean_ticket_for(&alice, Some(eve), true), None);
 
         // Invalid / non-canonical / ticket-as-id / oversized member IDs are rejected.
         let bad_ids = [
@@ -783,10 +842,11 @@ mod tests {
             member_with(&alice_ticket, None, "TicketAsId"),
             member_with(&"a".repeat(10_000), None, "Huge"),
         ];
-        assert!(reconcile_roster(&me, &[], &[], &bad_ids).is_empty());
+        assert!(reconcile_roster(&me, &[], &[], &bad_ids, true).is_empty());
 
         assert_eq!(clean_name(" \t "), "");
         assert_eq!(clean_name("Ana\r\nMaria"), "AnaMaria");
+        assert_eq!(clean_name("A\u{202E}lice\u{200B}\u{FEFF}\u{2028}B"), "AliceB");
         assert_eq!(clean_ticket(Some("endpointab12".into())), Some("endpointab12".into()));
         assert_eq!(clean_ticket(Some("with space".into())), None);
         assert_eq!(clean_ticket(Some(String::new())), None);

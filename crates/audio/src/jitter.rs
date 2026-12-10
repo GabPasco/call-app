@@ -98,6 +98,23 @@ impl JitterBuffer {
         (self.target_ms() / FRAME_MS_F).ceil() as i64
     }
 
+    /// True once enough packets have arrived to start playing (until an underrun pauses it).
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// Discard pre-buffered packets that never reached the start threshold while stopped.
+    pub fn clear_pending(&mut self) {
+        if !self.playing {
+            self.packets.clear();
+            self.highest = None;
+            self.next = None;
+            self.empty_run = 0;
+            self.stale_run = 0;
+            self.prev_arrival = None;
+        }
+    }
+
     /// Audio currently held, in ms.
     pub fn buffered_ms(&self) -> u32 {
         let frames = match (self.playing, self.next, self.highest) {

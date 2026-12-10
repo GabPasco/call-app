@@ -387,9 +387,13 @@ impl App {
             let over_controls = ctx.pointer_hover_pos().is_some_and(|p| {
                 self.fs_controls_rect
                     .is_some_and(|r| r.expand(12.0).contains(p))
+                    || self
+                        .fs_status_rect
+                        .is_some_and(|r| r.expand(12.0).contains(p))
             });
             let show = pointer_idle < CONTROLS_IDLE_HIDE
                 || over_controls
+                || !info.incoming_joins.is_empty()
                 || key_idle < CONTROLS_IDLE_HIDE
                 || (keyboard_last && focused)
                 || egui::Popup::is_any_open(&ctx)
@@ -480,9 +484,10 @@ impl App {
             || info.muted
             || single_peer_muted.is_some();
         if !any {
+            self.fs_status_rect = None;
             return;
         }
-        egui::Area::new(egui::Id::unique("fs_status"))
+        let area = egui::Area::new(egui::Id::unique("fs_status"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -504,30 +509,46 @@ impl App {
                                 );
                             }
                             for join in &info.incoming_joins {
-                                widgets::icon(ui, Icon::Phone, 15.0, theme::ACCENT_HI);
-                                ui.label(
-                                    RichText::new(format!("{} wants to join", join.peer_name))
-                                        .strong()
-                                        .color(theme::TEXT),
-                                )
-                                .on_hover_text(short_id(&join.peer_id));
-                                let add = ui
-                                    .add_enabled_ui(!info.is_full(), |ui| {
-                                        widgets::btn(
-                                            ui,
-                                            Kind::Success,
-                                            Some(Icon::UserPlus),
-                                            "Add to call",
+                                let is_contact = self.shared.config().is_contact(&join.peer_id);
+                                let sid = short_id(&join.peer_id);
+                                ui.push_id(&join.peer_id, |ui| {
+                                    widgets::icon(ui, Icon::Phone, 15.0, theme::ACCENT_HI);
+                                    let label = if is_contact {
+                                        format!("{} wants to join", join.peer_name)
+                                    } else {
+                                        format!(
+                                            "{} ({sid} · Not in contacts) wants to join",
+                                            join.peer_name
                                         )
-                                    })
-                                    .inner
-                                    .on_disabled_hover_text("This call is full");
-                                if add.clicked() {
-                                    self.send(Command::AcceptJoin(join.peer_id.clone()));
-                                }
-                                if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked() {
-                                    self.send(Command::DeclineJoin(join.peer_id.clone()));
-                                }
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&label)
+                                                .strong()
+                                                .color(theme::TEXT),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{} · {sid}", join.peer_name));
+                                    let add = ui
+                                        .add_enabled_ui(!info.is_full(), |ui| {
+                                            widgets::btn(
+                                                ui,
+                                                Kind::Success,
+                                                Some(Icon::UserPlus),
+                                                "Add to call",
+                                            )
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text("This call is full");
+                                    if add.clicked() {
+                                        self.send(Command::AcceptJoin(join.peer_id.clone()));
+                                    }
+                                    if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked()
+                                    {
+                                        self.send(Command::DeclineJoin(join.peer_id.clone()));
+                                    }
+                                });
                             }
                             if let Some(src) = &info.sharing {
                                 widgets::icon(ui, Icon::ShareScreen, 16.0, theme::RED_TEXT);
@@ -595,11 +616,16 @@ impl App {
                         });
                     });
             });
+        self.fs_status_rect = Some(area.response.rect);
     }
 
     fn update_remote_texture(&mut self, ctx: &egui::Context, info: &CallInfo) {
-        if info.watched().is_none() {
+        let watched_id = info.watched().map(|p| p.id.as_str());
+        if watched_id != self.remote_video_peer.as_deref() {
             self.remote_video.clear();
+            self.remote_video_peer = watched_id.map(str::to_string);
+        }
+        if watched_id.is_none() {
             return;
         }
         if let Some(frame) = self.shared.frame.take() {
@@ -742,28 +768,46 @@ impl App {
 
     fn call_banners(&mut self, ui: &mut egui::Ui, state: &UiState, info: &CallInfo) {
         for join in &info.incoming_joins {
-            widgets::banner(ui, theme::ACCENT.linear_multiply(0.22), |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked() {
-                        self.send(Command::DeclineJoin(join.peer_id.clone()));
-                    }
-                    let add = ui
-                        .add_enabled_ui(!info.is_full(), |ui| {
-                            widgets::btn(ui, Kind::Success, Some(Icon::UserPlus), "Add to call")
-                        })
-                        .inner
-                        .on_disabled_hover_text("This call is full");
-                    if add.clicked() {
-                        self.send(Command::AcceptJoin(join.peer_id.clone()));
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        widgets::icon(ui, Icon::Phone, 16.0, theme::ACCENT_HI);
-                        ui.label(
-                            RichText::new(format!("{} wants to join the call", join.peer_name))
-                                .strong()
-                                .color(theme::TEXT),
-                        )
-                        .on_hover_text(short_id(&join.peer_id));
+            let is_contact = self.shared.config().is_contact(&join.peer_id);
+            let sid = short_id(&join.peer_id);
+            ui.push_id(&join.peer_id, |ui| {
+                widgets::banner(ui, theme::ACCENT.linear_multiply(0.22), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked() {
+                            self.send(Command::DeclineJoin(join.peer_id.clone()));
+                        }
+                        let add = ui
+                            .add_enabled_ui(!info.is_full(), |ui| {
+                                widgets::btn(
+                                    ui,
+                                    Kind::Success,
+                                    Some(Icon::UserPlus),
+                                    "Add to call",
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text("This call is full");
+                        if add.clicked() {
+                            self.send(Command::AcceptJoin(join.peer_id.clone()));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            widgets::icon(ui, Icon::Phone, 16.0, theme::ACCENT_HI);
+                            let text = if is_contact {
+                                format!("{} wants to join the call", join.peer_name)
+                            } else {
+                                format!(
+                                    "{} ({sid} · Not in contacts) wants to join the call",
+                                    join.peer_name
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&text).strong().color(theme::TEXT),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(format!("{} · {sid}", join.peer_name));
+                        });
                     });
                 });
             });
@@ -1344,16 +1388,18 @@ impl App {
                             .color(theme::TEXT_WEAK),
                     );
                     for s in sharers {
-                        let active = info.watched_share.as_deref() == Some(s.id.as_str());
-                        let kind = if active {
-                            Kind::Primary
-                        } else {
-                            Kind::Secondary
-                        };
-                        let label = format!("{}'s screen", s.name);
-                        if widgets::btn(ui, kind, None, &label).clicked() && !active {
-                            self.send(Command::WatchShare(Some(s.id.clone())));
-                        }
+                        ui.push_id(&s.id, |ui| {
+                            let active = info.watched_share.as_deref() == Some(s.id.as_str());
+                            let kind = if active {
+                                Kind::Primary
+                            } else {
+                                Kind::Secondary
+                            };
+                            let label = format!("{}'s screen", s.name);
+                            if widgets::btn(ui, kind, None, &label).clicked() && !active {
+                                self.send(Command::WatchShare(Some(s.id.clone())));
+                            }
+                        });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::btn(ui, Kind::Ghost, Some(Icon::Close), "Stop watching")
@@ -1413,12 +1459,13 @@ impl App {
         let is_contact = self.shared.config().is_contact(&peer.id);
         let status_text = peer_status_label(peer.status);
 
-        egui::Frame::new()
-            .fill(theme::SURFACE_HI)
-            .stroke(Stroke::new(if speaking { 1.5 } else { 1.0 }, border_color))
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
+        ui.push_id(&peer.id, |ui| {
+            egui::Frame::new()
+                .fill(theme::SURFACE_HI)
+                .stroke(Stroke::new(if speaking { 1.5 } else { 1.0 }, border_color))
+                .corner_radius(CornerRadius::same(theme::RADIUS))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
                 ui.set_min_size(size - Vec2::splat(24.0));
                 ui.set_max_size(size - Vec2::splat(24.0));
 
@@ -1529,6 +1576,7 @@ impl App {
                     });
                 });
             });
+        });
     }
 
     /// Compact horizontal participant strip shown below the video when watching a share in a group.
@@ -1553,12 +1601,13 @@ impl App {
                         } else {
                             theme::BORDER
                         };
-                        egui::Frame::new()
-                            .fill(theme::SURFACE)
-                            .stroke(Stroke::new(1.0, border))
-                            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
+                        ui.push_id(&peer.id, |ui| {
+                            egui::Frame::new()
+                                .fill(theme::SURFACE)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let (r, _) =
@@ -1645,15 +1694,16 @@ impl App {
                                         ui.spacing_mut().slider_width = 56.0;
                                         let resp = super::home::volume_slider(ui, &mut vol)
                                             .on_hover_text(format!("Volume for {}", peer.name));
-                                        if resp.changed() {
-                                            self.send(Command::SetPeerVolume {
-                                                peer_id: peer.id.clone(),
-                                                volume: vol,
-                                            });
-                                        }
+                                            if resp.changed() {
+                                                self.send(Command::SetPeerVolume {
+                                                    peer_id: peer.id.clone(),
+                                                    volume: vol,
+                                                });
+                                            }
+                                        });
                                     });
                                 });
-                            });
+                        });
                     }
                 });
             });
@@ -1773,39 +1823,41 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for c in &invitable {
-                            ui.horizontal(|ui| {
-                                widgets::avatar(ui, &c.name, &c.id, 30.0);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.label(RichText::new(&c.name).strong().color(theme::TEXT));
-                                    ui.label(
-                                        RichText::new(short_id(&c.id))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(theme::TEXT_WEAK),
-                                    );
+                            ui.push_id(&c.id, |ui| {
+                                ui.horizontal(|ui| {
+                                    widgets::avatar(ui, &c.name, &c.id, 30.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(RichText::new(&c.name).strong().color(theme::TEXT));
+                                        ui.label(
+                                            RichText::new(short_id(&c.id))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT_WEAK),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let btn = ui
+                                            .add_enabled_ui(!info.is_full(), |ui| {
+                                                widgets::btn(
+                                                    ui,
+                                                    Kind::Primary,
+                                                    Some(Icon::UserPlus),
+                                                    "Invite",
+                                                )
+                                            })
+                                            .inner
+                                            .on_disabled_hover_text("This call is full");
+                                        if btn.clicked() {
+                                            self.send(Command::InvitePeer {
+                                                target: c.id.clone(),
+                                                label: c.name.clone(),
+                                            });
+                                        }
+                                    });
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let btn = ui
-                                        .add_enabled_ui(!info.is_full(), |ui| {
-                                            widgets::btn(
-                                                ui,
-                                                Kind::Primary,
-                                                Some(Icon::UserPlus),
-                                                "Invite",
-                                            )
-                                        })
-                                        .inner
-                                        .on_disabled_hover_text("This call is full");
-                                    if btn.clicked() {
-                                        self.send(Command::InvitePeer {
-                                            target: c.id.clone(),
-                                            label: c.name.clone(),
-                                        });
-                                    }
-                                });
+                                ui.add_space(4.0);
                             });
-                            ui.add_space(4.0);
                         }
                     });
             }

@@ -179,12 +179,12 @@ impl Control {
     }
 
     /// Deserialize a message body (without the length prefix). The shorter `Hello` of
-    /// older versions is understood too, so they can be told they are incompatible.
+    /// other versions is understood too, so they can be told they are incompatible.
     pub fn decode(body: &[u8]) -> Result<Self> {
         match postcard::from_bytes(body) {
             Ok(msg) => Ok(msg),
             Err(e) => match postcard::from_bytes(body) {
-                Ok(LegacyControl::Hello { version, display_name }) if version < PROTOCOL_VERSION => {
+                Ok(LegacyControl::Hello { version, display_name }) if version != PROTOCOL_VERSION => {
                     Ok(Control::hello(version, display_name))
                 }
                 _ => Err(e).context("invalid control message"),
@@ -421,6 +421,22 @@ mod tests {
         // A cut-off `Hello` claiming the current version is not an old one: it's garbage.
         let cut = postcard::to_stdvec(&V3::Hello { version: PROTOCOL_VERSION, display_name: "X".into() }).unwrap();
         assert!(Control::decode(&cut).is_err());
+        // A future version whose `Hello` changes fields after `display_name` still decodes
+        // its version and name so we can decline it politely.
+        #[derive(Serialize)]
+        enum V5 {
+            Hello { version: u16, display_name: String, extra: u64 },
+        }
+        let future = postcard::to_stdvec(&V5::Hello {
+            version: PROTOCOL_VERSION + 1,
+            display_name: "Future".into(),
+            extra: 42,
+        })
+        .unwrap();
+        assert_eq!(
+            Control::decode(&future).unwrap(),
+            Control::hello(PROTOCOL_VERSION + 1, "Future".into()),
+        );
     }
 
     #[test]

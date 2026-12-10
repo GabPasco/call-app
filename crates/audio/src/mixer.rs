@@ -144,7 +144,7 @@ impl PeerPlayback {
         self.voice
             .last_packet
             .is_none_or(|t| now.saturating_duration_since(t) > PEER_IDLE)
-            && self.voice.jitter.buffered_ms() == 0
+            && (!self.voice.jitter.is_playing() || self.voice.jitter.buffered_ms() == 0)
     }
 }
 
@@ -231,6 +231,13 @@ impl Mixer {
 
     /// Write the next stretch of stereo playback (about 20 ms) to `out`.
     pub fn mix(&mut self, now: Instant, volume: f32, share_volume: f32, out: &mut Vec<f32>) {
+        // Purge any pre-buffered packets stranded below the start threshold after a peer
+        // goes silent, so they never keep the peer "active" or replay minutes later.
+        for p in self.peers.values_mut() {
+            if p.idle(now) && p.voice.jitter.buffered_ms() > 0 {
+                p.voice.jitter.clear_pending();
+            }
+        }
         // With one person talking, the mix follows their frames, so time compression takes
         // effect at once and nothing waits in `queued`. Several are cut to a common length.
         let active = self.peers.values().filter(|p| !p.idle(now)).count();
@@ -629,5 +636,30 @@ mod tests {
         let st = sim.mixer.voice_stats(sim.now);
         assert_eq!(st.counters.silence_frames, 0);
         assert_eq!(st.counters.plc_frames, 0);
+    }
+
+    #[test]
+    fn peer_with_stranded_prebuffer_packets_becomes_idle_and_clears() {
+        let mut sim = Sim::new();
+        let mut talker = Talker::new(500.0, 0.5);
+        // Send only 1 packet (20 ms < 60 ms start threshold), then go silent.
+        let pkt = talker.packet();
+        sim.push(1, pkt);
+        let _ = sim.mix();
+        assert_eq!(sim.mixer.voice_stats(sim.now).buffered_ms, 20);
+
+        // Once PEER_IDLE elapses without reaching playback, the peer is idle and its
+        // stranded pre-buffer packet is cleared instead of spinning Silence forever.
+        sim.now += PEER_IDLE + Duration::from_millis(20);
+        let st_before = sim.mixer.voice_stats(sim.now);
+        assert_eq!(st_before.buffered_ms, 0);
+        let silence_before = st_before.counters.silence_frames;
+        for _ in 0..5 {
+            let out = sim.mix();
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+        let st_after = sim.mixer.voice_stats(sim.now);
+        assert_eq!(st_after.counters.silence_frames, silence_before);
+        assert_eq!(sim.mixer.peers[&1].voice.jitter.buffered_ms(), 0);
     }
 }

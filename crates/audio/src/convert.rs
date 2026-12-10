@@ -115,6 +115,9 @@ pub const LIMIT_KNEE: f32 = 0.85;
 /// Keep a mixed sample within -1..=1 without the harshness of cutting it off: unchanged
 /// up to [`LIMIT_KNEE`], then bending smoothly towards full scale.
 pub fn soft_limit(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
     let a = x.abs();
     if a <= LIMIT_KNEE {
         return x;
@@ -144,6 +147,8 @@ mod tests {
         }
         assert!(soft_limit(1.0) < 1.0 && soft_limit(1.0) > 0.9);
         assert_eq!(soft_limit(f32::INFINITY), 1.0);
+        assert_eq!(soft_limit(f32::NEG_INFINITY), -1.0);
+        assert_eq!(soft_limit(f32::NAN), 0.0);
     }
 
     #[test]

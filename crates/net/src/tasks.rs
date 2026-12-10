@@ -22,6 +22,8 @@ pub(crate) const CLOSE_NORMAL: u32 = 0;
 pub(crate) const CLOSE_PROTOCOL_ERROR: u32 = 1;
 /// Error code used when resetting a superseded video stream.
 const VIDEO_RESET_CODE: u32 = 0x10;
+/// Cap on simultaneous in-flight incoming video stream reads per connection.
+const MAX_CONCURRENT_VIDEO_READS: usize = 8;
 
 /// Send priorities: control data goes out before video data.
 pub(crate) const CONTROL_PRIORITY: i32 = 10;
@@ -109,7 +111,7 @@ pub(crate) async fn control_reader(
     events: Sender<NetEvent>,
     shared: Arc<Shared>,
 ) {
-    let result = read_control_loop(&mut recv, &events).await;
+    let result = read_control_loop(&mut recv, &events, &shared).await;
     match result {
         Ok(()) => {
             // Peer finished its control stream cleanly (graceful hang-up). Give it a moment
@@ -130,11 +132,20 @@ pub(crate) async fn control_reader(
     let reason = close_reason_text(&err, &shared);
     shared.closed.store(true, Ordering::SeqCst);
     debug!(%reason, "connection closed");
-    let _ = events.send(NetEvent::Closed { reason });
+    // One slot in the bounded channel is always reserved for this terminal event.
+    let _ = events.try_send(NetEvent::Closed { reason });
+    drop(events);
+    shared.events_notify.notify_waiters();
+    shared.events_notify.notify_one();
 }
 
 /// Returns `Ok(())` on a clean end of stream at a message boundary.
-async fn read_control_loop(recv: &mut RecvStream, events: &Sender<NetEvent>) -> Result<()> {
+async fn read_control_loop(
+    recv: &mut RecvStream,
+    events: &Sender<NetEvent>,
+    shared: &Shared,
+) -> Result<()> {
+    let max_queued = events.capacity().unwrap_or(usize::MAX).saturating_sub(1);
     loop {
         let mut prefix = [0u8; 4];
         match recv.read_exact(&mut prefix).await {
@@ -147,8 +158,12 @@ async fn read_control_loop(recv: &mut RecvStream, events: &Sender<NetEvent>) -> 
         recv.read_exact(&mut body).await.context("reading control body")?;
         let msg = Control::decode(&body)?;
         trace!(?msg, "control received");
+        if events.len() >= max_queued {
+            bail!("control event queue overflow");
+        }
         // The receiver lives as long as any `Call` or `events()` clone; ignore if gone.
-        let _ = events.send(NetEvent::Control(msg));
+        let _ = events.try_send(NetEvent::Control(msg));
+        shared.events_notify.notify_one();
     }
 }
 
@@ -226,6 +241,7 @@ pub(crate) async fn video_receiver(
     tx: Sender<EncodedFrame>,
     shared: Arc<Shared>,
 ) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VIDEO_READS));
     loop {
         let mut recv = match conn.accept_uni().await {
             Ok(r) => r,
@@ -234,9 +250,21 @@ pub(crate) async fn video_receiver(
                 break;
             }
         };
+        if !shared.accept_video.load(Ordering::Acquire) {
+            let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
+            continue;
+        }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        if !shared.accept_video.load(Ordering::Acquire) {
+            let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
+            continue;
+        }
         let tx = tx.clone();
         let shared = shared.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             match recv.read_to_end(MAX_VIDEO_FRAME_LEN).await {
                 Ok(buf) => match EncodedFrame::from_bytes(&buf) {
                     Ok(frame) => {

@@ -418,6 +418,11 @@ fn decode_loop(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = owned;
         }
+        // If `reset()` ran while `state.handle` was decoding a frame from a previous
+        // stream/peer, discard the stale outcomes instead of delivering them as the new peer's.
+        if generation.load(Ordering::Acquire) != local_gen {
+            continue;
+        }
         for o in outcomes {
             match o {
                 Outcome::Decoded(f) => {

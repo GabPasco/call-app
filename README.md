@@ -113,7 +113,7 @@ Set `RUST_LOG=debug` for detailed logs.
 | Crate | What it does |
 |---|---|
 | `crates/proto` | Wire protocol: control messages, audio and video packet formats |
-| `crates/net` | iroh endpoint, tickets, the per-call QUIC connection (control stream, audio datagrams, one stream per video frame) |
+| `crates/net` | iroh endpoint, tickets, concurrent incoming handshakes, per-peer QUIC connections (control stream, audio datagrams, one stream per video frame) |
 | `crates/audio` | Mic/speaker (cpal), resampling, noise suppression, Opus, jitter buffer; shared-audio capture (WASAPI process loopback) and playback |
 | `crates/video` | Screen capture (Windows.Graphics.Capture), GPU video pipeline (D3D11 VP + Media Foundation AV1/HEVC/H.264 + DXVA), software `openh264` fallback, bitrate controller |
 | `crates/app` | The desktop app (`egui`/`wgpu`), call state machine, config, CLI, auto-updater |
