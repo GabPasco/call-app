@@ -6,10 +6,10 @@ Read this file first before planning or editing code. Keep changes simple, fast,
 
 **call-app** is a **performance-first** native Rust peer-to-peer voice and screen-sharing desktop app.
 
-- **Today (shipped):** 1:1 end-to-end encrypted P2P voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 4K / 60 fps, with software fallback) and shared app/system audio on Windows, using `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
-- **Vision (North Star):** **Small-group** calls and **multi-platform** support (Windows, Linux, macOS) with **low latency**, **minimal CPU/GPU overhead**, and clean, unobtrusive desktop UX (push-to-talk, global hotkeys, per-app audio, echo cancellation). No mandatory accounts, no heavy browser/Electron shell, no server bloat.
+- **Today (shipped):** 1:1 and **small-group** (up to 8 people, full P2P mesh) end-to-end encrypted voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 4K / 60 fps, with software fallback; encode once with selective `WatchShare` fan-out, decode one watched screen at a time) and shared app/system audio on Windows, using `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
+- **Vision (North Star):** **Multi-platform** support (Windows, Linux, macOS) with **low latency**, **minimal CPU/GPU overhead**, and clean, unobtrusive desktop UX (push-to-talk, global hotkeys, per-app audio, echo cancellation). No mandatory accounts, no heavy browser/Electron shell, no server bloat.
 
-When making design choices, build cleanly for today's scope while keeping crate boundaries and abstractions ready for small groups and multiple OS backends. See [docs/VISION.md](docs/VISION.md).
+When making design choices, build cleanly for today's scope while keeping crate boundaries and abstractions ready for multiple OS backends. See [docs/VISION.md](docs/VISION.md).
 
 ## Non-negotiable invariants (Performance-First Rules)
 
@@ -20,15 +20,15 @@ When making design choices, build cleanly for today's scope while keeping crate 
 5. **Keep heavy work off the UI and tokio threads.** Audio DSP/coding, video capture/encode, and video decode run on dedicated OS threads. `call_net::Call` methods must stay sync and non-blocking.
 6. **Respect crate boundaries and `CONTRACT:` APIs.** `call-proto`, `call-net`, `call-audio`, and `call-video` expose small, explicit public APIs consumed by `call-app`. Keep OS-specific code isolated behind crate internals (`#[cfg(windows)]`, etc.) so Linux/macOS backends can plug in cleanly.
 7. **Wire compatibility is explicit.** Any incompatible change to `crates/proto` MUST bump `PROTOCOL_VERSION` and update [docs/PROTOCOL.md](docs/PROTOCOL.md).
-8. **Stay under the 1.5 Mbps call cap.** Each call sends at most `call_net::MAX_SEND_KBPS` (BBRv3's pacing rate is clamped, sized for the public relays). New traffic must fit the budget in `crates/app/src/config.rs` (voice + `SHARE_MAX_BITRATE_KBPS` + overhead); don't raise share ceilings or add >60 fps options without revisiting it.
+8. **Stay under the 1.5 Mbps per-connection cap.** Each peer connection sends at most `call_net::MAX_SEND_KBPS` (BBRv3's pacing rate is clamped, sized for the public relays). New traffic must fit the budget in `crates/app/src/config.rs` (voice + `SHARE_MAX_BITRATE_KBPS` + overhead); don't raise share ceilings or add >60 fps options without revisiting it.
 
 ## Workspace map
 
 | Crate | Path | Responsibility |
 |---|---|---|
-| `call-proto` | `crates/proto` | Wire protocol: `Control` messages, `AudioPacket` (Voice/Share), `EncodedFrame`, `VideoCodec`, constants (`ALPN`, `PROTOCOL_VERSION`). |
-| `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, per-call QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset). |
-| `call-audio` | `crates/audio` | `cpal` mic/speaker I/O, `rubato` resampling to 48 kHz, `nnnoiseless` RNNoise, `opus` encode/decode, adaptive jitter buffer + PLC, WASAPI process loopback (`ShareAudioCapture`). |
+| `call-proto` | `crates/proto` | Wire protocol (v4): `Control` messages (`Hello`, `Roster`, `WatchShare`, etc.), `RoomId`, `MAX_ROOM_SIZE`, `AudioPacket` (Voice/Share), `EncodedFrame`, `VideoCodec`, constants (`ALPN`, `PROTOCOL_VERSION`). |
+| `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, concurrent incoming handshakes, per-peer QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset). |
+| `call-audio` | `crates/audio` | `cpal` mic/speaker I/O, `rubato` resampling to 48 kHz, `nnnoiseless` RNNoise, `opus` encode/decode, multi-peer `Mixer` (independent jitter buffers + PLC + per-peer volume + soft limiter), WASAPI process loopback (`ShareAudioCapture`). |
 | `call-video` | `crates/video` | Screen/window capture (WGC), GPU pipeline (D3D11 Video Processor + Media Foundation NVENC/AMF/QSV + DXVA decode), CPU `openh264` fallback, `BitrateController`. |
 | `call-app` | `crates/app` | Desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader), call state machine (`call/`), persistent TOML config (`config.rs`), low-overhead JSONL call diagnostic logging (`call_log.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`), Windows Firewall check + elevated fix for relayed calls (`firewall.rs`). |
 

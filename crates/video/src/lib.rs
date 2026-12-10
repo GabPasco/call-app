@@ -20,6 +20,7 @@
 //! own threads, never on the caller's.
 
 use anyhow::Result;
+pub use bitrate::RttTracker;
 pub use call_proto::{EncodedFrame, VideoCodec};
 
 mod bitrate;
@@ -307,6 +308,27 @@ impl ScreenSharer {
         }
     }
 
+    /// Make the next encoded frame an IDR keyframe even if the last one is still on its
+    /// way. For a viewer that just started watching: it was never sent that keyframe, so
+    /// the reasoning behind [`request_keyframe`](Self::request_keyframe) doesn't apply.
+    pub fn force_keyframe(&self) {
+        match &self.inner {
+            #[cfg(windows)]
+            Sharing::Gpu(g) => g.force_keyframe(),
+            Sharing::Cpu { pipeline, .. } => pipeline.force_keyframe(),
+        }
+    }
+
+    /// Pause or resume encoding while keeping capture alive (e.g. when no peers are
+    /// watching our share). Resuming clears any prior pacing backlog.
+    pub fn set_paused(&self, paused: bool) {
+        match &self.inner {
+            #[cfg(windows)]
+            Sharing::Gpu(g) => g.set_paused(paused),
+            Sharing::Cpu { pipeline, .. } => pipeline.set_paused(paused),
+        }
+    }
+
     pub fn set_bitrate_kbps(&self, kbps: u32) {
         match &self.inner {
             #[cfg(windows)]
@@ -486,6 +508,12 @@ impl BitrateController {
     /// Returns `Some((bitrate_kbps, fps))` when the target changed.
     pub fn update(&mut self, sample: LinkSample) -> Option<(u32, u32)> {
         self.inner.update(sample)
+    }
+
+    /// Like [`update`](Self::update), but takes an externally computed `rtt_rising`
+    /// signal (from per-peer [`RttTracker`]s in a multi-viewer group share).
+    pub fn update_with_rtt(&mut self, sample: LinkSample, rtt_rising: bool) -> Option<(u32, u32)> {
+        self.inner.update_with_rtt(sample, rtt_rising)
     }
 
     pub fn bitrate_kbps(&self) -> u32 {

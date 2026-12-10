@@ -2,10 +2,10 @@
 
 Performance-first peer-to-peer voice calls and GPU-accelerated screen sharing, written in Rust — built for low latency and minimal CPU/GPU overhead.
 
-- **Direct P2P** over QUIC (BBRv3) using [iroh](https://iroh.computer): NAT hole punching, with an automatic fallback to a relay server when a direct path isn't possible
+- **Direct P2P (1:1 and small groups up to 8)** over QUIC (BBRv3) using [iroh](https://iroh.computer): full mesh with NAT hole punching and automatic fallback to a relay server when a direct path isn't possible
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
-- **Voice**: Opus at 48 kHz (20 ms datagrams), adaptive jitter buffer, packet-loss concealment, RNNoise noise suppression
-- **Screen share**: a monitor or a single window up to 4K / 60 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11). Both of you can share at once and still watch each other's screen.
+- **Voice**: Opus at 48 kHz (20 ms datagrams), independent per-peer jitter buffers and volume controls (`0–200%`), packet-loss concealment, RNNoise noise suppression
+- **Screen share**: a monitor or a single window up to 4K / 60 fps via the GPU video engine (AV1, HEVC, or H.264 on NVENC / AMF / Quick Sync; DXVA decode + wgpu shader), with automatic software H.264 (`openh264`) fallback, optionally with its sound (stereo Opus, Windows 11). Multiple people can share at once (encoded once, streamed only to people watching) with 1-click switching between screens.
 - **No server to run, no accounts.** Send an invite code to your friend, or save each other as contacts.
 
 See [docs/VISION.md](docs/VISION.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the vision and design (and [AGENTS.md](AGENTS.md) if you are a coding agent working on this repo).
@@ -29,10 +29,10 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 1. Start `call-app.exe` and set your name.
 2. **Invite**: click **Copy invite code** and send the code to your friend (Discord, WhatsApp…).
 3. Your friend pastes it under **Join** and clicks **Call**. You get an Accept / Decline prompt.
-4. In the call: mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **Share** (pick a monitor/window and configure resolution, FPS, bitrate, codec, and audio — or switch/reconfigure live), **Settings** (`Ctrl+,`), pin window on top, stats overlay, hang up.
+4. In the call: mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **+ Add** (invite contacts or paste a code to grow into a group call up to 8 people), **Share** (pick a monitor/window and configure resolution, FPS, bitrate, codec, and audio — or switch/reconfigure live), per-peer volume sliders, **Settings** (`Ctrl+,`), pin window on top, stats overlay, hang up.
 5. Click **Save contact** to call each other later without a new code.
 
-Incoming calls ring, and short sounds mark a call connecting or ending, screen shares starting or stopping (yours and your friend's), mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Sounds**.
+Incoming calls ring, and short sounds mark a call connecting or ending, peers joining or leaving, screen shares starting or stopping, mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Sounds**.
 
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
 
@@ -113,20 +113,20 @@ Set `RUST_LOG=debug` for detailed logs.
 | Crate | What it does |
 |---|---|
 | `crates/proto` | Wire protocol: control messages, audio and video packet formats |
-| `crates/net` | iroh endpoint, tickets, the per-call QUIC connection (control stream, audio datagrams, one stream per video frame) |
+| `crates/net` | iroh endpoint, tickets, concurrent incoming handshakes, per-peer QUIC connections (control stream, audio datagrams, one stream per video frame) |
 | `crates/audio` | Mic/speaker (cpal), resampling, noise suppression, Opus, jitter buffer; shared-audio capture (WASAPI process loopback) and playback |
 | `crates/video` | Screen capture (Windows.Graphics.Capture), GPU video pipeline (D3D11 VP + Media Foundation AV1/HEVC/H.264 + DXVA), software `openh264` fallback, bitrate controller |
 | `crates/app` | The desktop app (`egui`/`wgpu`), call state machine, config, CLI, auto-updater |
 
 ## Known limitations (current release)
 
-- 1:1 calls today (small-group calls are on the roadmap — see [docs/VISION.md](docs/VISION.md))
+- Small-group calls use a full P2P mesh of up to 8 people (each sharer uploads once per active watcher, capped at 1.5 Mbps per link)
 - No echo cancellation yet (use headphones)
 - Screen capture and GPU encoding are Windows-only today (multi-platform support is on the roadmap). Receiving and viewing a share works on any OS the app builds on.
 - Without a hardware video encoder (or with `CALL_VIDEO_SOFTWARE=1`), sharing falls back to software H.264 (`openh264`, capped at 60 fps). Installing [NASM](https://www.nasm.us) before building lets OpenH264 use its faster assembly paths.
 - Window sharing includes the title bar; minimized windows can't be shared
 - While you share a whole screen and your friend's screen is showing, call-app's own window is hidden from screen capture (yours and other recorders such as OBS), so their screen isn't mirrored back to them. Sharing a window instead doesn't hide it, and you can turn it off with "Hide call-app from my screen share" in the share settings or the in-call menu.
-- A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the caller retries for up to 30 s
+- A peer that vanishes (crash, Wi-Fi drop) is detected after about 10 s, then the lower-ID peer retries for up to 30 s (in a group call, everyone else stays connected)
 - If you both call each other at the same moment, both calls are declined as busy. One of you should call again.
 - Uses the public n0 relay servers for discovery and fallback. You can self-host [`iroh-relay`](https://github.com/n0-computer/iroh) instead.
 - Calls are capped at 1.5 Mbps so they work over relays, but relayed calls still add latency and can suffer relay contention. If a call stays relayed for 20 s and Windows Firewall blocks (or has no rule for) call-app, the call screen offers **Allow in firewall**: one administrator prompt adds an inbound UDP allow rule for this exe only and disables (doesn't delete) any rule that blocks its UDP, so you can undo it in Windows Firewall's settings. It can't help when the other side's network (CGNAT, symmetric NAT, VPN) prevents a direct path.

@@ -16,6 +16,8 @@
 mod rate_cap;
 mod tasks;
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,10 +27,11 @@ use anyhow::{Context, Result, anyhow, bail};
 pub use call_proto::{AudioPacket, AudioStream, Control, EncodedFrame};
 use crossbeam_channel::Receiver;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr, Watcher};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use tasks::WriterCmd;
@@ -39,6 +42,8 @@ pub const CONTROL_PREAMBLE: &[u8; 4] = b"CALL";
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an accepted connection may take to open the control stream and send the preamble.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Incoming connections that may be in their handshake at once; more wait their turn.
+const MAX_PENDING_HANDSHAKES: usize = 32;
 /// Upper bound for [`Node::ticket`] waiting on address discovery.
 pub const TICKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard ceiling on what one call sends, in kbps of QUIC packets (voice, shared audio,
@@ -48,10 +53,16 @@ pub const TICKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// an encoder overshoot cannot exceed it.
 pub const MAX_SEND_KBPS: u32 = 1_500;
 
+/// Capacity of the incoming control event channel (1 slot reserved for `Closed`).
+const EVENTS_CHANNEL_CAP: usize = 256;
 /// Capacity of the incoming audio channel (packets). About 1.3 s of 20 ms frames.
 const AUDIO_CHANNEL_CAP: usize = 64;
 /// Capacity of the incoming video channel (frames).
 const VIDEO_CHANNEL_CAP: usize = 16;
+/// Maximum simultaneous incoming unidirectional QUIC streams (video frames) per peer.
+const MAX_CONCURRENT_UNI_STREAMS: u32 = 16;
+/// Maximum direct IP addresses kept from an untrusted peer ticket.
+const MAX_TICKET_IPS: usize = 8;
 /// Force-close a connection this long after `close()` if the graceful path stalls.
 const CLOSE_FALLBACK: Duration = Duration::from_secs(1);
 
@@ -146,6 +157,7 @@ fn call_transport_config_with_cap(max_kbps: u32) -> iroh::endpoint::QuicTranspor
     let idle = iroh::endpoint::IdleTimeout::try_from(IDLE_TIMEOUT).expect("10 s fits in a VarInt");
     iroh::endpoint::QuicTransportConfig::builder()
         .max_idle_timeout(Some(idle))
+        .max_concurrent_uni_streams(iroh::endpoint::VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
         .congestion_controller_factory(Arc::new(rate_cap::CappedBbr3Config::new(max_kbps)))
         .build()
 }
@@ -156,6 +168,9 @@ pub struct Node {
     endpoint: Endpoint,
     /// Whether relays are configured (so `ticket` should wait to be online).
     relays: bool,
+    /// Incoming connections still in their handshake. They run side by side, so a peer
+    /// that stalls can't hold up the others joining a group call at the same moment.
+    handshakes: Arc<tokio::sync::Mutex<JoinSet<Result<Call>>>>,
 }
 
 impl Node {
@@ -170,7 +185,7 @@ impl Node {
             .await
             .context("binding iroh endpoint")?;
         info!(id = %endpoint.id(), "node bound");
-        Ok(Node { endpoint, relays: true })
+        Ok(Node::from_endpoint(endpoint, true))
     }
 
     /// Like [`Node::bind`] but fully offline: no relays, no address lookup, bound to
@@ -201,13 +216,13 @@ impl Node {
             .await
             .context("binding local iroh endpoint")?;
         debug!(id = %endpoint.id(), "local node bound");
-        Ok(Node { endpoint, relays: false })
+        Ok(Node::from_endpoint(endpoint, false))
     }
 
     /// Wrap an endpoint configured elsewhere (advanced use and tests). It must accept
     /// [`call_proto::ALPN`]. `has_relays` makes [`Node::ticket`] wait for a relay connection.
     pub fn from_endpoint(endpoint: Endpoint, has_relays: bool) -> Node {
-        Node { endpoint, relays: has_relays }
+        Node { endpoint, relays: has_relays, handshakes: Arc::default() }
     }
 
     /// The 32-byte secret key, so the app can save it and keep the same identity.
@@ -218,6 +233,11 @@ impl Node {
     /// Our public id (the endpoint's public key in its standard string form).
     pub fn id(&self) -> String {
         self.endpoint.id().to_string()
+    }
+
+    /// Whether this node uses public relays (`true` for [`Node::bind`], `false` for [`Node::bind_local`]).
+    pub fn uses_relays(&self) -> bool {
+        self.relays
     }
 
     /// A ticket string a peer can paste to dial us. Waits (bounded, ~10 s) until the
@@ -256,13 +276,21 @@ impl Node {
     /// Incoming connections that fail the handshake or don't send the control
     /// preamble within [`PREAMBLE_TIMEOUT`] are logged and skipped.
     pub async fn accept(&self) -> Result<Option<Call>> {
+        let mut handshakes = self.handshakes.lock().await;
         loop {
-            let Some(incoming) = self.endpoint.accept().await else {
-                return Ok(None);
-            };
-            match accept_incoming(incoming).await {
-                Ok(call) => return Ok(Some(call)),
-                Err(e) => warn!("rejected incoming connection: {e:#}"),
+            tokio::select! {
+                Some(done) = handshakes.join_next() => match done {
+                    Ok(Ok(call)) => return Ok(Some(call)),
+                    Ok(Err(e)) => warn!("rejected incoming connection: {e:#}"),
+                    Err(e) => warn!("incoming handshake failed: {e}"),
+                },
+                incoming = self.endpoint.accept(), if handshakes.len() < MAX_PENDING_HANDSHAKES => {
+                    let Some(incoming) = incoming else {
+                        handshakes.abort_all();
+                        return Ok(None);
+                    };
+                    handshakes.spawn(accept_incoming(incoming));
+                }
             }
         }
     }
@@ -270,7 +298,7 @@ impl Node {
     /// Dial a peer. `target` is a ticket from [`Node::ticket`] or a bare public id
     /// (resolved through iroh discovery). Returns once the control stream is open.
     pub async fn dial(&self, target: &str) -> Result<Call> {
-        let addr = parse_target(target)?;
+        let addr = sanitize_addr(parse_target(target)?, !self.relays);
         if addr.id == self.endpoint.id() {
             bail!("cannot call yourself");
         }
@@ -295,12 +323,88 @@ impl Node {
     /// Close the endpoint gracefully.
     pub async fn shutdown(&self) {
         self.endpoint.close().await;
+        if let Ok(mut handshakes) = self.handshakes.try_lock() {
+            handshakes.abort_all();
+        }
     }
 
     /// The underlying iroh endpoint, for advanced use.
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+}
+
+/// The public id that a ticket or bare id (as accepted by [`Node::dial`]) leads to,
+/// without connecting. Errors if `target` is neither.
+pub fn target_id(target: &str) -> Result<String> {
+    Ok(parse_target(target)?.id.to_string())
+}
+
+/// Validate and sanitize a peer-supplied ticket (from `Hello` or `Roster`).
+///
+/// Ensures `target` is an [`EndpointTicket`] (not a bare ID) whose public key matches
+/// `expected_id`, strips untrusted `RelayUrl`s, `Custom` addresses, port-0/unspecified/
+/// multicast/broadcast IPs, loopback/link-local IPs (when `!allow_local`), and caps direct
+/// IPs to [`MAX_TICKET_IPS`]. Returns `None` if invalid or no safe addresses remain.
+pub fn sanitize_peer_ticket(target: &str, expected_id: &str, allow_local: bool) -> Option<String> {
+    let ticket = EndpointTicket::from_str(target.trim()).ok()?;
+    let addr: EndpointAddr = ticket.into();
+    if addr.id.to_string() != expected_id {
+        return None;
+    }
+    let clean = sanitize_addr(addr, allow_local);
+    if clean.is_empty() {
+        return None;
+    }
+    Some(EndpointTicket::new(clean).to_string())
+}
+
+fn is_trusted_relay(url: &RelayUrl) -> bool {
+    let trusted = iroh::defaults::prod::default_relay_map();
+    trusted.contains(url)
+}
+
+fn is_safe_ip(ip: IpAddr, allow_local: bool) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_broadcast() {
+                return false;
+            }
+            if !allow_local && (v4.is_loopback() || v4.is_link_local()) {
+                return false;
+            }
+        }
+        IpAddr::V6(v6) => {
+            let link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            if !allow_local && (v6.is_loopback() || link_local) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn sanitize_addr(addr: EndpointAddr, allow_local: bool) -> EndpointAddr {
+    let mut kept = BTreeSet::new();
+    let mut ip_count = 0usize;
+    for ta in addr.addrs {
+        match ta {
+            TransportAddr::Relay(url) if is_trusted_relay(&url) => {
+                kept.insert(TransportAddr::Relay(url));
+            }
+            TransportAddr::Ip(sock)
+                if sock.port() != 0 && is_safe_ip(sock.ip(), allow_local) && ip_count < MAX_TICKET_IPS =>
+            {
+                kept.insert(TransportAddr::Ip(sock));
+                ip_count += 1;
+            }
+            _ => {}
+        }
+    }
+    EndpointAddr::from_parts(addr.id, kept)
 }
 
 fn make_key(bytes: Option<[u8; 32]>) -> SecretKey {
@@ -323,10 +427,10 @@ fn parse_target(target: &str) -> Result<EndpointAddr> {
 }
 
 async fn accept_incoming(incoming: iroh::endpoint::Incoming) -> Result<Call> {
-    let conn = incoming
-        .accept()
-        .context("accepting connection")?
+    let connecting = incoming.accept().context("accepting connection")?;
+    let conn = tokio::time::timeout(PREAMBLE_TIMEOUT, connecting)
         .await
+        .map_err(|_| anyhow!("handshake timed out"))?
         .context("handshake failed")?;
     let remote = conn.remote_id();
     let fut = async {
@@ -355,7 +459,6 @@ async fn accept_incoming(incoming: iroh::endpoint::Incoming) -> Result<Call> {
 }
 
 /// State shared between a call's handle and its background tasks.
-#[derive(Default)]
 pub(crate) struct Shared {
     /// Reason given to `close()` (or a local protocol error), reported in `Closed`.
     pub(crate) local_reason: Mutex<Option<String>>,
@@ -369,10 +472,36 @@ pub(crate) struct Shared {
     pub(crate) video_tx_inflight_reset_keyframe: AtomicU64,
     pub(crate) video_rx_reset: AtomicU64,
     pub(crate) video_rx_dropped: AtomicU64,
+    /// Whether incoming unidirectional video streams are read (`false` rejects them immediately).
+    pub(crate) accept_video: AtomicBool,
+    /// Wakes async consumers waiting in [`Call::next_event`].
+    pub(crate) events_notify: Notify,
     /// Set once the connection has fully closed.
     pub(crate) closed: AtomicBool,
     /// Set as soon as `close()` was called.
     pub(crate) closing: AtomicBool,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            local_reason: Mutex::new(None),
+            video_dropped: AtomicU64::new(0),
+            audio_tx_dropped: AtomicU64::new(0),
+            audio_rx_dropped: AtomicU64::new(0),
+            video_tx_queued_dropped: AtomicU64::new(0),
+            video_tx_inflight_reset: AtomicU64::new(0),
+            video_tx_inflight_reset_late: AtomicU64::new(0),
+            video_tx_inflight_reset_backlog: AtomicU64::new(0),
+            video_tx_inflight_reset_keyframe: AtomicU64::new(0),
+            video_rx_reset: AtomicU64::new(0),
+            video_rx_dropped: AtomicU64::new(0),
+            accept_video: AtomicBool::new(true),
+            events_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+        }
+    }
 }
 
 struct CallInner {
@@ -410,7 +539,7 @@ impl Call {
         let shared = Arc::new(Shared::default());
         let _ = control_send.set_priority(tasks::CONTROL_PRIORITY);
 
-        let (events_tx, events_rx) = crossbeam_channel::unbounded();
+        let (events_tx, events_rx) = crossbeam_channel::bounded(EVENTS_CHANNEL_CAP);
         let (audio_tx, audio_rx) = crossbeam_channel::bounded(AUDIO_CHANNEL_CAP);
         let (share_audio_tx, share_audio_rx) = crossbeam_channel::bounded(AUDIO_CHANNEL_CAP);
         let (video_in_tx, video_rx) = crossbeam_channel::bounded(VIDEO_CHANNEL_CAP);
@@ -501,6 +630,28 @@ impl Call {
     /// Control messages and the final `Closed` event. Every clone returns the same receiver.
     pub fn events(&self) -> Receiver<NetEvent> {
         self.inner.events_rx.clone()
+    }
+
+    /// Wait asynchronously for the next [`NetEvent`], returning `None` once the
+    /// connection closes and all queued events have been drained.
+    pub async fn next_event(&self) -> Option<NetEvent> {
+        loop {
+            let notified = self.inner.shared.events_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.inner.events_rx.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => return None,
+                Err(crossbeam_channel::TryRecvError::Empty) => notified.await,
+            }
+        }
+    }
+
+    /// Allow or reject incoming unidirectional video streams on this connection.
+    /// Defaults to `true`. Set to `false` on unaccepted or unwatched peers so they
+    /// cannot allocate video buffers before being watched.
+    pub fn set_accept_video(&self, accept: bool) {
+        self.inner.shared.accept_video.store(accept, Ordering::Release);
     }
 
     /// Send one audio packet as a QUIC datagram. Never blocks; if the datagram
@@ -616,6 +767,71 @@ mod tests {
             codec: Default::default(),
             data: vec![id as u8; len],
         }
+    }
+
+    #[test]
+    fn target_id_reads_tickets_and_bare_ids() {
+        let id = make_key(Some([7; 32])).public();
+        let ticket = EndpointTicket::new(EndpointAddr::from(id)).to_string();
+        assert_eq!(target_id(&ticket).unwrap(), id.to_string());
+        assert_eq!(target_id(&format!(" {id}
+")).unwrap(), id.to_string());
+        assert!(target_id("not a ticket").is_err());
+    }
+
+    #[test]
+    fn sanitize_peer_ticket_filters_untrusted_relays_and_unsafe_ips() {
+        let id = make_key(Some([9; 32])).public();
+        let other = make_key(Some([10; 32])).public();
+        let evil_relay: RelayUrl = "https://evil.example.com/".parse().unwrap();
+        let trusted_relay = iroh::defaults::prod::default_relay_map()
+            .urls::<Vec<RelayUrl>>()
+            .into_iter()
+            .next()
+            .expect("default relay map has at least one relay");
+
+        let mut addrs = BTreeSet::new();
+        addrs.insert(TransportAddr::Relay(evil_relay));
+        addrs.insert(TransportAddr::Relay(trusted_relay.clone()));
+        addrs.insert(TransportAddr::Ip("127.0.0.1:4444".parse().unwrap()));
+        addrs.insert(TransportAddr::Ip("169.254.169.254:80".parse().unwrap()));
+        addrs.insert(TransportAddr::Ip("0.0.0.0:1234".parse().unwrap()));
+        addrs.insert(TransportAddr::Ip("192.168.1.5:0".parse().unwrap()));
+        addrs.insert(TransportAddr::Ip("224.0.0.1:5353".parse().unwrap()));
+        addrs.insert(TransportAddr::Ip("192.168.1.5:5000".parse().unwrap()));
+        let ticket = EndpointTicket::new(EndpointAddr::from_parts(id, addrs)).to_string();
+
+        // Wrong peer ID is rejected.
+        assert_eq!(sanitize_peer_ticket(&ticket, &other.to_string(), false), None);
+        // Bare ID is rejected (not a ticket).
+        assert_eq!(sanitize_peer_ticket(&id.to_string(), &id.to_string(), false), None);
+
+        // Production mode (`allow_local = false`): keeps trusted relay + valid LAN IP only.
+        let clean = sanitize_peer_ticket(&ticket, &id.to_string(), false).unwrap();
+        let parsed: EndpointAddr = EndpointTicket::from_str(&clean).unwrap().into();
+        assert_eq!(parsed.id, id);
+        assert!(parsed.addrs.contains(&TransportAddr::Relay(trusted_relay)));
+        assert!(parsed.addrs.contains(&TransportAddr::Ip("192.168.1.5:5000".parse().unwrap())));
+        assert_eq!(parsed.addrs.len(), 2);
+
+        // Local mode (`allow_local = true`): allows loopback too, still strips evil relay/port 0/multicast.
+        let local = sanitize_peer_ticket(&ticket, &id.to_string(), true).unwrap();
+        let parsed_local: EndpointAddr = EndpointTicket::from_str(&local).unwrap().into();
+        assert!(parsed_local.addrs.contains(&TransportAddr::Ip("127.0.0.1:4444".parse().unwrap())));
+        assert!(
+            !parsed_local
+                .addrs
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(u) if u.as_str().contains("evil")))
+        );
+
+        // Ticket with ONLY an untrusted relay yields None.
+        let only_evil = EndpointTicket::new(EndpointAddr::from_parts(
+            id,
+            [TransportAddr::Relay("https://attacker.invalid/".parse().unwrap())],
+        ))
+        .to_string();
+        assert_eq!(sanitize_peer_ticket(&only_evil, &id.to_string(), false), None);
     }
 
     /// A call that tries to send ~25 Mbps of video plus voice is held to the cap.

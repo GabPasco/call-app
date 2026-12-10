@@ -116,6 +116,7 @@ fn drive(
     let mut quitting = false;
     let mut printed_ringing = false;
     let mut printed_log_path = false;
+    let mut accepted_joins: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         let s = shared.snapshot();
@@ -174,12 +175,24 @@ fn drive(
                     println!("Ringing…");
                 }
             }
-            Phase::Incoming { peer_name, peer_id } => {
+            Phase::Incoming {
+                peer_name,
+                peer_id,
+                room_peers,
+            } => {
                 if phase_changed {
-                    println!(
-                        "Incoming call from {peer_name} ({}), accepting",
-                        short_id(peer_id)
-                    );
+                    if room_peers.is_empty() {
+                        println!(
+                            "Incoming call from {peer_name} ({}), accepting",
+                            short_id(peer_id)
+                        );
+                    } else {
+                        println!(
+                            "Incoming group call from {peer_name} ({}) with {}, accepting",
+                            short_id(peer_id),
+                            room_peers.join(", "),
+                        );
+                    }
                     call_started = true;
                     ctl.send(Command::Accept);
                 }
@@ -199,6 +212,22 @@ fn drive(
                     println!("Sharing {}", src.name);
                     ctl.send(Command::StartShare(src));
                 }
+                // In host mode, automatically let additional joiners into the active room.
+                if join_target.is_none()
+                    && let Some(c) = &s.call
+                {
+                    for j in &c.incoming_joins {
+                        if accepted_joins.insert(j.peer_id.clone()) {
+                            println!(
+                                "Incoming join from {} ({}), accepting",
+                                j.peer_name,
+                                short_id(&j.peer_id),
+                            );
+                            ctl.send(Command::AcceptJoin(j.peer_id.clone()));
+                        }
+                    }
+                    accepted_joins.retain(|id| c.incoming_joins.iter().any(|j| &j.peer_id == id));
+                }
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     last_stats = Instant::now();
                     if let Some(c) = &s.call {
@@ -208,8 +237,14 @@ fn drive(
                             PathKind::Relay => "relayed",
                             PathKind::Unknown => "?",
                         };
+                        let peers_tag = if c.is_group() {
+                            format!(" | {} peers", c.peers.len())
+                        } else {
+                            String::new()
+                        };
+                        let any_peer_muted = c.peers.iter().any(|p| p.is_connected() && p.muted);
                         println!(
-                            "{} | {path} | rtt {} ms | ping {} | loss {:.1}% | jitter buf {} ms | lost {} late {} | mic {} {}| spk {}{}",
+                            "{}{peers_tag} | {path} | rtt {} ms | ping {} | loss {:.1}% | jitter buf {} ms | lost {} late {} | mic {} {}| spk {}{}",
                             format_duration(c.started.elapsed()),
                             st.rtt_ms,
                             st.ping_ms
@@ -222,23 +257,26 @@ fn drive(
                             meter(c.input_level),
                             if c.muted { "(muted) " } else { "" },
                             meter(c.output_level),
-                            if c.peer_muted { " | peer muted" } else { "" },
+                            if any_peer_muted { " | peer muted" } else { "" },
                         );
                         if c.sharing.is_some() {
                             println!(
-                                "    video out: {} fps, {} kbps (target {} kbps / {} fps), dropped {}{}",
+                                "    video out: {} fps, {} kbps (target {} kbps / {} fps), dropped {}, {} watching{}",
                                 st.video_send_fps,
                                 st.video_send_kbps,
                                 st.video_target_kbps,
                                 st.video_target_fps,
                                 st.frames_dropped,
+                                c.share_watchers,
                                 if c.sharing_audio { ", with sound" } else { "" },
                             );
                         }
-                        if let Some((w, h)) = c.remote_share {
+                        if let Some(watched) = c.watched()
+                            && let Some((w, h)) = watched.remote_share
+                        {
                             println!(
-                                "    video in: {w}x{h}, {} fps, {} kbps",
-                                st.video_recv_fps, st.video_recv_kbps
+                                "    video in ({}): {w}x{h}, {} fps, {} kbps",
+                                watched.name, st.video_recv_fps, st.video_recv_kbps
                             );
                         }
                     }

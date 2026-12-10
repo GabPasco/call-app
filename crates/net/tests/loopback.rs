@@ -1,4 +1,4 @@
-//! Two offline nodes in one process, connected over loopback.
+//! Offline nodes in one process, connected over loopback.
 
 use std::time::Duration;
 
@@ -95,8 +95,8 @@ fn frame(id: u32, keyframe: bool, len: usize) -> EncodedFrame {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn control_roundtrip_both_ways() {
     let (_g, _h, a, b) = pair().await;
-    let hello_a = Control::Hello { version: call_proto::PROTOCOL_VERSION, display_name: "alice".into() };
-    let hello_b = Control::Hello { version: call_proto::PROTOCOL_VERSION, display_name: "bob".into() };
+    let hello_a = Control::hello(call_proto::PROTOCOL_VERSION, "alice".into());
+    let hello_b = Control::hello(call_proto::PROTOCOL_VERSION, "bob".into());
     a.send_control(hello_a.clone()).unwrap();
     assert_eq!(control(&b).await, hello_a);
     b.send_control(hello_b.clone()).unwrap();
@@ -327,4 +327,145 @@ async fn rejects_connection_without_preamble() {
     let incoming = tokio::time::timeout(WAIT, accept).await.unwrap().unwrap().unwrap().unwrap();
     call.send_control(Control::Ping(3)).unwrap();
     assert_eq!(control(&incoming).await, Control::Ping(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_connection_does_not_block_others() {
+    init_tracing();
+    let host = Node::bind_local(None).await.unwrap();
+    let stalled = Node::bind_local(None).await.unwrap();
+    let guest = Node::bind_local(None).await.unwrap();
+    let ticket = host.ticket().await.unwrap();
+    let accept = tokio::spawn({
+        let host = host.clone();
+        async move { host.accept().await }
+    });
+    // Connects but never opens the control stream.
+    let addr: iroh_tickets::endpoint::EndpointTicket = ticket.parse().unwrap();
+    let _conn = stalled.endpoint().connect(addr, call_proto::ALPN).await.unwrap();
+    let start = std::time::Instant::now();
+    let _call = guest.dial(&ticket).await.unwrap();
+    let incoming = tokio::time::timeout(WAIT, accept).await.unwrap().unwrap().unwrap().unwrap();
+    assert_eq!(incoming.remote_id(), guest.id());
+    assert!(start.elapsed() < call_net::PREAMBLE_TIMEOUT / 2, "took {:?}", start.elapsed());
+}
+
+/// Three people in one call: every pair has its own connection, all of them busy with
+/// control messages, voice and video at once, and nothing crosses over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_mesh_of_three() {
+    const PACKETS: u16 = 50;
+    const FRAMES: u32 = 10;
+    init_tracing();
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes.push(Node::bind_local(None).await.unwrap());
+    }
+    // `links[i]` holds node i's calls, by the index of the node at the other end.
+    let mut links: Vec<Vec<(usize, Call)>> = vec![Vec::new(); 3];
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        let ticket = nodes[b].ticket().await.unwrap();
+        let accept = tokio::spawn({
+            let node = nodes[b].clone();
+            async move { node.accept().await }
+        });
+        let dialed = tokio::time::timeout(WAIT, nodes[a].dial(&ticket)).await.unwrap().unwrap();
+        let accepted = tokio::time::timeout(WAIT, accept).await.unwrap().unwrap().unwrap().unwrap();
+        assert_eq!(dialed.remote_id(), nodes[b].id());
+        assert_eq!(accepted.remote_id(), nodes[a].id());
+        links[a].push((b, dialed));
+        links[b].push((a, accepted));
+    }
+
+    // What node `from` sends is recognizable by its content.
+    let voice = |from: usize, seq: u16| AudioPacket {
+        seq,
+        timestamp: u32::from(seq) * 960,
+        data: vec![from as u8 + 1; 80],
+    };
+    let video = |from: usize, id: u32| frame(from as u32 * 1000 + id, id == 0, 20_000);
+
+    let senders: Vec<_> = links
+        .iter()
+        .enumerate()
+        .map(|(me, calls)| {
+            let calls: Vec<Call> = calls.iter().map(|(_, c)| c.clone()).collect();
+            tokio::spawn(async move {
+                for call in &calls {
+                    call.send_control(Control::hello(call_proto::PROTOCOL_VERSION, format!("node {me}"))).unwrap();
+                }
+                for seq in 0..PACKETS {
+                    for call in &calls {
+                        call.send_audio(&voice(me, seq));
+                        if seq % 5 == 0 {
+                            call.send_video(video(me, u32::from(seq) / 5));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                for call in &calls {
+                    call.send_control(Control::Ping(me as u64)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for s in senders {
+        s.await.unwrap();
+    }
+
+    for (me, calls) in links.iter().enumerate() {
+        for (peer, call) in calls {
+            let hello = Control::hello(call_proto::PROTOCOL_VERSION, format!("node {peer}"));
+            assert_eq!(control(call).await, hello, "node {me}");
+            assert_eq!(control(call).await, Control::Ping(*peer as u64), "node {me}");
+            // Voice is unreliable, but loopback loses next to nothing.
+            let got = drain(&call.audio_rx(), Duration::from_millis(100)).await;
+            assert!(got.len() >= usize::from(PACKETS) / 2, "node {me} got {} from {peer}", got.len());
+            assert!(got.iter().all(|p| *p == voice(*peer, p.seq)), "node {me} heard someone else");
+            let got = drain(&call.video_rx(), Duration::from_millis(100)).await;
+            assert!(got.len() >= FRAMES as usize / 2, "node {me} got {} frames from {peer}", got.len());
+            assert!(got.iter().all(|f| *f == video(*peer, f.frame_id % 1000)), "node {me}");
+        }
+    }
+
+    // One person leaving ends only their own connections.
+    for (_, call) in &links[2] {
+        call.close("left");
+    }
+    for calls in &links[..2] {
+        let (_, gone) = calls.iter().find(|(p, _)| *p == 2).unwrap();
+        assert_eq!(closed(gone).await, "left");
+    }
+    let (_, a) = links[0].iter().find(|(p, _)| *p == 1).unwrap();
+    let (_, b) = links[1].iter().find(|(p, _)| *p == 0).unwrap();
+    a.send_control(Control::Ping(99)).unwrap();
+    assert_eq!(control(b).await, Control::Ping(99));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn video_rejected_while_accept_video_false_and_next_event_works() {
+    init_tracing();
+    let (_na, _nb, a, b) = pair().await;
+    // Block video before any stream arrives (pre-auth / unwatched peer).
+    b.set_accept_video(false);
+    a.send_video(frame(0, true, 20_000));
+    a.send_video(frame(1, false, 20_000));
+    let blocked = drain(&b.video_rx(), Duration::from_millis(200)).await;
+    assert!(blocked.is_empty(), "expected no frames while accept_video=false, got {}", blocked.len());
+
+    // Once enabled, subsequent video frames flow normally.
+    b.set_accept_video(true);
+    a.send_video(frame(2, true, 20_000));
+    let got = drain(&b.video_rx(), Duration::from_millis(500)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].frame_id, 2);
+
+    // Async `next_event` delivers control messages and the terminal `Closed` event.
+    a.send_control(Control::Ping(123)).unwrap();
+    let ev = tokio::time::timeout(WAIT, b.next_event()).await.unwrap().unwrap();
+    assert_eq!(ev, NetEvent::Control(Control::Ping(123)));
+    a.close("bye");
+    let end = tokio::time::timeout(WAIT, b.next_event()).await.unwrap().unwrap();
+    assert!(matches!(end, NetEvent::Closed { reason } if reason == "bye"));
+    assert_eq!(tokio::time::timeout(WAIT, b.next_event()).await.unwrap(), None);
 }

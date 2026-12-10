@@ -17,14 +17,14 @@ use call_video::SourceKind;
 use crate::call::CallInfo;
 
 /// Whether our window should be hidden from screen capture: the setting is on and
-/// we share a monitor (window shares never include us) while the peer's screen is
+/// we share a monitor (window shares never include us) while a remote screen is
 /// on display.
 pub fn wanted(enabled: bool, in_call: bool, info: Option<&CallInfo>) -> bool {
     enabled
         && in_call
         && info.is_some_and(|c| {
             c.sharing.is_some()
-                && c.remote_share.is_some()
+                && c.watched().is_some()
                 && c.sharing_source
                     .as_ref()
                     .is_some_and(|s| s.kind == SourceKind::Monitor)
@@ -108,7 +108,8 @@ mod tests {
             });
         }
         if remote {
-            c.remote_share = Some((1920, 1080));
+            c.peers[0].remote_share = Some((1920, 1080));
+            c.watched_share = Some("peer".into());
         }
         c
     }
@@ -117,6 +118,10 @@ mod tests {
     fn hidden_only_while_a_monitor_share_would_mirror_their_screen() {
         // Both share, ours a monitor: the call window would loop back to them.
         assert!(wanted(true, true, Some(&info(Some(SourceKind::Monitor), true))));
+        // Peer shares, but we are not watching them: nothing to mirror.
+        let mut unwatched = info(Some(SourceKind::Monitor), true);
+        unwatched.watched_share = None;
+        assert!(!wanted(true, true, Some(&unwatched)));
         // A window share never includes us; one-way shares have nothing to mirror.
         assert!(!wanted(true, true, Some(&info(Some(SourceKind::Window), true))));
         assert!(!wanted(true, true, Some(&info(Some(SourceKind::Monitor), false))));

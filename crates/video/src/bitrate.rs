@@ -37,6 +37,44 @@ const TO_30_UP: u32 = 550;
 const TO_10_DOWN: u32 = 330;
 const TO_15_UP: u32 = 380;
 
+/// Per-link smoothed RTT baseline and queue-buildup detector.
+///
+/// Tracks an asymmetric EWMA (`alpha = 0.5` on drops, `0.05` on rises) so a queue
+/// building up keeps reading as rising while a real path change is absorbed over ~20 s.
+/// Kept separate so a group sharer can track one baseline per watching peer rather than
+/// collapsing heterogeneous RTTs into a single max.
+#[derive(Debug, Clone, Default)]
+pub struct RttTracker {
+    baseline: Option<f64>,
+}
+
+impl RttTracker {
+    /// Fold a 1 Hz RTT sample into the baseline; returns `true` if the RTT spiked
+    /// enough above baseline to indicate queueing congestion.
+    pub fn observe(&mut self, rtt_ms: u32) -> bool {
+        if rtt_ms == 0 {
+            return false;
+        }
+        let rtt = f64::from(rtt_ms);
+        match self.baseline {
+            None => {
+                self.baseline = Some(rtt);
+                false
+            }
+            Some(base) => {
+                let rising = rtt > base * RTT_RISE && rtt - base > RTT_MIN_RISE_MS;
+                let alpha = if rtt < base { 0.5 } else { 0.05 };
+                self.baseline = Some(base + alpha * (rtt - base));
+                rising
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.baseline = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Controller {
     bitrate_kbps: u32,
@@ -49,8 +87,8 @@ pub(crate) struct Controller {
     level: usize,
     ladder: [u32; 4],
     clean_samples: u32,
-    /// Smoothed "uncongested" RTT in ms; `None` until the first valid sample.
-    rtt_baseline: Option<f64>,
+    /// Smoothed "uncongested" RTT in ms; used by single-link `update`.
+    rtt: RttTracker,
 }
 
 impl Controller {
@@ -72,7 +110,7 @@ impl Controller {
             level: 0,
             ladder: [full, full.min(30), full.min(15), full.min(10)],
             clean_samples: 0,
-            rtt_baseline: None,
+            rtt: RttTracker::default(),
         };
         c.level = c.next_level();
         c
@@ -87,9 +125,16 @@ impl Controller {
     }
 
     pub(crate) fn update(&mut self, s: LinkSample) -> Option<(u32, u32)> {
+        let rtt_rising = self.rtt.observe(s.rtt_ms);
+        self.update_with_rtt(s, rtt_rising)
+    }
+
+    /// Like `update`, but uses an externally evaluated `rtt_rising` signal (for group
+    /// shares that track an [`RttTracker`] per watching peer).
+    pub(crate) fn update_with_rtt(&mut self, s: LinkSample, rtt_rising: bool) -> Option<(u32, u32)> {
         let before = (self.bitrate_kbps, self.fps());
 
-        if self.is_congested(&s) {
+        if self.is_congested(&s, rtt_rising) {
             self.clean_samples = 0;
             self.fast_ramp = false;
             self.cautious_increases = 0;
@@ -123,25 +168,9 @@ impl Controller {
         (after != before).then_some(after)
     }
 
-    /// Checks the sample for congestion and folds its RTT into the baseline.
-    fn is_congested(&mut self, s: &LinkSample) -> bool {
+    /// Checks the sample for congestion given whether any watching peer's RTT is rising.
+    fn is_congested(&self, s: &LinkSample, rtt_rising: bool) -> bool {
         let loss = s.sent_delta > 0 && (s.lost_delta as f64 / s.sent_delta as f64) > LOSS_THRESHOLD;
-
-        let mut rtt_rising = false;
-        if s.rtt_ms > 0 {
-            let rtt = s.rtt_ms as f64;
-            match self.rtt_baseline {
-                None => self.rtt_baseline = Some(rtt),
-                Some(base) => {
-                    rtt_rising = rtt > base * RTT_RISE && rtt - base > RTT_MIN_RISE_MS;
-                    // Follow drops quickly and rises slowly, so a queue building up
-                    // keeps reading as "rising" while a real path change is absorbed
-                    // over ~20 s.
-                    let alpha = if rtt < base { 0.5 } else { 0.05 };
-                    self.rtt_baseline = Some(base + alpha * (rtt - base));
-                }
-            }
-        }
 
         // More than ~10% of frames dropped in a second (at least > 2 frames) means the
         // link can't keep up at this bitrate.
@@ -246,6 +275,33 @@ mod tests {
         assert_eq!(c.update(clean()), None); // baseline 40 ms
         assert_eq!(c.update(LinkSample { rtt_ms: 55, ..clean() }), None); // +37%: fine
         assert_eq!(c.update(LinkSample { rtt_ms: 120, ..clean() }), Some((800, 30)));
+    }
+
+    #[test]
+    fn per_peer_rtt_trackers_handle_heterogeneous_viewers() {
+        let mut c = Controller::new(ShareSettings { bitrate_kbps: 1300, fps: 60, ..Default::default() });
+        let mut peer_a = RttTracker::default();
+        let mut peer_b = RttTracker::default();
+
+        // Peer A is on LAN (20 ms) watching cleanly.
+        for _ in 0..3 {
+            let rising = peer_a.observe(20);
+            assert!(!rising);
+            assert_eq!(c.update_with_rtt(clean(), rising), None);
+        }
+        // Peer B joins from another region (120 ms, healthy): must NOT trigger congestion.
+        for _ in 0..5 {
+            let rising = peer_a.observe(20) | peer_b.observe(120);
+            assert!(!rising);
+            assert_eq!(c.update_with_rtt(clean(), rising), None);
+        }
+        assert_eq!((c.bitrate_kbps(), c.fps()), (1300, 60));
+
+        // Now Peer A builds a queue (20 ms -> 90 ms) while Peer B stays healthy at 120 ms:
+        // per-peer tracking detects Peer A's spike instead of being masked by Peer B.
+        let rising = peer_a.observe(90) | peer_b.observe(120);
+        assert!(rising);
+        assert_eq!(c.update_with_rtt(clean(), rising), Some((1040, 60)));
     }
 
     #[test]

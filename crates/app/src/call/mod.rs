@@ -3,11 +3,11 @@
 //!
 //! Threads:
 //! * The controller itself is one async task on the tokio runtime ([`controller`]).
-//! * Each call's [`call_net::NetEvent`]s are pumped from their crossbeam channel into the
-//!   controller by a small forwarding thread.
+//! * Each call's [`call_net::NetEvent`]s are forwarded asynchronously via a lightweight
+//!   tokio task (`Call::next_event`), using zero OS threads per peer.
 //! * Media (audio engine, screen sharer, video receiver, bitrate control) runs on one
-//!   dedicated thread per connected call ([`media`]), which also drains the
-//!   incoming audio/video channels.
+//!   audio and one video thread per call ([`media`]), however many people are in it;
+//!   they also drain everyone's incoming audio/video channels.
 //! * The UI only sends [`Command`]s and reads [`UiState`] / the latest video frame.
 
 mod controller;
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use call_net::PathKind;
+use call_proto::MAX_ROOM_SIZE;
 use call_video::{CaptureSource, DecodedFrame, VideoCodec};
 use tokio::sync::mpsc;
 
@@ -50,9 +51,11 @@ pub enum Phase {
     Incoming {
         peer_name: String,
         peer_id: String,
+        /// Names of the others already in the call we are invited to. Empty for a 1:1 call.
+        room_peers: Vec<String>,
     },
     InCall,
-    /// The connection dropped; trying to restore it until `deadline`.
+    /// Every connection dropped; trying to restore them until `deadline`.
     Reconnecting {
         deadline: Instant,
     },
@@ -109,15 +112,107 @@ pub struct CallStats {
     pub packets_late: u64,
 }
 
+/// How far along the connection to someone in the call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerStatus {
+    /// We invited them; their device isn't reached yet.
+    Inviting,
+    /// We invited them; it rings at their end.
+    Ringing,
+    /// Someone else let them in (or us): connecting directly.
+    Connecting,
+    Connected,
+    /// The connection dropped; trying to restore it until `deadline`.
+    Reconnecting { deadline: Instant },
+}
+
+/// Link numbers for one person, refreshed about once per second.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeerStats {
+    pub path: PathKind,
+    pub rtt_ms: u32,
+    /// Our own Ping/Pong round trip.
+    pub ping_ms: Option<u32>,
+    /// Packet loss over the last second, percent.
+    pub loss_pct: f32,
+    pub sent_kbps: u32,
+    pub recv_kbps: u32,
+}
+
+/// Someone else in the call.
+#[derive(Debug, Clone)]
+pub struct PeerInfo {
+    pub id: String,
+    pub name: String,
+    pub status: PeerStatus,
+    pub muted: bool,
+    /// How loud they are right now (0–1), before `volume`.
+    pub audio_level: f32,
+    /// Playback volume for this person (0–2).
+    pub volume: f32,
+    /// They share their screen at this resolution.
+    pub remote_share: Option<(u32, u32)>,
+    /// Target frame rate announced for their share.
+    pub remote_share_fps: u32,
+    /// Whether they announced audio along with their share.
+    pub remote_share_audio: bool,
+    /// Codecs they can decode (H.264 until announced).
+    pub decoders: Vec<VideoCodec>,
+    pub stats: PeerStats,
+}
+
+impl PeerInfo {
+    pub fn new(id: String, name: String, status: PeerStatus) -> Self {
+        Self {
+            id,
+            name,
+            status,
+            muted: false,
+            audio_level: 0.0,
+            volume: 1.0,
+            remote_share: None,
+            remote_share_fps: 0,
+            remote_share_audio: false,
+            decoders: vec![VideoCodec::H264],
+            stats: PeerStats::default(),
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.status == PeerStatus::Connected
+    }
+
+    /// Forget what belonged to a connection that dropped.
+    fn disconnected(&mut self) {
+        self.muted = false;
+        self.audio_level = 0.0;
+        self.remote_share = None;
+        self.remote_share_fps = 0;
+        self.remote_share_audio = false;
+        self.stats = PeerStats::default();
+    }
+}
+
+/// Someone calling us while we are in a call, waiting to be let in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingJoinInfo {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub since: Instant,
+}
+
 /// Everything the UI shows about the current call.
 #[derive(Debug, Clone)]
 pub struct CallInfo {
-    pub peer_name: String,
-    pub peer_id: String,
+    /// Everyone else, in the order they came in. One entry in a 1:1 call.
+    pub peers: Vec<PeerInfo>,
+    /// Whose screen share we watch (a peer id).
+    pub watched_share: Option<String>,
+    /// People asking to join.
+    pub incoming_joins: Vec<IncomingJoinInfo>,
     pub started: Instant,
     pub muted: bool,
     pub deafened: bool,
-    pub peer_muted: bool,
     /// Name of the source we share, if sharing.
     pub sharing: Option<String>,
     /// The capture source currently shared (used to pre-select when switching).
@@ -128,50 +223,113 @@ pub struct CallInfo {
     pub sharing_fps: u32,
     /// Our share includes the sound of what is shared.
     pub sharing_audio: bool,
+    /// How many people watch our share.
+    pub share_watchers: usize,
     /// A share is being started (picker closed, capture not running yet).
     pub share_starting: bool,
-    /// The peer shares its screen at this resolution.
-    pub remote_share: Option<(u32, u32)>,
-    /// Target frame rate announced by the peer for its share.
-    pub remote_share_fps: u32,
-    /// Whether the peer announced audio along with its share.
-    pub remote_share_audio: bool,
-    /// Codecs the peer can decode (once announced).
-    pub peer_decoders: Vec<VideoCodec>,
     pub input_level: f32,
     pub output_level: f32,
     /// Set when the audio pipeline failed; the call continues without it.
     pub audio_error: Option<String>,
     /// Path to this call's JSONL diagnostic log, if call logging is enabled.
     pub log_path: Option<PathBuf>,
+    /// The call as a whole: totals for bandwidth, the worst link for the rest.
     pub stats: CallStats,
 }
 
 impl CallInfo {
+    /// A call with one person, just connected.
     pub fn new(peer_name: String, peer_id: String, muted: bool) -> Self {
         Self {
-            peer_name,
-            peer_id,
+            peers: vec![PeerInfo::new(peer_id, peer_name, PeerStatus::Connected)],
+            watched_share: None,
+            incoming_joins: Vec::new(),
             started: Instant::now(),
             muted,
             deafened: false,
-            peer_muted: false,
             sharing: None,
             sharing_source: None,
             sharing_resolution: None,
             sharing_fps: 0,
             sharing_audio: false,
+            share_watchers: 0,
             share_starting: false,
-            remote_share: None,
-            remote_share_fps: 0,
-            remote_share_audio: false,
-            peer_decoders: vec![VideoCodec::H264],
             input_level: 0.0,
             output_level: 0.0,
             audio_error: None,
             log_path: None,
             stats: CallStats::default(),
         }
+    }
+
+    pub fn peer(&self, id: &str) -> Option<&PeerInfo> {
+        self.peers.iter().find(|p| p.id == id)
+    }
+
+    pub fn peer_mut(&mut self, id: &str) -> Option<&mut PeerInfo> {
+        self.peers.iter_mut().find(|p| p.id == id)
+    }
+
+    /// More than one other person, counting those still being invited.
+    pub fn is_group(&self) -> bool {
+        self.peers.len() > 1
+    }
+
+    /// People in the call, ourselves included.
+    pub fn size(&self) -> usize {
+        self.peers.len() + 1
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.size() >= MAX_ROOM_SIZE
+    }
+
+    /// Who the call is with: "Bob", or "Bob, Carol +2" in a group.
+    pub fn title(&self) -> String {
+        let names: Vec<&str> = self.peers.iter().map(|p| p.name.as_str()).collect();
+        logic::join_names(&names, 2)
+    }
+
+    /// People sharing their screen.
+    pub fn sharers(&self) -> impl Iterator<Item = &PeerInfo> {
+        self.peers.iter().filter(|p| p.remote_share.is_some())
+    }
+
+    /// The person whose share we watch, while they share.
+    pub fn watched(&self) -> Option<&PeerInfo> {
+        self.peer(self.watched_share.as_deref()?)
+            .filter(|p| p.remote_share.is_some())
+    }
+
+    /// Resolution of the share we watch.
+    pub fn watched_size(&self) -> Option<(u32, u32)> {
+        self.watched()?.remote_share
+    }
+
+    /// Codecs everyone connected can decode: what our share may use.
+    pub fn common_decoders(&self) -> Vec<VideoCodec> {
+        VideoCodec::PREFERENCE
+            .into_iter()
+            .filter(|c| {
+                *c == VideoCodec::H264
+                    || self
+                        .peers
+                        .iter()
+                        .filter(|p| p.is_connected())
+                        .all(|p| p.decoders.contains(c))
+            })
+            .collect()
+    }
+
+    /// Our share is over (or never started).
+    fn clear_sharing(&mut self) {
+        self.share_starting = false;
+        self.sharing = None;
+        self.sharing_source = None;
+        self.sharing_resolution = None;
+        self.sharing_fps = 0;
+        self.sharing_audio = false;
+        self.share_watchers = 0;
     }
 }
 
@@ -215,14 +373,30 @@ pub enum Command {
     Cancel,
     Accept,
     Decline,
+    /// Leave the call. The others stay in it.
     HangUp,
+    /// Invite someone into the current call, by ticket or public id.
+    InvitePeer {
+        target: String,
+        label: String,
+    },
+    /// Let someone who called us during the call in, by peer id.
+    AcceptJoin(String),
+    DeclineJoin(String),
+    /// Watch this person's screen share, or none.
+    WatchShare(Option<String>),
+    /// Playback volume for one person (0–2).
+    SetPeerVolume {
+        peer_id: String,
+        volume: f32,
+    },
     SetMuted(bool),
     SetDeafened(bool),
     StartShare(CaptureSource),
     StopShare,
     /// Re-read screen-sharing settings from config and apply them live if currently sharing.
     ApplyShareSettings,
-    /// Ask the peer's active share for a fresh keyframe.
+    /// Ask the share we watch for a fresh keyframe.
     RequestKeyframe,
     /// Re-read audio settings (denoise, volumes) from the config and apply them live.
     ApplyAudioSettings,
@@ -235,20 +409,44 @@ pub enum Command {
 }
 
 /// The most recent decoded remote frame. The UI takes it, so each frame is uploaded once.
+///
+/// Tagged with a monotonic `generation` bumped whenever the watched remote sharer changes,
+/// so stale frames decoded from a previous sharer during the async switch window are
+/// dropped rather than shown under the new sharer's name.
 #[derive(Clone, Default)]
-pub struct FrameSlot(Arc<Mutex<Option<DecodedFrame>>>);
+pub struct FrameSlot(Arc<Mutex<FrameSlotInner>>);
+
+#[derive(Default)]
+struct FrameSlotInner {
+    generation: u64,
+    frame: Option<DecodedFrame>,
+}
 
 impl FrameSlot {
-    pub fn put(&self, frame: DecodedFrame) {
-        *lock(&self.0) = Some(frame);
+    /// Store `frame` only if `generation` matches the slot's current watched-sharer generation.
+    pub fn put_for(&self, generation: u64, frame: DecodedFrame) -> bool {
+        let mut inner = lock(&self.0);
+        if inner.generation != generation {
+            return false;
+        }
+        inner.frame = Some(frame);
+        true
+    }
+
+    /// Bump the watched-sharer generation and clear any buffered frame. Returns the new generation.
+    pub fn advance_generation(&self) -> u64 {
+        let mut inner = lock(&self.0);
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.frame = None;
+        inner.generation
     }
 
     pub fn take(&self) -> Option<DecodedFrame> {
-        lock(&self.0).take()
+        lock(&self.0).frame.take()
     }
 
     pub fn clear(&self) {
-        *lock(&self.0) = None;
+        lock(&self.0).frame = None;
     }
 }
 
@@ -292,7 +490,8 @@ impl Shared {
         self
     }
 
-    /// The connection is being resumed: its shares restart without share cues.
+    /// A connection dropped or is being resumed: its shares stop and restart without
+    /// share cues.
     pub fn quiet_share_sounds(&self) {
         if let Some(s) = &self.sounds {
             s.quiet_shares();

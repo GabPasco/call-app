@@ -826,6 +826,28 @@ fn pipeline_ids_keyframes_scaling() {
     assert_eq!(stats.captured_frames, 6);
 }
 
+/// A viewer who joins right after a keyframe went out never got it: unlike a plain
+/// request, a forced one is served at once.
+#[test]
+fn forced_keyframe_is_served_while_the_last_one_is_in_flight() {
+    let (mut p, rx) = start_pipeline(30);
+    p.sink().push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().keyframe);
+    p.force_keyframe();
+    // Refinement repeats already under way may come first, but only a few.
+    let wait = KEYFRAME_REQUEST_SLACK / 2;
+    let start = std::time::Instant::now();
+    while !rx.recv_timeout(Duration::from_secs(5)).unwrap().keyframe {
+        assert!(start.elapsed() < wait * 8, "no keyframe after {:?}", start.elapsed());
+    }
+    // Served once: what follows are deltas again.
+    for _ in 0..5 {
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().keyframe);
+    }
+    p.stop();
+    assert_eq!(p.stats().keyframes, 2);
+}
+
 #[test]
 fn pipeline_repeats_static_frame_and_paces_fps() {
     let (mut p, rx) = start_pipeline(10);
@@ -892,4 +914,28 @@ fn pipeline_stop_from_callback_does_not_hang() {
     *slot.lock().unwrap() = Some(p);
     sink.push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn paused_pipeline_skips_encoding_and_resumes_immediately() {
+    let (tx, rx) = mpsc::channel();
+    let mut p = Pipeline::start(W, H, 30, 1000, Box::new(move |f| { let _ = tx.send(f); })).unwrap();
+    p.set_paused(true);
+    let sink = p.sink();
+    sink.push_bgra(&gradient(W, H, 0), W, H, W as usize * 4);
+    sink.push_bgra(&gradient(W, H, 1), W, H, W as usize * 4);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "paused pipeline must not encode frames"
+    );
+    assert_eq!(p.stats().encoded_frames, 0);
+
+    // Unpause + force keyframe: encodes the latest captured picture immediately with no backlog.
+    let t = Instant::now();
+    p.set_paused(false);
+    p.force_keyframe();
+    let kf = rx.recv_timeout(Duration::from_secs(2)).expect("resumed keyframe");
+    assert!(kf.keyframe);
+    assert!(t.elapsed() < Duration::from_millis(400), "resume delayed: {:?}", t.elapsed());
+    p.stop();
 }

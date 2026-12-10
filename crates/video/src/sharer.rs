@@ -69,7 +69,12 @@ pub(crate) struct Shared<F> {
     slot: Mutex<Slot<F>>,
     wake: Condvar,
     stop: AtomicBool,
+    /// When true (e.g. 0 active viewers), the encoder worker sleeps and resets pacing
+    /// while capture keeps updating the latest frame slot.
+    paused: AtomicBool,
     keyframe_requested: AtomicBool,
+    /// Like `keyframe_requested`, but served even while the last keyframe is in flight.
+    keyframe_forced: AtomicBool,
     bitrate_kbps: AtomicU32,
     fps: AtomicU32,
     max_fps: u32,
@@ -85,6 +90,10 @@ impl<F> Shared<F> {
 
     pub(crate) fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     /// Wake the worker (e.g. the encoder became ready for input).
@@ -271,7 +280,9 @@ impl<F: Captured> Pipeline<F> {
             slot: Mutex::new(Slot { latest: None, spare: Vec::new() }),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             keyframe_requested: AtomicBool::new(false),
+            keyframe_forced: AtomicBool::new(false),
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps.max(1)),
             fps: AtomicU32::new(cfg.fps.clamp(1, max_fps)),
             max_fps,
@@ -301,6 +312,21 @@ impl<F> Pipeline<F> {
     pub(crate) fn request_keyframe(&self) {
         self.shared.keyframe_requested.store(true, Ordering::Release);
         self.shared.notify();
+    }
+
+    pub(crate) fn force_keyframe(&self) {
+        self.shared.keyframe_forced.store(true, Ordering::Release);
+        self.shared.notify();
+    }
+
+    /// Pause or resume encoding without tearing down capture. While paused, the
+    /// worker resets its pacing backlog and waits for resume; the latest captured
+    /// frame stays ready in the slot.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let prev = self.shared.paused.swap(paused, Ordering::AcqRel);
+        if prev != paused {
+            self.shared.notify();
+        }
     }
 
     pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
@@ -427,6 +453,15 @@ impl Pacing {
         }
     }
 
+    /// Clear pacing backlog and grid after a pause (no bytes are in flight).
+    pub(crate) fn reset(&mut self) {
+        self.next_due = None;
+        self.refine_left = 0;
+        self.backlog_bytes = 0.0;
+        self.backlog_at = None;
+        self.keyframe_through = None;
+    }
+
     fn backlog_at(&self, now: Instant, kbps: u32) -> f64 {
         let elapsed = self.backlog_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         (self.backlog_bytes - elapsed * bytes_per_sec(kbps)).max(0.0)
@@ -530,11 +565,13 @@ impl<B: Backend> Worker<B> {
     }
 
     fn run(&mut self) {
-        while let Some((job, keyframe)) = self.next_job() {
+        while let Some((job, keyframe, forced)) = self.next_job() {
             let new_picture = matches!(job, Job::New(_));
             if let Job::New(frame) = job {
                 if !self.backend.load(frame, &self.shared) {
-                    if keyframe {
+                    if forced {
+                        self.shared.keyframe_forced.store(true, Ordering::Release);
+                    } else if keyframe {
                         self.shared.keyframe_requested.store(true, Ordering::Release);
                     }
                     continue;
@@ -548,8 +585,9 @@ impl<B: Backend> Worker<B> {
     /// Block until there is something to encode and the backend can take it: a new
     /// frame once the fps pacing allows it, a repeat of the last picture (static
     /// screen or keyframe request), or `None` on stop. Also returns whether a
-    /// validated keyframe request was consumed for this encode.
-    fn next_job(&mut self) -> Option<(Job<B::Frame>, bool)> {
+    /// validated keyframe request was consumed for this encode, and whether it was
+    /// forced (bypasses `KEYFRAME_REQUEST_SLACK` on retry).
+    fn next_job(&mut self) -> Option<(Job<B::Frame>, bool, bool)> {
         let shared = self.shared.clone();
         let mut slot = shared.lock();
         loop {
@@ -560,6 +598,13 @@ impl<B: Backend> Worker<B> {
                 tracing::warn!("video encoder stopped working; ending the share");
                 shared.capture_ended.store(true, Ordering::Release);
                 return None;
+            }
+            if shared.paused() {
+                let kbps = shared.bitrate_kbps.load(Ordering::Acquire);
+                self.fold_output(Instant::now(), kbps);
+                self.pacing.reset();
+                slot = shared.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             let now = Instant::now();
             let fps = shared.fps.load(Ordering::Acquire).max(1);
@@ -572,6 +617,7 @@ impl<B: Backend> Worker<B> {
                 shared.keyframe_requested.store(false, Ordering::Release);
                 keyframe = false;
             }
+            keyframe |= shared.keyframe_forced.load(Ordering::Acquire);
             let Some(wait_until) =
                 self.pacing.due(now, fps, kbps, slot.latest.is_some(), self.have_picture, keyframe)
             else {
@@ -581,9 +627,14 @@ impl<B: Backend> Worker<B> {
             };
             if now >= wait_until {
                 if self.backend.ready() {
+                    let forced = shared.keyframe_forced.swap(false, Ordering::AcqRel);
                     let consume_keyframe =
-                        if useful { shared.keyframe_requested.swap(false, Ordering::AcqRel) } else { false };
-                    return Some((slot.latest.take().map_or(Job::Repeat, Job::New), consume_keyframe));
+                        (useful && shared.keyframe_requested.swap(false, Ordering::AcqRel)) || forced;
+                    return Some((
+                        slot.latest.take().map_or(Job::Repeat, Job::New),
+                        consume_keyframe,
+                        forced,
+                    ));
                 }
                 // The encoder is busy; it wakes us when it wants input. The timeout
                 // is only a safety net.
