@@ -5,7 +5,8 @@ All notable changes to `call-app` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **Shared screens that froze for good:** when a GPU driver never returns from a decoder call, the viewer notices within a few seconds, replaces the decode thread and continues on the CPU decoder, instead of staying frozen until the call ends. The call log records which step hung and counts these as `decoder_stalls`.
+- **Shared screens that froze for good:** when a GPU driver never returns from a decoder call, the viewer notices within a few seconds, replaces the decode thread and tries the GPU again, instead of staying frozen until the call ends. If the GPU hangs a second time in the same call, that codec continues on the CPU decoder. The call log records which step hung and counts these as `decoder_stalls`.
+- **No picture in 4K HEVC shares after falling back to the CPU:** Windows' CPU decoder accepts them without ever returning a picture, so the viewer now goes back to the GPU.
 - **Shared screens stuttering on links with packet loss:** one late packet no longer throws away the frames behind it. The viewer holds them until the late frame arrives instead of giving up after 2 frames and waiting for a new keyframe. In the quality harness (video in a window, 60 fps, 90 ms RTT, 1% loss), 67% → 93% of frames are shown and keyframe requests drop from 4 to 0.
 
 ## [v0.4.0-beta.2] - 2026-12-08

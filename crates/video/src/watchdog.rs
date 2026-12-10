@@ -168,10 +168,6 @@ impl Watch {
 pub(crate) struct CodecSet(AtomicU32);
 
 impl CodecSet {
-    pub(crate) const fn new() -> Self {
-        Self(AtomicU32::new(0))
-    }
-
     /// Whether it was new.
     pub(crate) fn insert(&self, codec: VideoCodec) -> bool {
         self.0.fetch_or(1 << codec as u32, Ordering::Relaxed) & (1 << codec as u32) == 0
@@ -183,12 +179,6 @@ impl CodecSet {
 
     pub(crate) fn contains(&self, codec: VideoCodec) -> bool {
         self.0.load(Ordering::Relaxed) & (1 << codec as u32) != 0
-    }
-}
-
-impl Clone for CodecSet {
-    fn clone(&self) -> Self {
-        Self(AtomicU32::new(self.0.load(Ordering::Relaxed)))
     }
 }
 
@@ -247,14 +237,12 @@ mod tests {
 
     #[test]
     fn codec_set() {
-        let s = CodecSet::new();
+        let s = CodecSet::default();
         assert!(s.insert(VideoCodec::Hevc));
         assert!(!s.insert(VideoCodec::Hevc), "already there");
         assert!(s.contains(VideoCodec::Hevc));
         assert!(!s.contains(VideoCodec::H264) && !s.contains(VideoCodec::Av1));
-        let copy = s.clone();
         s.insert(VideoCodec::Av1);
-        assert!(copy.contains(VideoCodec::Hevc) && !copy.contains(VideoCodec::Av1));
         s.remove(VideoCodec::Hevc);
         assert!(!s.contains(VideoCodec::Hevc) && s.contains(VideoCodec::Av1));
     }

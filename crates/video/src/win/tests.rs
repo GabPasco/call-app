@@ -18,8 +18,9 @@ use super::d3d::Device;
 use super::decoder::MfDecoder;
 use super::encoder::{Encoded, HwEncoder};
 use super::vp::Converter;
-use crate::decoder::DecoderChoice;
-use crate::quality::scene::SceneKind;
+use crate::EncodedFrame;
+use crate::decoder::{DecodeState, DecoderChoice, Outcome};
+use crate::quality::scene::{Canvas, SceneKind};
 use crate::quality::sim::{self, SimConfig, SimEncoder, Source};
 
 const W: u32 = 640;
@@ -457,6 +458,36 @@ impl SimEncoder for HardwareShare {
         }
         self.out.lock().unwrap().pop_front().map(|e| (e.data, e.keyframe))
     }
+}
+
+/// On the CPU, Windows' HEVC decoder accepts 4K and then never returns a picture.
+#[test]
+fn hevc_4k_survives_the_cpu_fallback() {
+    let (codec, w, h) = (VideoCodec::Hevc, 3840, 2160);
+    let Some(mut share) = HardwareShare::open(codec, w, h, 30, 4000) else {
+        eprintln!("no hardware 4K HEVC encoder: skipping");
+        return;
+    };
+    if !MfDecoder::new(codec).is_ok_and(|d| d.name.contains("(DXVA")) {
+        eprintln!("no hardware HEVC decoder: skipping");
+        return;
+    }
+    let yuv = openh264::formats::YUVBuffer::new(w as usize, h as usize);
+    let mut src = Source { bgra: Canvas::new(w, h, [0, 0, 0]), yuv };
+    let mut st = DecodeState::new().unwrap();
+    st.avoid_hardware(codec);
+    let (t0, mut keyframe, mut shown) = (Instant::now(), true, 0);
+    for id in 0..40 {
+        src.bgra.px.fill(id as u8 * 6);
+        let ts = u64::from(id) * 33;
+        let (data, keyframe_sent) = share.encode(&src, ts, keyframe, true, 4000, 30).expect("encoded");
+        let f = EncodedFrame { frame_id: id, timestamp_ms: ts as u32, keyframe: keyframe_sent, codec, data };
+        let out = st.handle(&f, t0 + Duration::from_millis(ts));
+        shown += out.iter().filter(|o| matches!(o, Outcome::Decoded(_))).count();
+        keyframe = out.iter().any(|o| matches!(o, Outcome::NeedKeyframe));
+    }
+    eprintln!("{shown} of 40 pictures, at the end from {:?}", st.decoder_name());
+    assert!(shown >= 20, "only {shown} pictures");
 }
 
 /// The quality harness through every hardware encoder present (AV1, HEVC, H.264) and

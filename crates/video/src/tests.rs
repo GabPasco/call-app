@@ -806,6 +806,52 @@ fn decode_falls_back_to_cpu_after_repeated_hw_delta_failures() {
     assert_eq!(st.decoder_name(), Some("mock-cpu"));
 }
 
+/// A GPU decoder that always fails, and a CPU one that stops after `pictures`.
+struct Fallback {
+    hw: bool,
+    pictures: usize,
+}
+
+impl FrameDecoder for Fallback {
+    fn decode(&mut self, _data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+        anyhow::ensure!(!self.hw, "simulated decoder error");
+        let more = self.pictures > 0;
+        self.pictures = self.pictures.saturating_sub(1);
+        Ok(more.then(dummy_decoded))
+    }
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn name(&self) -> &str {
+        "mock"
+    }
+    fn is_hardware(&self) -> bool {
+        self.hw
+    }
+}
+
+#[test]
+fn a_cpu_decoder_without_pictures_gives_way_to_the_gpu() {
+    for (pictures, then_cpu) in [(0, false), (1, true)] {
+        let (tx, opened_on_cpu) = mpsc::channel();
+        let mut st = DecodeState::with_factory(Box::new(move |_, prefer_cpu| {
+            let _ = tx.send(prefer_cpu);
+            Ok(Box::new(Fallback { hw: !prefer_cpu, pictures }))
+        }));
+        // A keyframe whenever one is asked for.
+        let (mut now, mut keyframe) = (Instant::now(), true);
+        for id in 0..100 {
+            now += KEYFRAME_REQUEST_INTERVAL;
+            keyframe = asks_keyframe(&st.handle(&dummy_frame(id, keyframe), now));
+        }
+        // Two failures on the GPU, then the CPU. Only one that never worked is given up,
+        // and then for good, however often the GPU fails.
+        let opened: Vec<bool> = opened_on_cpu.try_iter().collect();
+        assert_eq!(opened[..3], [false, false, true]);
+        assert!(opened.len() > 5 && opened[3..].iter().all(|cpu| *cpu == then_cpu), "{opened:?}");
+    }
+}
+
 #[test]
 fn decode_recovers_from_wedged_empty_output() {
     let created = Arc::new(AtomicUsize::new(0));
@@ -967,13 +1013,17 @@ fn panic_in_a_callback_isnt_the_decoders_fault() {
 /// Where decoders get stuck, until released.
 #[derive(Default)]
 struct Trap {
+    /// Only the first decoder gets stuck.
+    once: AtomicBool,
     caught: AtomicBool,
     release: AtomicBool,
 }
 
 impl Trap {
     fn enter(&self) {
-        self.caught.store(true, Ordering::Relaxed);
+        if self.caught.swap(true, Ordering::Relaxed) && self.once.load(Ordering::Relaxed) {
+            return;
+        }
         while !self.release.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -989,11 +1039,6 @@ impl Trap {
 
     fn release(&self) {
         self.release.store(true, Ordering::Relaxed);
-    }
-
-    /// Catch decoders again.
-    fn set(&self) {
-        self.release.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1101,6 +1146,7 @@ fn receiver_replaces_a_decoder_that_never_returns() {
     for at in [Step::Open, Step::Flush, Step::Input, Step::Close] {
         let stuck = stuck_receiver(at, false);
         let StuckReceiver { rx, decoded, need_keyframe, trap, held } = &stuck;
+        trap.once.store(true, Ordering::Relaxed);
         let mut shown = 0;
         rx.push(dummy_frame(0, true));
         if at != Step::Open {
@@ -1121,8 +1167,8 @@ fn receiver_replaces_a_decoder_that_never_returns() {
         assert!(decoded.try_recv().is_err(), "{at:?}");
         rx.push(dummy_frame(id, true));
         rx.push(dummy_frame(id + 1, false));
-        // Being slow to close doesn't make it a bad decoder.
-        let next = if at == Step::Close { "mock-hw" } else { "mock-cpu" };
+        // A decoder that can't even be opened isn't tried twice.
+        let next = if at == Step::Open { "mock-cpu" } else { "mock-hw" };
         for _ in 0..2 {
             decoded.recv_timeout(SECS_5).unwrap_or_else(|_| panic!("{at:?}: didn't recover"));
             shown += 1;
@@ -1144,33 +1190,27 @@ fn receiver_replaces_a_decoder_that_never_returns() {
 }
 
 #[test]
-fn hung_hardware_is_avoided_until_it_returns() {
+fn hung_hardware_gets_a_second_chance() {
     let stuck = stuck_receiver(Step::Input, false);
-    let hang = || {
-        stuck.trap.set();
-        let mut id = 1;
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
+    let mut id = 1;
+    for next in ["mock-hw", "mock-cpu"] {
         stuck.push_until_replaced(&mut id);
-    };
-    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
-    hang();
-    for _ in 0..2 {
-        assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"), "still stuck");
-    }
-    // It was only slow: later shares use it again.
-    let wait_returned = || {
-        stuck.trap.release();
-        std::thread::sleep(Duration::from_millis(100));
-        stuck.rx.push(dummy_frame(1, false));
+        stuck.rx.push(dummy_frame(id, true));
         stuck.decoded.recv_timeout(SECS_5).unwrap();
-    };
-    wait_returned();
-    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
-    // But not if it happens again.
-    hang();
-    assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
-    wait_returned();
+        id += 1;
+        assert_eq!(stuck.rx.stats().decoder_name.as_deref(), Some(next));
+    }
+    // That holds for the rest of the call, even if the stuck calls return.
+    stuck.trap.release();
+    std::thread::sleep(Duration::from_millis(50));
     assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
     assert_eq!(stuck.rx.stats().decoder_stalls, 2);
+    // Other codecs aren't affected.
+    stuck.rx.reset();
+    stuck.rx.push(EncodedFrame { codec: VideoCodec::H264, ..dummy_frame(0, true) });
+    stuck.decoded.recv_timeout(SECS_5).unwrap();
+    assert_eq!(stuck.rx.stats().decoder_name.as_deref(), Some("mock-hw"));
 }
 
 #[test]
@@ -1178,7 +1218,8 @@ fn hardware_that_hangs_on_every_close_is_avoided() {
     let stuck = stuck_receiver(Step::Close, false);
     assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
     let mut id = 1;
-    for next in ["mock-hw", "mock-cpu"] {
+    // The first one may just be slow, and the second one is the first that counts.
+    for next in ["mock-hw", "mock-hw", "mock-cpu"] {
         stuck.rx.reset(); // closes the hardware decoder
         stuck.push_until_replaced(&mut id);
         stuck.rx.push(dummy_frame(id, true));
@@ -1191,6 +1232,7 @@ fn hardware_that_hangs_on_every_close_is_avoided() {
 #[test]
 fn new_share_recovers_a_receiver_stuck_in_the_old_one() {
     let StuckReceiver { rx, decoded, need_keyframe, trap, .. } = stuck_receiver(Step::Input, false);
+    trap.once.store(true, Ordering::Relaxed);
     rx.push(dummy_frame(0, true));
     decoded.recv_timeout(SECS_5).unwrap();
     for id in 1..100 {

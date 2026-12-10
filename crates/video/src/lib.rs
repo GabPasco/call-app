@@ -423,8 +423,9 @@ impl VideoReceiver {
     /// gap lasting ~150 ms, or no keyframe yet after the same wait.
     ///
     /// A decoder call that never returns is noticed by [`push`](Self::push) after a few
-    /// seconds: decoding then restarts on a new thread with a keyframe request, on the
-    /// CPU if the GPU is to blame. The callbacks run on one decode thread at a time.
+    /// seconds: decoding then restarts on a new thread with a keyframe request. The
+    /// second time the GPU does this, that codec moves to the CPU for the rest of the
+    /// call. The callbacks run on one decode thread at a time.
     pub fn start(
         on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
         on_need_keyframe: Box<dyn FnMut() + Send>,

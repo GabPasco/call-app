@@ -17,7 +17,8 @@
 //!
 //! None of that helps when a decoder call never returns, which GPU drivers do: the
 //! thread is gone. [`ReceiverInner::push`] notices (see [`Watch`]), leaves the stuck
-//! thread behind and starts another one, which decodes on the CPU if the GPU hung.
+//! thread behind and starts another one. The GPU gets a second chance, then that codec
+//! is decoded on the CPU.
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -195,10 +196,6 @@ const STOP_WAIT: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(crate) const MOCK_STEP_LIMIT: Duration = Duration::from_millis(500);
 
-/// Codecs whose hardware decoder stopped responding in this process. Later calls
-/// decode them on the CPU from the start instead of freezing once each.
-static STALLED_HARDWARE: CodecSet = CodecSet::new();
-
 #[cfg(test)]
 pub(crate) type DecoderFactory =
     Box<dyn Fn(VideoCodec, bool) -> Result<Box<dyn FrameDecoder>> + Send + Sync>;
@@ -248,8 +245,11 @@ struct Callbacks {
 struct Shared {
     backend: DecoderBackend,
     /// Codecs to decode on the CPU: their hardware decoder failed repeatedly, panicked
-    /// or stopped responding. Kept across share resets so restarts don't stall again.
+    /// or kept hanging. Kept across share resets so restarts don't stall again.
     cpu_codecs: CodecSet,
+    /// Codecs the CPU decoder takes without ever returning a picture, as Windows' HEVC
+    /// one does in 4K. A GPU decoder that breaks now and then is still better.
+    gpu_only: CodecSet,
     generation: AtomicU64,
     counters: ReceiverCounters,
     /// Never locked during a decoder call. `None` once the receiver is dropped.
@@ -258,34 +258,28 @@ struct Shared {
 
 impl Shared {
     fn new(backend: DecoderBackend, callbacks: Option<Callbacks>) -> Arc<Self> {
-        let cpu_codecs = match &backend {
-            DecoderBackend::Standard(_) => STALLED_HARDWARE.clone(),
-            #[cfg(test)]
-            DecoderBackend::Custom(_) => CodecSet::new(),
-        };
         Arc::new(Self {
             backend,
-            cpu_codecs,
+            cpu_codecs: CodecSet::default(),
+            gpu_only: CodecSet::default(),
             generation: AtomicU64::new(0),
             counters: ReceiverCounters::default(),
             callbacks: Mutex::new(callbacks),
         })
     }
 
-    /// The GPU stopped responding while decoding `codec`: use the CPU.
+    /// Decode `codec` on the CPU for the rest of the call, if the CPU can.
     fn avoid_hardware(&self, codec: VideoCodec) {
-        self.cpu_codecs.insert(codec);
-        if matches!(self.backend, DecoderBackend::Standard(_)) {
-            STALLED_HARDWARE.insert(codec);
+        if !self.gpu_only.contains(codec) && self.cpu_codecs.insert(codec) {
+            tracing::warn!(codec = codec.name(), "switching to the CPU video decoder");
         }
     }
 
-    /// Takes [`avoid_hardware`](Self::avoid_hardware) back.
-    fn allow_hardware(&self, codec: VideoCodec) {
+    /// The CPU can't decode `codec` after all.
+    fn require_hardware(&self, codec: VideoCodec) {
+        self.gpu_only.insert(codec);
         self.cpu_codecs.remove(codec);
-        if matches!(self.backend, DecoderBackend::Standard(_)) {
-            STALLED_HARDWARE.remove(codec);
-        }
+        tracing::warn!(codec = codec.name(), "the CPU video decoder returns no pictures; going back to the GPU");
     }
 
     fn new_watch(&self) -> Arc<Watch> {
@@ -353,21 +347,13 @@ impl Worker {
     }
 }
 
-/// A thread left behind in a decoder call that didn't return in time.
-struct StuckThread {
-    /// Disconnects if it does return.
-    done: Receiver<()>,
-    /// The codec moved to the CPU because of it.
-    blamed: Option<VideoCodec>,
-}
-
 struct Workers {
     /// `None` when there is no thread to feed: see [`MAX_STUCK_THREADS`].
     current: Option<Worker>,
-    stuck: Vec<StuckThread>,
-    /// Codecs given back to the GPU after a call that was only slow. Once each, so that
-    /// a driver which keeps doing this doesn't freeze every share.
-    forgiven: CodecSet,
+    /// Threads left behind in a decoder call. Each disconnects if it returns after all.
+    stuck: Vec<Receiver<()>>,
+    /// Codecs whose GPU decoder hung. The next time they move to the CPU.
+    hung: CodecSet,
 }
 
 pub(crate) struct ReceiverInner {
@@ -403,7 +389,7 @@ impl ReceiverInner {
     ) -> Self {
         let shared = Shared::new(backend, Some(Callbacks { on_decoded, on_need_keyframe }));
         let worker = Worker::spawn(shared.clone(), false).expect("spawn video decoder thread");
-        let workers = Workers { current: Some(worker), stuck: Vec::new(), forgiven: CodecSet::new() };
+        let workers = Workers { current: Some(worker), stuck: Vec::new(), hung: CodecSet::default() };
         Self { shared, workers: Mutex::new(workers) }
     }
 
@@ -439,26 +425,21 @@ impl ReceiverInner {
 
     /// Make sure there is a decode thread that gets things done.
     fn check_workers(&self, workers: &mut Workers) {
-        let Workers { current, stuck, forgiven } = workers;
-        stuck.retain(|t| {
-            if t.done.try_recv() != Err(TryRecvError::Disconnected) {
-                return true;
+        let Workers { current, stuck, hung } = workers;
+        stuck.retain(|done| {
+            let returned = done.try_recv() == Err(TryRecvError::Disconnected);
+            if returned {
+                tracing::info!("a stuck video decoder returned after all");
             }
-            tracing::info!("a stuck video decoder returned after all");
-            if let Some(codec) = t.blamed
-                && forgiven.insert(codec)
-            {
-                self.shared.allow_hardware(codec);
-            }
-            false
+            !returned
         });
         if let Some(w) = current
             && let Some((step, ran)) = w.watch.retire_if_stalled()
         {
             // Nothing can interrupt the call, so leave the thread there.
-            let blamed = self.report_stall(&w.watch, step, ran, !stuck.is_empty());
+            self.handle_stall(&w.watch, step, ran, !stuck.is_empty(), hung);
             if let Some(w) = current.take() {
-                stuck.push(StuckThread { done: w.done, blamed });
+                stuck.push(w.done);
             }
             if stuck.len() >= MAX_STUCK_THREADS {
                 tracing::error!("too many stuck video decoders; no video until one returns");
@@ -480,8 +461,9 @@ impl ReceiverInner {
         }
     }
 
-    /// Returns the codec to decode on the CPU from now on, if the GPU is to blame.
-    fn report_stall(&self, watch: &Watch, step: Step, stuck: Duration, others: bool) -> Option<VideoCodec> {
+    /// Report the stall and choose between GPU and CPU for the next decoder.
+    /// `others`: more threads are stuck.
+    fn handle_stall(&self, watch: &Watch, step: Step, stuck: Duration, others: bool, hung: &CodecSet) {
         let stalls = self.shared.counters.decoder_stalls.fetch_add(1, Ordering::Relaxed) + 1;
         let decoder = watch.decoder();
         tracing::error!(
@@ -493,9 +475,13 @@ impl ReceiverInner {
             "video decoder stopped responding; restarting it"
         );
         // A busy PC can take seconds to close a decoder that worked fine until then.
-        let codec = decoder.filter(|d| d.hardware && (step != Step::Close || others))?.codec;
-        self.shared.avoid_hardware(codec);
-        Some(codec)
+        let Some(d) = decoder.filter(|d| d.hardware && (step != Step::Close || others)) else { return };
+        // After a hang a new decoder has worked for minutes, on less CPU, so try that
+        // once. One that can't even be opened isn't worth another wait.
+        let hung_before = !hung.insert(d.codec);
+        if hung_before || step == Step::Open {
+            self.shared.avoid_hardware(d.codec);
+        }
     }
 
     pub(crate) fn reset(&self) {
@@ -773,7 +759,7 @@ impl DecodeState {
             && let Some(d) = self.watch.decoder()
             && d.hardware
         {
-            self.shared.cpu_codecs.insert(d.codec);
+            self.shared.avoid_hardware(d.codec);
         }
         if catch_unwind(AssertUnwindSafe(|| self.close_decoder())).is_err() {
             self.watch.abort_call();
@@ -790,6 +776,12 @@ impl DecodeState {
     #[allow(dead_code)]
     pub(crate) fn decoder_name(&self) -> Option<&str> {
         self.decoder.as_ref().map(|(_, d)| d.name())
+    }
+
+    /// As if the GPU had kept hanging.
+    #[cfg(all(test, windows))]
+    pub(crate) fn avoid_hardware(&self, codec: VideoCodec) {
+        self.shared.avoid_hardware(codec);
     }
 
     #[cfg(test)]
@@ -1058,7 +1050,11 @@ impl DecodeState {
                 empty_frames = self.consecutive_empty_decodes,
                 "video decoder produced no output; recreating decoder"
             );
-            self.drop_broken_decoder(f.codec, true);
+            let never_worked = self.consecutive_ok_frames == 0;
+            let was_hw = self.drop_broken_decoder(f.codec, true);
+            if never_worked && !was_hw && self.shared.cpu_codecs.contains(f.codec) {
+                self.shared.require_hardware(f.codec);
+            }
             self.give_up(now, out);
             return;
         }
@@ -1069,23 +1065,18 @@ impl DecodeState {
         }
     }
 
-    fn drop_broken_decoder(&mut self, codec: VideoCodec, count_hw_failure: bool) {
+    /// Whether it used the GPU.
+    fn drop_broken_decoder(&mut self, codec: VideoCodec, count_hw_failure: bool) -> bool {
         let was_hw = self.close_decoder();
         self.consecutive_empty_decodes = 0;
         self.consecutive_ok_frames = 0;
         if count_hw_failure && was_hw {
             self.consecutive_hw_failures += 1;
-            if self.consecutive_hw_failures >= DXVA_FALLBACK_FAILURES
-                && !self.shared.cpu_codecs.contains(codec)
-            {
-                tracing::warn!(
-                    codec = codec.name(),
-                    failures = self.consecutive_hw_failures,
-                    "DXVA video decoder failed repeatedly; switching to CPU decoder"
-                );
-                self.shared.cpu_codecs.insert(codec);
+            if self.consecutive_hw_failures >= DXVA_FALLBACK_FAILURES {
+                self.shared.avoid_hardware(codec);
             }
         }
+        was_hw
     }
 
     fn request_keyframe(&mut self, now: Instant, out: &mut dyn FnMut(Outcome)) {
