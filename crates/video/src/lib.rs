@@ -424,8 +424,8 @@ impl VideoReceiver {
     ///
     /// A decoder call that never returns is noticed by [`push`](Self::push) after a few
     /// seconds: decoding then restarts on a new thread with a keyframe request. The
-    /// second time the GPU does this, that codec moves to the CPU for the rest of the
-    /// call. The callbacks run on one decode thread at a time.
+    /// second time the GPU does this, that codec moves to the CPU, and a second thread
+    /// tries the GPU again now and then. The callbacks never run at the same time.
     pub fn start(
         on_decoded: Box<dyn FnMut(DecodedFrame) + Send>,
         on_need_keyframe: Box<dyn FnMut() + Send>,

@@ -4,7 +4,7 @@
 //! do next happens then, so whoever feeds it has to notice and replace it (see
 //! `ReceiverInner::push`). [`Watch`] is the little state the two share.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,17 +84,23 @@ pub(crate) struct Watch {
     /// [`IDLE`], [`RETIRED`], or µs since `epoch` (at least 1) when the decoder call
     /// in progress began.
     busy: AtomicU64,
+    /// See [`on_trial`](Self::on_trial).
+    trial: AtomicBool,
+    /// Pictures decoded on trial since the thread last needed a keyframe.
+    pub(crate) trial_pictures: AtomicU32,
     pub(crate) step: StepCell,
     /// Never locked during a decoder call.
     decoder: Mutex<Option<DecoderInfo>>,
 }
 
 impl Watch {
-    pub(crate) fn new(limit: fn(Step) -> Duration) -> Self {
+    pub(crate) fn new(limit: fn(Step) -> Duration, trial: bool) -> Self {
         Self {
             limit,
             epoch: Instant::now(),
             busy: AtomicU64::new(IDLE),
+            trial: AtomicBool::new(trial),
+            trial_pictures: AtomicU32::new(0),
             step: StepCell::default(),
             decoder: Mutex::new(None),
         }
@@ -154,6 +160,22 @@ impl Watch {
         self.busy.store(RETIRED, Ordering::Release);
     }
 
+    /// No decoder call in progress.
+    pub(crate) fn idle(&self) -> bool {
+        self.busy.load(Ordering::Acquire) == IDLE
+    }
+
+    /// Whether the thread only tries the GPU out, while another one shows the video.
+    pub(crate) fn on_trial(&self) -> bool {
+        self.trial.load(Ordering::Acquire)
+    }
+
+    /// End the trial: the decode thread when it failed, the one that feeds it when it
+    /// passed. Only the first gets `true`, and its verdict counts.
+    pub(crate) fn end_trial(&self) -> bool {
+        self.trial.swap(false, Ordering::AcqRel)
+    }
+
     pub(crate) fn set_decoder(&self, decoder: Option<DecoderInfo>) {
         *self.decoder.lock().unwrap_or_else(|e| e.into_inner()) = decoder;
     }
@@ -188,7 +210,7 @@ mod tests {
 
     /// A watch whose decoder call began `ago`.
     fn busy_since(step: Step, ago: Duration) -> Watch {
-        let w = Watch { epoch: Instant::now() - ago - Duration::from_micros(1), ..Watch::new(Step::limit) };
+        let w = Watch { epoch: Instant::now() - ago - Duration::from_micros(1), ..Watch::new(Step::limit, false) };
         w.step.set(step);
         w.busy.store(1, Ordering::Relaxed);
         w
@@ -196,7 +218,7 @@ mod tests {
 
     #[test]
     fn only_a_call_past_its_limit_is_a_stall() {
-        assert_eq!(Watch::new(Step::limit).retire_if_stalled(), None, "idle");
+        assert_eq!(Watch::new(Step::limit, false).retire_if_stalled(), None, "idle");
         for step in Step::ALL {
             let almost = step.limit() - Duration::from_millis(500);
             let w = busy_since(step, almost);
@@ -214,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_retired_thread_stays_retired() {
-        let w = Watch::new(Step::limit);
+        let w = Watch::new(Step::limit, false);
         w.run(Step::Input, || {
             assert!(!w.retired());
             w.retire();
@@ -227,12 +249,20 @@ mod tests {
 
     #[test]
     fn panics_are_told_apart() {
-        let w = Watch::new(Step::limit);
+        let w = Watch::new(Step::limit, false);
         assert!(!w.abort_call(), "no call in progress");
         let call = std::panic::AssertUnwindSafe(|| w.run(Step::Output, || panic!("simulated")));
         assert!(std::panic::catch_unwind(call).is_err());
         assert!(w.abort_call());
         assert!(!w.abort_call(), "over");
+    }
+
+    #[test]
+    fn a_trial_ends_once() {
+        let w = Watch::new(Step::limit, true);
+        assert!(w.on_trial() && w.end_trial());
+        assert!(!w.on_trial() && !w.end_trial());
+        assert!(!Watch::new(Step::limit, false).end_trial(), "never was one");
     }
 
     #[test]

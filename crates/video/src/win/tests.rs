@@ -19,7 +19,7 @@ use super::decoder::MfDecoder;
 use super::encoder::{Encoded, HwEncoder};
 use super::vp::Converter;
 use crate::EncodedFrame;
-use crate::decoder::{DecodeState, DecoderChoice, Outcome};
+use crate::decoder::{DecodeState, DecoderChoice, Outcome, ReceiverInner};
 use crate::quality::scene::{Canvas, SceneKind};
 use crate::quality::sim::{self, SimConfig, SimEncoder, Source};
 
@@ -488,6 +488,65 @@ fn hevc_4k_survives_the_cpu_fallback() {
     }
     eprintln!("{shown} of 40 pictures, at the end from {:?}", st.decoder_name());
     assert!(shown >= 20, "only {shown} pictures");
+}
+
+/// The viewer's decoder moves from the CPU back to the GPU without a hitch.
+#[test]
+fn the_gpu_takes_over_from_the_cpu_unnoticed() {
+    const FRAME: Duration = Duration::from_millis(16);
+    let (w, h) = (1280, 720);
+    let open = |codec| HardwareShare::open(codec, w, h, 60, 1200);
+    let Some(mut share) = [VideoCodec::Hevc, VideoCodec::H264].into_iter().find_map(open) else {
+        eprintln!("no hardware encoder: skipping");
+        return;
+    };
+    let codec = share.codec();
+    if !MfDecoder::new(codec).is_ok_and(|d| d.name.contains("(DXVA")) {
+        eprintln!("no hardware decoder: skipping");
+        return;
+    }
+    let shown: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let shown2 = shown.clone();
+    let (ktx, need_keyframe) = std::sync::mpsc::channel();
+    let rx = ReceiverInner::start(
+        Box::new(move |_| shown2.lock().unwrap().push(Instant::now())),
+        Box::new(move || {
+            let _ = ktx.send(());
+        }),
+    );
+    rx.avoid_hardware(codec);
+    rx.retry_gpu_after(Duration::from_millis(500));
+
+    let yuv = openh264::formats::YUVBuffer::new(w as usize, h as usize);
+    let mut src = Source { bgra: Canvas::new(w, h, [0, 0, 0]), yuv };
+    let (start, mut id, mut moved_at) = (Instant::now(), 0u32, None);
+    let mut first = None;
+    while moved_at.is_none_or(|at| id < at + 60) {
+        assert!(start.elapsed() < Duration::from_secs(20), "still on {first:?}");
+        let keyframe = id == 0 || need_keyframe.try_iter().count() > 0;
+        src.bgra.px.fill(id as u8);
+        let ts = u64::from(id) * 16;
+        let (data, keyframe) = share.encode(&src, ts, keyframe, true, 1200, 60).expect("encoded");
+        rx.push(EncodedFrame { frame_id: id, timestamp_ms: ts as u32, keyframe, codec, data });
+        id += 1;
+        std::thread::sleep((start + FRAME * id).saturating_duration_since(Instant::now()));
+        let name = rx.stats().decoder_name;
+        if moved_at.is_none() && name.as_ref().is_some_and(|n| n.contains("(DXVA")) {
+            assert!(first.is_some(), "never was on the CPU");
+            moved_at = Some(id);
+        }
+        first = first.or(name);
+    }
+    let st = rx.stats();
+    let shown = shown.lock().unwrap();
+    let gap = shown.windows(2).map(|p| p[1] - p[0]).max().unwrap_or_default();
+    eprintln!(
+        "{first:?} -> {:?} at frame {moved_at:?}; {} of {id} shown, longest gap {gap:?}, {st:?}",
+        st.decoder_name,
+        shown.len()
+    );
+    assert!(shown.len() as u32 + 4 >= id, "only {} of {id} pictures", shown.len());
+    assert_eq!((st.decode_errors, st.decoder_stalls), (0, 0));
 }
 
 /// The quality harness through every hardware encoder present (AV1, HEVC, H.264) and

@@ -18,7 +18,8 @@
 //! None of that helps when a decoder call never returns, which GPU drivers do: the
 //! thread is gone. [`ReceiverInner::push`] notices (see [`Watch`]), leaves the stuck
 //! thread behind and starts another one. The GPU gets a second chance, then that codec
-//! is decoded on the CPU.
+//! is decoded on the CPU, while [`ReceiverInner::try_gpu`] looks now and then whether
+//! the GPU works again.
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -178,7 +179,7 @@ const QUEUE_FULL_WARN_INTERVAL: u64 = 60;
 /// stalled and recreating it. Low-latency decoders buffer at most 1–2 frames.
 pub(crate) const MAX_EMPTY_DECODES: u32 = 16;
 /// Consecutive hardware decode failures (or output stalls) before falling back to
-/// CPU decoding for that codec for the rest of the call.
+/// CPU decoding for that codec.
 pub(crate) const DXVA_FALLBACK_FAILURES: u32 = 2;
 /// Consecutive stale frames without forward progress before treating `expected` as
 /// desynchronized (e.g. poisoned by a late frame from a previous share) and resyncing.
@@ -189,6 +190,13 @@ const STREAM_RESTART_MIN_EXPECTED: u32 = 32;
 /// Stuck decode threads left behind before video stops until one of them returns: each
 /// keeps its stack and its decoder.
 pub(crate) const MAX_STUCK_THREADS: usize = 5;
+/// How long a codec is decoded on the CPU before the GPU is tried again. Doubles with
+/// every try, as each costs a keyframe, and a driver that hangs again after it passed
+/// costs a few seconds of video.
+const GPU_RETRY_WAIT: Duration = Duration::from_secs(60);
+const MAX_GPU_RETRY_WAIT: Duration = Duration::from_secs(16 * 60);
+/// Pictures in a row that show that the GPU works again.
+pub(crate) const TRIAL_PICTURES: u32 = 30;
 /// How long dropping the receiver waits for its thread to end.
 const STOP_WAIT: Duration = Duration::from_millis(500);
 
@@ -245,7 +253,8 @@ struct Callbacks {
 struct Shared {
     backend: DecoderBackend,
     /// Codecs to decode on the CPU: their hardware decoder failed repeatedly, panicked
-    /// or kept hanging. Kept across share resets so restarts don't stall again.
+    /// or kept hanging. Kept across share resets so restarts don't stall again, until
+    /// [`ReceiverInner::try_gpu`] finds that it works.
     cpu_codecs: CodecSet,
     /// Codecs the CPU decoder takes without ever returning a picture, as Windows' HEVC
     /// one does in 4K. A GPU decoder that breaks now and then is still better.
@@ -268,7 +277,7 @@ impl Shared {
         })
     }
 
-    /// Decode `codec` on the CPU for the rest of the call, if the CPU can.
+    /// Decode `codec` on the CPU from now on, if the CPU can.
     fn avoid_hardware(&self, codec: VideoCodec) {
         if !self.gpu_only.contains(codec) && self.cpu_codecs.insert(codec) {
             tracing::warn!(codec = codec.name(), "switching to the CPU video decoder");
@@ -282,12 +291,13 @@ impl Shared {
         tracing::warn!(codec = codec.name(), "the CPU video decoder returns no pictures; going back to the GPU");
     }
 
-    fn new_watch(&self) -> Arc<Watch> {
-        Arc::new(Watch::new(match &self.backend {
+    fn new_watch(&self, trial: bool) -> Arc<Watch> {
+        let limit = match &self.backend {
             DecoderBackend::Standard(_) => Step::limit,
             #[cfg(test)]
             DecoderBackend::Custom(_) => |_| MOCK_STEP_LIMIT,
-        }))
+        };
+        Arc::new(Watch::new(limit, trial))
     }
 
     fn deliver(&self, outcome: Outcome) {
@@ -316,6 +326,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a decode thread is started for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    First,
+    /// Takes over mid-stream from a stuck thread.
+    Replacement,
+    /// Tries the GPU out mid-stream: see [`ReceiverInner::try_gpu`].
+    Trial,
+}
+
 /// A decode thread and its queue.
 struct Worker {
     tx: Sender<DecodeMsg>,
@@ -326,16 +346,15 @@ struct Worker {
 }
 
 impl Worker {
-    /// `replacement`: takes over mid-stream from a stuck thread.
-    fn spawn(shared: Arc<Shared>, replacement: bool) -> std::io::Result<Self> {
+    fn spawn(shared: Arc<Shared>, role: Role) -> std::io::Result<Self> {
         let (tx, rx) = crossbeam_channel::bounded(QUEUE_LEN);
         let (done_tx, done) = crossbeam_channel::bounded(0);
-        let watch = shared.new_watch();
+        let watch = shared.new_watch(role == Role::Trial);
         let watch2 = watch.clone();
         let thread = std::thread::Builder::new().name("video-decode".into()).spawn(move || {
             let _done: Sender<()> = done_tx;
             if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
-                decode_loop(rx, shared, watch2, replacement);
+                decode_loop(rx, shared, watch2, role);
             })) {
                 tracing::error!(
                     panic = %panic_message(&*payload),
@@ -345,15 +364,43 @@ impl Worker {
         })?;
         Ok(Self { tx, watch, thread, done })
     }
+
+    /// End the thread, without waiting long.
+    fn stop(self) {
+        let Self { tx, watch, thread, done } = self;
+        drop(tx);
+        if thread.thread().id() != std::thread::current().id() {
+            if done.recv_timeout(STOP_WAIT) == Err(RecvTimeoutError::Disconnected) {
+                let _ = thread.join();
+            } else {
+                watch.retire();
+                tracing::warn!(step = ?watch.step.get(), "video decoder thread didn't stop in time; leaving it behind");
+            }
+        }
+    }
 }
 
 struct Workers {
     /// `None` when there is no thread to feed: see [`MAX_STUCK_THREADS`].
     current: Option<Worker>,
+    /// Tries the GPU out while `current` decodes on the CPU.
+    trial: Option<Worker>,
+    /// When the next trial starts. `None` while the GPU is in use.
+    trial_at: Option<Instant>,
+    trial_wait: Duration,
     /// Threads left behind in a decoder call. Each disconnects if it returns after all.
     stuck: Vec<Receiver<()>>,
     /// Codecs whose GPU decoder hung. The next time they move to the CPU.
     hung: CodecSet,
+}
+
+impl Workers {
+    fn abandon_trial(&mut self) {
+        if let Some(t) = self.trial.take() {
+            t.watch.retire();
+            self.stuck.push(t.done); // until the thread has ended
+        }
+    }
 }
 
 pub(crate) struct ReceiverInner {
@@ -388,8 +435,15 @@ impl ReceiverInner {
         on_need_keyframe: Box<dyn FnMut() + Send>,
     ) -> Self {
         let shared = Shared::new(backend, Some(Callbacks { on_decoded, on_need_keyframe }));
-        let worker = Worker::spawn(shared.clone(), false).expect("spawn video decoder thread");
-        let workers = Workers { current: Some(worker), stuck: Vec::new(), hung: CodecSet::default() };
+        let worker = Worker::spawn(shared.clone(), Role::First).expect("spawn video decoder thread");
+        let workers = Workers {
+            current: Some(worker),
+            trial: None,
+            trial_at: None,
+            trial_wait: GPU_RETRY_WAIT,
+            stuck: Vec::new(),
+            hung: CodecSet::default(),
+        };
         Self { shared, workers: Mutex::new(workers) }
     }
 
@@ -398,7 +452,12 @@ impl ReceiverInner {
         counters.received_frames.fetch_add(1, Ordering::Relaxed);
         let mut workers = lock(&self.workers);
         self.check_workers(&mut workers);
+        self.try_gpu(&mut workers, frame.codec);
         let generation = self.shared.generation.load(Ordering::Acquire);
+        if let Some(t) = &workers.trial {
+            // If that leaves a gap, it asks for a keyframe like any other.
+            let _ = t.tx.try_send(DecodeMsg::Frame(generation, frame.clone()));
+        }
         let frame_id = frame.frame_id;
         let sent = match &workers.current {
             Some(w) => w.tx.try_send(DecodeMsg::Frame(generation, frame)),
@@ -425,11 +484,11 @@ impl ReceiverInner {
 
     /// Make sure there is a decode thread that gets things done.
     fn check_workers(&self, workers: &mut Workers) {
-        let Workers { current, stuck, hung } = workers;
+        let Workers { current, stuck, hung, .. } = workers;
         stuck.retain(|done| {
             let returned = done.try_recv() == Err(TryRecvError::Disconnected);
             if returned {
-                tracing::info!("a stuck video decoder returned after all");
+                tracing::info!("a video decoder thread left behind has ended");
             }
             !returned
         });
@@ -447,7 +506,7 @@ impl ReceiverInner {
         }
         if current.is_none() && stuck.len() < MAX_STUCK_THREADS {
             let unavailable = &self.shared.counters.disconnected_logged;
-            match Worker::spawn(self.shared.clone(), true) {
+            match Worker::spawn(self.shared.clone(), Role::Replacement) {
                 Ok(w) => {
                     *current = Some(w);
                     unavailable.store(false, Ordering::Relaxed);
@@ -456,6 +515,56 @@ impl ReceiverInner {
                     if !unavailable.swap(true, Ordering::Relaxed) {
                         tracing::error!("can't start another video decoder thread: {e}");
                     }
+                }
+            }
+        }
+    }
+
+    /// While `codec` is decoded on the CPU, try the GPU again now and then. A second
+    /// thread does that with the same frames, showing nothing, and takes over once it
+    /// has kept up for a while. So a try that hangs or fails doesn't disturb the video.
+    fn try_gpu(&self, workers: &mut Workers, codec: VideoCodec) {
+        if !self.shared.cpu_codecs.contains(codec) {
+            workers.trial_at = None;
+            workers.abandon_trial();
+            return;
+        }
+        if let Some(t) = workers.trial.take() {
+            let stalled = t.watch.retire_if_stalled();
+            let kept_up = t.watch.trial_pictures.load(Ordering::Relaxed) >= TRIAL_PICTURES
+                && t.tx.is_empty()
+                && t.watch.idle();
+            let passed = stalled.is_none() && kept_up && t.watch.end_trial();
+            if stalled.is_none() && !passed && t.watch.on_trial() {
+                workers.trial = Some(t);
+                return;
+            }
+            workers.trial_wait = (workers.trial_wait * 2).min(MAX_GPU_RETRY_WAIT);
+            workers.trial_at = None;
+            if passed {
+                tracing::info!(codec = codec.name(), "the GPU video decoder works again; switching to it");
+                if let Some(cpu) = workers.current.replace(t) {
+                    cpu.watch.retire(); // the pictures it still has to show are old
+                }
+                self.shared.cpu_codecs.remove(codec);
+                return;
+            }
+            tracing::warn!(
+                codec = codec.name(),
+                stuck_in = ?stalled.map(|(step, _)| step),
+                "the GPU video decoder still doesn't work; staying on the CPU"
+            );
+            workers.stuck.push(t.done);
+        }
+        let now = Instant::now();
+        let at = *workers.trial_at.get_or_insert(now + workers.trial_wait);
+        // If this one hangs too, there must be room for the CPU decoder.
+        if now >= at && workers.stuck.len() + 1 < MAX_STUCK_THREADS {
+            match Worker::spawn(self.shared.clone(), Role::Trial) {
+                Ok(t) => workers.trial = Some(t),
+                Err(e) => {
+                    tracing::warn!("can't start a thread to try the GPU video decoder: {e}");
+                    workers.trial_at = None;
                 }
             }
         }
@@ -488,9 +597,25 @@ impl ReceiverInner {
         // Frames pushed before this carry an older generation and are discarded;
         // also wake the decoder thread so any held decoder/DXVA resources are dropped now.
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(w) = &lock(&self.workers).current {
+        let mut workers = lock(&self.workers);
+        if let Some(w) = &workers.current {
             let _ = w.tx.try_send(DecodeMsg::Reset);
         }
+        workers.abandon_trial(); // the next share starts another one
+    }
+
+    /// Try the GPU again after `wait`, not a minute.
+    #[cfg(test)]
+    pub(crate) fn retry_gpu_after(&self, wait: Duration) {
+        let mut workers = lock(&self.workers);
+        workers.trial_wait = wait;
+        workers.trial_at = None;
+    }
+
+    /// As if the GPU had kept hanging.
+    #[cfg(test)]
+    pub(crate) fn avoid_hardware(&self, codec: VideoCodec) {
+        self.shared.avoid_hardware(codec);
     }
 
     pub(crate) fn stats(&self) -> ReceiverStats {
@@ -516,18 +641,14 @@ impl ReceiverInner {
 impl Drop for ReceiverInner {
     fn drop(&mut self) {
         let workers = self.workers.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(Worker { tx, watch, thread, done }) = workers.current.take() {
-            // Skip what is still queued, and end the loop.
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
-            drop(tx);
-            if thread.thread().id() != std::thread::current().id() {
-                if done.recv_timeout(STOP_WAIT) == Err(RecvTimeoutError::Disconnected) {
-                    let _ = thread.join();
-                } else {
-                    watch.retire();
-                    tracing::warn!(step = ?watch.step.get(), "video decoder thread didn't stop in time; leaving it behind");
-                }
-            }
+        // Skip what is still queued.
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(t) = workers.trial.take() {
+            t.watch.retire();
+            t.stop(); // so that it isn't in a callback below
+        }
+        if let Some(w) = workers.current.take() {
+            w.stop();
         }
         // A thread left behind keeps `shared` forever, but must not keep what the
         // callbacks hold (the call). Busy only when dropped from inside a callback, or
@@ -551,16 +672,26 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, replacement: bool) {
+fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, role: Role) {
     let mut local_gen = shared.generation.load(Ordering::Acquire);
     let mut state = DecodeState::with_shared(shared.clone(), watch.clone());
     let mut out = |o| {
-        if !watch.retired() {
-            shared.deliver(o);
+        if watch.retired() {
+            return;
         }
+        if watch.on_trial() {
+            match o {
+                Outcome::Decoded(_) => {
+                    watch.trial_pictures.fetch_add(1, Ordering::Relaxed);
+                    return; // the CPU shows it
+                }
+                Outcome::NeedKeyframe => watch.trial_pictures.store(0, Ordering::Relaxed),
+            }
+        }
+        shared.deliver(o);
     };
-    if replacement {
-        // The stream's reference frames went with the old decoder.
+    if role != Role::First {
+        // This decoder doesn't have the stream's reference frames.
         state.request_keyframe(Instant::now(), &mut out);
     }
     loop {
@@ -673,7 +804,7 @@ impl DecodeState {
     #[cfg(test)]
     fn with_backend(backend: DecoderBackend) -> Self {
         let shared = Shared::new(backend, None);
-        let watch = shared.new_watch();
+        let watch = shared.new_watch(false);
         Self::with_shared(shared, watch)
     }
 
@@ -696,8 +827,7 @@ impl DecodeState {
 
     /// Forget the stream (a share stopped or a new share started) and drop the
     /// decoder so the next keyframe starts from a clean instance rather than
-    /// reusing a wedged transform. Per-codec CPU fallback decisions persist for
-    /// the lifetime of the receiver (one call).
+    /// reusing a wedged transform. Per-codec CPU fallback decisions persist.
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.close_decoder();
         self.expected = None;
@@ -720,12 +850,26 @@ impl DecodeState {
         self.consecutive_stale = 0;
     }
 
+    /// A trial doesn't count: the thread showing the video gets the same frames.
     fn count(&self, counter: impl Fn(&ReceiverCounters) -> &AtomicU64) {
-        counter(&self.shared.counters).fetch_add(1, Ordering::Relaxed);
+        if !self.watch.on_trial() {
+            counter(&self.shared.counters).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn count_error(&self) {
+        self.count(|c| &c.decode_errors);
+        self.fail_trial();
+    }
+
+    fn fail_trial(&self) {
+        if self.watch.end_trial() {
+            self.watch.retire();
+        }
     }
 
     fn open_decoder(&mut self, codec: VideoCodec) -> Result<()> {
-        let prefer_cpu = self.shared.cpu_codecs.contains(codec);
+        let prefer_cpu = self.shared.cpu_codecs.contains(codec) && !self.watch.on_trial();
         self.watch.set_decoder(Some(DecoderInfo { codec, name: None, hardware: !prefer_cpu }));
         let create = || self.shared.backend.create(codec, prefer_cpu, &self.watch.step);
         match self.watch.run(Step::Open, create) {
@@ -735,6 +879,9 @@ impl DecodeState {
                 self.decoder = Some((codec, d));
                 self.consecutive_empty_decodes = 0;
                 self.consecutive_ok_frames = 0;
+                if !hardware {
+                    self.fail_trial(); // there is no GPU decoder any more
+                }
                 Ok(())
             }
             Err(e) => {
@@ -765,7 +912,7 @@ impl DecodeState {
             self.watch.abort_call();
         }
         self.watch.set_decoder(None);
-        self.count(|c| &c.decode_errors);
+        self.count_error();
         self.consecutive_empty_decodes = 0;
         self.consecutive_ok_frames = 0;
         self.consecutive_stale = 0;
@@ -870,6 +1017,7 @@ impl DecodeState {
                 && let Err(e) = self.open_decoder(f.codec)
             {
                 tracing::error!("can't decode {}: {e:#}", f.codec.name());
+                self.fail_trial();
                 self.give_up(now, out);
                 return;
             }
@@ -895,7 +1043,7 @@ impl DecodeState {
                         match self.open_decoder(f.codec) {
                             Ok(()) => self.decode_one(f, now, out),
                             Err(e) => {
-                                self.count(|c| &c.decode_errors);
+                                self.count_error();
                                 tracing::error!("can't decode {}: {e:#}", f.codec.name());
                                 self.give_up(now, out);
                                 return;
@@ -1006,7 +1154,7 @@ impl DecodeState {
             _ if self.watch.retired() => {} // another thread took over meanwhile
             Ok(decoded) => self.finish_decode_ok(f, decoded, now, out),
             Err(e) => {
-                self.count(|c| &c.decode_errors);
+                self.count_error();
                 tracing::warn!(
                     frame_id = f.frame_id,
                     keyframe = f.keyframe,
@@ -1044,7 +1192,7 @@ impl DecodeState {
         }
         self.consecutive_empty_decodes += 1;
         if self.consecutive_empty_decodes >= MAX_EMPTY_DECODES {
-            self.count(|c| &c.decode_errors);
+            self.count_error();
             tracing::warn!(
                 frame_id = f.frame_id,
                 empty_frames = self.consecutive_empty_decodes,

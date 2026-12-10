@@ -10,7 +10,7 @@ use crate::convert::bgra_to_i420;
 use crate::decoder::{
     DXVA_FALLBACK_FAILURES, DecodeState, DecoderChoice, FrameDecoder, KEYFRAME_REQUEST_INTERVAL,
     MAX_EMPTY_DECODES, MAX_PENDING, MAX_STUCK_THREADS, MOCK_STEP_LIMIT, Outcome, PENDING_EXPIRY, REORDER_WAIT,
-    ReceiverInner, STALE_RESYNC_THRESHOLD,
+    ReceiverInner, STALE_RESYNC_THRESHOLD, TRIAL_PICTURES,
 };
 use crate::encoder::H264Encoder;
 use crate::sharer::{IDLE_REPEAT, KEYFRAME_REQUEST_SLACK, Pipeline, REFINE};
@@ -1015,15 +1015,16 @@ fn panic_in_a_callback_isnt_the_decoders_fault() {
 struct Trap {
     /// Only the first decoder gets stuck.
     once: AtomicBool,
-    caught: AtomicBool,
+    caught: AtomicUsize,
     release: AtomicBool,
 }
 
 impl Trap {
     fn enter(&self) {
-        if self.caught.swap(true, Ordering::Relaxed) && self.once.load(Ordering::Relaxed) {
+        if self.once.load(Ordering::Relaxed) && self.caught.load(Ordering::Relaxed) > 0 {
             return;
         }
+        self.caught.fetch_add(1, Ordering::Relaxed);
         while !self.release.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1031,7 +1032,7 @@ impl Trap {
 
     fn wait_caught(&self) {
         let start = Instant::now();
-        while !self.caught.load(Ordering::Relaxed) {
+        while self.caught.load(Ordering::Relaxed) == 0 {
             assert!(start.elapsed() < SECS_5, "the decoder never got stuck");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1106,12 +1107,53 @@ impl StuckReceiver {
         }
     }
 
+    /// The GPU hangs twice, so the CPU takes over.
+    fn move_to_cpu(&self) -> Stream<'_> {
+        let mut id = 1;
+        self.new_share();
+        for next in ["mock-hw", "mock-cpu"] {
+            self.push_until_replaced(&mut id);
+            self.rx.push(dummy_frame(id, true));
+            self.decoded.recv_timeout(SECS_5).unwrap();
+            id += 1;
+            assert_eq!(self.rx.stats().decoder_name.as_deref(), Some(next));
+        }
+        Stream { stuck: self, id }
+    }
+
     /// Start a new share; the decoder it gets.
     fn new_share(&self) -> Option<String> {
         self.rx.reset();
         self.rx.push(dummy_frame(0, true));
         self.decoded.recv_timeout(SECS_5).expect("new share");
         self.rx.stats().decoder_name
+    }
+}
+
+/// A share that must not be interrupted.
+struct Stream<'a> {
+    stuck: &'a StuckReceiver,
+    id: u32,
+}
+
+impl Stream<'_> {
+    /// Push frames, all of which must be shown, until `done`.
+    fn run(&mut self, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < SECS_5, "still waiting");
+            let keyframe = self.stuck.need_keyframe.try_iter().count() > 0;
+            self.stuck.rx.push(dummy_frame(self.id, keyframe));
+            self.id += 1;
+            self.stuck.decoded.recv_timeout(MOCK_STEP_LIMIT / 2).expect("the video stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.stuck.decoded.try_recv().is_err(), "a picture was shown twice");
+    }
+
+    fn run_for(&mut self, time: Duration) {
+        let start = Instant::now();
+        self.run(|| start.elapsed() >= time);
     }
 }
 
@@ -1201,7 +1243,7 @@ fn hung_hardware_gets_a_second_chance() {
         id += 1;
         assert_eq!(stuck.rx.stats().decoder_name.as_deref(), Some(next));
     }
-    // That holds for the rest of the call, even if the stuck calls return.
+    // The next share starts there too, even if the stuck calls return.
     stuck.trap.release();
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
@@ -1211,6 +1253,126 @@ fn hung_hardware_gets_a_second_chance() {
     stuck.rx.push(EncodedFrame { codec: VideoCodec::H264, ..dummy_frame(0, true) });
     stuck.decoded.recv_timeout(SECS_5).unwrap();
     assert_eq!(stuck.rx.stats().decoder_name.as_deref(), Some("mock-hw"));
+}
+
+#[test]
+fn the_gpu_takes_over_again_once_it_works() {
+    let stuck = stuck_receiver(Step::Input, false);
+    let decoder = || stuck.rx.stats().decoder_name;
+    let caught = || stuck.trap.caught.load(Ordering::Relaxed);
+    let mut stream = stuck.move_to_cpu();
+    stuck.rx.retry_gpu_after(Duration::from_millis(50));
+    // It still hangs: nobody notices.
+    stream.run(|| caught() == 3);
+    stream.run_for(MOCK_STEP_LIMIT + Duration::from_millis(20));
+    assert_eq!(decoder().as_deref(), Some("mock-cpu"));
+    // It works again. No picture goes missing in the change.
+    stuck.trap.release();
+    let released = stream.id;
+    stream.run(|| decoder().as_deref() == Some("mock-hw"));
+    assert!(stream.id - released >= TRIAL_PICTURES);
+    stream.run_for(Duration::from_millis(50));
+    let st = stuck.rx.stats();
+    assert_eq!(st.decoder_stalls, 2, "only what the viewer noticed");
+    assert_eq!((st.decode_errors, st.queue_dropped_frames), (0, 0));
+    // It isn't on trial any more: the next share starts on it.
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-hw"));
+}
+
+#[test]
+fn trials_that_hang_leave_room_for_the_cpu() {
+    let stuck = stuck_receiver(Step::Input, false);
+    let mut stream = stuck.move_to_cpu();
+    stuck.rx.retry_gpu_after(Duration::from_millis(10));
+    // Two replaced decoders, and as many trials as may hang.
+    stream.run(|| stuck.trap.caught.load(Ordering::Relaxed) == MAX_STUCK_THREADS - 1);
+    stream.run_for(MOCK_STEP_LIMIT + Duration::from_millis(300));
+    assert_eq!(stuck.trap.caught.load(Ordering::Relaxed), MAX_STUCK_THREADS - 1);
+    assert_eq!(stuck.rx.stats().decoder_name.as_deref(), Some("mock-cpu"));
+    // Trials go on when the stuck ones return.
+    stuck.trap.release();
+    stream.run(|| stuck.rx.stats().decoder_name.as_deref() == Some("mock-hw"));
+}
+
+#[test]
+fn a_trial_ends_with_its_share() {
+    let stuck = stuck_receiver(Step::Input, false);
+    // Every decoder has a clone, and so does the factory.
+    let decoders = || Arc::strong_count(&stuck.trap) - 2;
+    let mut stream = stuck.move_to_cpu();
+    stuck.trap.release();
+    stream.run(|| decoders() == 1);
+    stuck.rx.retry_gpu_after(Duration::from_millis(10));
+    stream.run(|| decoders() == 2);
+    // The share stops, and nothing is pushed any more: the GPU must be free at once.
+    stuck.rx.reset();
+    let start = Instant::now();
+    while decoders() > 0 {
+        assert!(start.elapsed() < SECS_5, "a decoder is still there");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The next one has its own trial, which starts from zero.
+    assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
+    let mut stream = Stream { stuck: &stuck, id: 1 };
+    stream.run(|| stuck.rx.stats().decoder_name.as_deref() == Some("mock-hw"));
+    assert!(stream.id >= TRIAL_PICTURES);
+}
+
+#[test]
+fn receiver_drops_promptly_during_a_trial() {
+    let stuck = stuck_receiver(Step::Input, false);
+    let mut stream = stuck.move_to_cpu();
+    stuck.rx.retry_gpu_after(Duration::from_millis(10));
+    stream.run(|| stuck.trap.caught.load(Ordering::Relaxed) == 3);
+    let StuckReceiver { rx, trap, held, .. } = stuck;
+    let start = Instant::now();
+    drop(rx);
+    assert!(start.elapsed() < Duration::from_secs(2), "hung for {:?}", start.elapsed());
+    assert!(held.upgrade().is_none(), "the trial must not keep the call alive");
+    trap.release();
+}
+
+#[test]
+fn trials_that_fail_get_rarer() {
+    const WAIT: Duration = Duration::from_millis(40);
+    // It fails on every frame, or there isn't one any more.
+    for gone in [false, true] {
+        let (tx, opened_at) = mpsc::channel();
+        let (dtx, decoded) = mpsc::channel();
+        let rx = ReceiverInner::start_with_factory(
+            Box::new(move |_, prefer_cpu| {
+                let mut hw = !prefer_cpu;
+                if hw {
+                    let _ = tx.send(Instant::now());
+                    hw = !gone;
+                }
+                Ok(Box::new(Fallback { hw, pictures: usize::MAX }))
+            }),
+            Box::new(move |_| {
+                let _ = dtx.send(());
+            }),
+            Box::new(|| {}),
+        );
+        rx.retry_gpu_after(WAIT);
+        rx.avoid_hardware(VideoCodec::Hevc);
+        let mut opened = vec![Instant::now()];
+        for id in 0.. {
+            assert!(opened[0].elapsed() < SECS_5, "only {} tries, gone: {gone}", opened.len() - 1);
+            rx.push(dummy_frame(id, true));
+            decoded.recv_timeout(SECS_5).expect("the video goes on");
+            opened.extend(opened_at.try_iter());
+            if opened.len() > 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (i, pair) in opened.windows(2).enumerate() {
+            assert!(pair[1] - pair[0] >= WAIT * (1 << i), "try {i}, gone: {gone}");
+        }
+        let st = rx.stats();
+        assert_eq!(st.decode_errors, 0, "the viewer saw none");
+        assert_eq!(st.decoded_frames, st.received_frames);
+    }
 }
 
 #[test]
