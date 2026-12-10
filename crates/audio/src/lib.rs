@@ -1,6 +1,9 @@
 //! Audio pipeline: mic → resample to 48 kHz mono → (denoise) → Opus → packets,
 //! and packets → jitter buffer → Opus decode (PLC on loss) → resample → speaker.
 //!
+//! In a group call every peer is decoded and buffered on its own and mixed for playback
+//! ([`AudioEngine::push_peer_audio`]); the microphone is encoded once for everyone.
+//!
 //! Shared audio (the sound of a screen share) is a second, stereo stream:
 //! [`ShareAudioCapture`] records it with WASAPI process loopback and encodes it, and
 //! [`AudioEngine::push_share_audio`] plays the peer's, mixed with their voice.
@@ -26,6 +29,7 @@ mod engine;
 mod jitter;
 #[cfg(windows)]
 mod loopback;
+mod mixer;
 mod resample;
 mod share;
 mod sounds;
@@ -236,9 +240,39 @@ impl AudioEngine {
         })
     }
 
-    /// Feed a packet received from the network. Non-blocking; any thread.
+    /// Feed a packet received from the network, in a call with one peer (peer 0 of
+    /// [`AudioEngine::push_peer_audio`]). Non-blocking; any thread.
     pub fn push_incoming(&self, pkt: AudioPacket) {
-        self.inner.push_incoming(pkt);
+        self.push_peer_audio(0, pkt);
+    }
+
+    /// Feed a voice packet from `peer`, any id the caller keeps for that person. Peers are
+    /// buffered and decoded separately and mixed for playback; a new one starts playing
+    /// with its first packet. Non-blocking; any thread.
+    pub fn push_peer_audio(&self, peer: u64, pkt: AudioPacket) {
+        self.inner.push_peer(peer, pkt);
+    }
+
+    /// `peer` left: forget its playback state and volume. Its losses stay counted.
+    pub fn remove_peer(&self, peer: u64) {
+        self.inner.remove_peer(peer);
+    }
+
+    /// Playback gain of one peer, 0.0 (muted for us) to 2.0, on top of the output volume.
+    /// May be set before their first packet.
+    pub fn set_peer_volume(&self, peer: u64, volume: f32) {
+        let v = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.inner.set_peer_volume(peer, v);
+    }
+
+    /// Recent peak level of each peer's voice, 0.0 to 1.0, ordered by peer. Measured before
+    /// their volume is applied, so it shows who is talking even when turned down.
+    pub fn peer_levels(&self) -> Vec<(u64, f32)> {
+        self.inner.peer_levels()
     }
 
     pub fn set_muted(&self, muted: bool) {

@@ -22,6 +22,7 @@
 //! the GPU works again.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -305,12 +306,17 @@ impl Shared {
         Arc::new(Watch::new(limit, trial))
     }
 
-    /// `from`: the thread it comes from.
-    fn deliver(&self, outcome: Outcome, from: &Watch) {
+    /// `from`: the thread it comes from. `generation`: of the frame being decoded.
+    fn deliver(&self, outcome: Outcome, from: &Watch, generation: u64) {
         let c = &self.counters;
         let mut callbacks = lock(&self.callbacks);
         if from.retired() {
             return; // while it waited for the lock
+        }
+        // `reset()` ran during the decoder call: this belongs to an older share, maybe
+        // another peer's, and must not pass for the new one's.
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
         }
         match outcome {
             Outcome::Decoded(f) => {
@@ -691,7 +697,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, role: Role) {
-    let mut local_gen = shared.generation.load(Ordering::Acquire);
+    let local_gen = Cell::new(shared.generation.load(Ordering::Acquire));
     let mut state = DecodeState::with_shared(shared.clone(), watch.clone());
     let mut out = |o| {
         if watch.retired() {
@@ -706,7 +712,7 @@ fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, 
                 Outcome::NeedKeyframe => watch.trial_pictures.store(0, Ordering::Relaxed),
             }
         }
-        shared.deliver(o, &watch);
+        shared.deliver(o, &watch, local_gen.get());
     };
     if role == Role::Replacement {
         // The stream's reference frames went with the old decoder. A trial has time to
@@ -733,8 +739,8 @@ fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, 
             // `DecodeMsg::Reset` was dropped on a full queue still drops the old
             // decoder immediately as queued frames are drained.
             let cur = shared.generation.load(Ordering::Acquire);
-            if cur > local_gen {
-                local_gen = cur;
+            if cur > local_gen.get() {
+                local_gen.set(cur);
                 let _ = state.reset();
             }
             match msg {

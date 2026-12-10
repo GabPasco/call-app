@@ -1023,6 +1023,80 @@ impl App {
             });
             self.send(Command::RestartAudio);
         }
+
+        // Per-peer playback volume sliders (0–200%) while in a call.
+        if let Some(info) = call
+            && !info.peers.is_empty()
+        {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if info.is_group() {
+                    "People in this call"
+                } else {
+                    "Peer volume"
+                })
+                .strong()
+                .color(theme::TEXT),
+            );
+            ui.add_space(4.0);
+            egui::Grid::new(ui.scope_id().with("peer_volumes"))
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    for p in &info.peers {
+                        if p.volume > 0.01 {
+                            self.saved_peer_volumes.insert(p.id.clone(), p.volume);
+                        }
+                        let lbl = ui
+                            .push_id(&p.id, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&p.name).color(theme::TEXT_WEAK),
+                                    )
+                                    .truncate(),
+                                )
+                            })
+                            .inner;
+                        ui.push_id(&p.id, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut vol = p.volume;
+                                let muted = vol <= 0.001;
+                                let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
+                                let tip = if muted {
+                                    format!("Unmute {}", p.name)
+                                } else {
+                                    format!("Mute {} for you", p.name)
+                                };
+                                if widgets::icon_btn(ui, Kind::Ghost, icon, &tip).clicked() {
+                                    let next = if muted {
+                                        self.saved_peer_volumes
+                                            .get(&p.id)
+                                            .copied()
+                                            .unwrap_or(1.0)
+                                            .max(0.1)
+                                    } else {
+                                        0.0
+                                    };
+                                    self.send(Command::SetPeerVolume {
+                                        peer_id: p.id.clone(),
+                                        volume: next,
+                                    });
+                                }
+                                let resp = volume_slider(ui, &mut vol).labelled_by(lbl.id);
+                                if resp.changed() {
+                                    self.send(Command::SetPeerVolume {
+                                        peer_id: p.id.clone(),
+                                        volume: vol,
+                                    });
+                                }
+                            });
+                        });
+                        ui.end_row();
+                    }
+                });
+        }
     }
 
     /// Ringtone and sound-effect toggles.
@@ -1091,7 +1165,8 @@ impl App {
         let before = (res, fps, max_bitrate, codec, audio);
         let encodable = call_video::encodable_codecs();
         let hw = call_video::has_hardware_encoder();
-        let peer_decoders = call.map(|c| c.peer_decoders.as_slice());
+        let common_decoders = call.map(CallInfo::common_decoders);
+        let peer_decoders = common_decoders.as_deref();
 
         egui::Grid::new(ui.scope_id().with("share_settings"))
             .num_columns(2)

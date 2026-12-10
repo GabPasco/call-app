@@ -6,32 +6,42 @@ Source of truth: `crates/proto/src/lib.rs` and `crates/net/src/`.
 
 - **Library:** `iroh` (QUIC over UDP, TLS 1.3 end-to-end encryption, peer identity = 32-byte Ed25519 public key).
 - **ALPN:** `b"call-app/1"` (`call_proto::ALPN`).
-- **Protocol Version:** `3` (`call_proto::PROTOCOL_VERSION`). Exchanged in `Control::Hello`; peers with mismatched versions decline the call.
+- **Protocol Version:** `4` (`call_proto::PROTOCOL_VERSION`). Exchanged in `Control::Hello` (`version` and `display_name` remain first so older protocol peers can still be decoded via `LegacyControl` and declined politely).
+- **Topology:** Full P2P mesh of 2 to `MAX_ROOM_SIZE = 8` participants (one QUIC connection per pair of peers).
 - **NAT traversal:** Direct UDP hole punching with automatic fallback to `iroh` relays (public n0 relays by default). Relays only see encrypted QUIC packets.
 - **Congestion control:** **BBRv3** (`noq_proto::congestion::Bbr3Config`) instead of Cubic. BBR paces at measured bottleneck bandwidth and keeps router queues short, avoiding bufferbloat spikes during screen shares.
-- **Hard send cap: `1.5 Mbps` per call** (`call_net::MAX_SEND_KBPS = 1500`), sized for the public iroh relays. `crates/net/src/rate_cap.rs` wraps BBRv3 and clamps the pacing rate it reports to `187 500 B/s`; the QUIC pacer follows that rate, so the connection never sends faster than the cap on average (bursts stay within the pacer's ~10 ms budget) at any RTT, including keyframe bursts, encoder overshoot and retransmissions. It counts QUIC packet bytes (UDP payload). The app budgets its media below it (see *Bandwidth budget* below), so the pacer is a safety net rather than the thing that decides what gets dropped. `Node::bind_local` (tests only) is left uncapped.
+- **Hard send cap: `1.5 Mbps` per connection** (`call_net::MAX_SEND_KBPS = 1500`), sized for the public iroh relays. `crates/net/src/rate_cap.rs` wraps BBRv3 and clamps the pacing rate it reports to `187 500 B/s`; the QUIC pacer follows that rate, so each connection never sends faster than the cap on average (bursts stay within the pacer's ~10 ms budget) at any RTT, including keyframe bursts, encoder overshoot and retransmissions. It counts QUIC packet bytes (UDP payload). The app budgets its media below it (see *Bandwidth budget* below), so the pacer is a safety net rather than the thing that decides what gets dropped. `Node::bind_local` (tests only) is left uncapped.
 - **Idle timeout:** `10 s` (`call_net::IDLE_TIMEOUT`).
 - **Connection target:** Either an `EndpointTicket` (NodeId + relay + direct addresses) or a bare `EndpointId` (saved contacts resolved via iroh discovery).
 
 ## Multiplexing on One QUIC Connection
 
-Each call uses one QUIC connection carrying three traffic classes:
+Each peer-to-peer link in a call (one in 1:1, full mesh in small groups) uses one QUIC connection carrying three traffic classes:
 
 ### 1. Control Stream (1 Bidirectional QUIC Stream)
 
 - Priority: `CONTROL_PRIORITY = 10` (ahead of video at `0`).
-- **Handshake preamble:** Dialer opens the bidi stream and immediately writes the 4-byte ASCII preamble `b"CALL"` (`CONTROL_PREAMBLE`) so the acceptor's `accept_bi()` unblocks. Acceptor enforces `PREAMBLE_TIMEOUT = 10 s`.
+- **Handshake preamble:** Dialer opens the bidi stream and immediately writes the 4-byte ASCII preamble `b"CALL"` (`CONTROL_PREAMBLE`) so the acceptor's `accept_bi()` unblocks. Acceptor runs incoming handshakes concurrently (bounded by `MAX_PENDING_HANDSHAKES = 32`) with `PREAMBLE_TIMEOUT = 10 s`, so a stalled peer cannot block other peers joining a group simultaneously.
 - **Framing:** `[len: u32 BE][postcard body…]`, bounded by `MAX_CONTROL_LEN = 64 KiB`.
 - **Messages (`call_proto::Control`):**
-  - `Hello { version: u16, display_name: String }` — first message from both sides; callee replies with `Hello` to accept or `Decline`.
+  - `Hello { version: u16, display_name: String, room_id: Option<RoomId>, ticket: Option<String>, rejoin: bool, room_peers: Vec<String> }` — first message from both sides; callee replies with `Hello` to accept or `Decline`. `room_id` (`[u8; 16]`) is created by whoever answers a fresh 1:1 call; knowing `room_id` lets a newcomer join the mesh without ringing every member. `rejoin: true` distinguishes mesh/reconnect dials from fresh invites so a peer who already left declines with `"the call is over"` instead of ringing. `room_peers` lists other members already in the room for the incoming-call prompt.
   - `Decline { reason: String }`
-  - `ScreenShareStarted { width: u32, height: u32, fps: u32, audio: bool }` — notifies peer, resets the peer's video receiver generation (discarding queued frames from any earlier share), and resets shared-audio playback state.
+  - `ScreenShareStarted { width: u32, height: u32, fps: u32, audio: bool }` — notifies peers that the sender is sharing (and resets receiver/share-audio state if already watching them). Peers reply with `WatchShare(true)` to receive video and shared audio.
   - `ScreenShareStopped` — stops remote share view and resets shared-audio state.
-  - `RequestKeyframe` — receiver requests an IDR keyframe to recover from decode errors or frame gaps.
+  - `RequestKeyframe` — receiver requests an IDR keyframe to recover from decode errors or frame gaps (sent only to the currently watched sharer).
   - `Muted(bool)` — peer mic mute indicator.
   - `Ping(u64)` / `Pong(u64)` — application-level RTT probe.
-  - `Bye` — polite hang-up before closing.
+  - `Bye` — polite hang-up before closing (removes only that peer from a group room).
   - `VideoDecoders(Vec<VideoCodec>)` — codecs this peer can decode, best-first. Sent once per connection after call establishment; until received, assume `[H264]`.
+  - `Roster { room_id: RoomId, members: Vec<PeerMember> }` — full list of connected members (`id`, optional `ticket`, `display_name`), capped on receipt at `MAX_ROSTER_MEMBERS = MAX_ROOM_SIZE` with names/tickets sanitized. Sent whenever a member connects so all peers form a full mesh.
+  - `WatchShare(bool)` — tells a sharer whether we want their screen share. Video streams and shared-audio datagrams are sent **only** to peers that sent `WatchShare(true)`.
+
+### Mesh Formation, Glare & Per-Peer Reconnect
+
+- **Deterministic mesh dialing:** When a peer learns about an unknown member via `Roster`, the side with the lower endpoint ID (`my_id < peer_id`) dials immediately (`delay = 0`); the higher ID waits `MESH_FALLBACK = 5 s` before dialing in case the lower ID couldn't reach it.
+- **Glare resolution (`keep_own_dial`):** If both sides connect at once, the lower ID keeps its outgoing connection once `Hello` has been sent and closes the duplicate incoming connection; the higher ID accepts the lower ID's connection, so exactly one link survives.
+- **Ghost-redial prevention:** Cleanly leaving or timed-out peers are recorded in a `LEFT_PEER_TTL = 30 s` tombstone set so stale `Roster` broadcasts do not redial them.
+- **Per-peer reconnect:** Unexpected disconnects enter `Reconnecting` for `RECONNECT_WINDOW = 30 s` per peer (`my_id < peer_id` redials with `rejoin: true`, alternating ticket and bare ID). The room stays in `Phase::InCall` as long as at least one peer remains connected.
 
 ### 2. Audio (Unreliable QUIC Datagrams)
 
@@ -52,7 +62,7 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
   - `flags` bit `0`: `1` = IDR keyframe, `0` = delta frame.
   - `flags` bits `1..=3`: `VideoCodec` (`0 = H264`, `1 = Hevc`, `2 = Av1`).
   - Payload: H.264/HEVC Annex B or AV1 OBUs. Bounded by `MAX_VIDEO_FRAME_LEN = 16 MiB`. Recoverable keyframes must carry in-band codec configuration (SPS / VPS+SPS / AV1 sequence header OBU; `win/encoder.rs` prepends `MF_MT_MPEG_SEQUENCE_HEADER` when a hardware encoder omits it).
-- **Codec negotiation:** Sender chooses `VideoCodec::best_common(our_hw_encoders, peer_decoders)` in preference order **`AV1 → HEVC → H.264`** (falling back to H.264 if no common hardware codec exists). Receiver selects/recreates its decoder based on each keyframe's `codec` field.
+- **Codec negotiation:** Sender chooses `VideoCodec::best_common_all(our_hw_encoders, connected_peer_decoders)` in preference order **`AV1 → HEVC → H.264`** (falling back to H.264 if any peer lacks hardware decode for a newer codec). Receiver selects/recreates its decoder based on each keyframe's `codec` field.
 - **Stale-frame dropping (sender, `crates/net/src/tasks.rs`):**
   - Queued batch coalescing: if multiple frames queue before dispatch, keep only the newest frame (plus the newest keyframe if the newest frame isn't one).
   - In-flight stream reset (`VIDEO_RESET_CODE = 0x10`): if an earlier non-keyframe stream is still unacknowledged when a newer frame arrives, reset it when either:
@@ -62,11 +72,11 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
   - Keyframes are allowed to finish unless superseded by a newer keyframe. Healthy in-flight frames superseded by a new keyframe are counted in `video_tx_inflight_reset_keyframe` (and total `video_tx_inflight_reset`), but excluded from `video_frames_dropped` so recovery keyframes don't trigger false congestion cuts in `BitrateController`.
   - *Why not reset immediately on next frame?* At 30–60 fps, every frame is still in flight when the next frame arrives whenever RTT > 17–33 ms; resetting prematurely would destroy the decode chain.
 - **In-order sending (stream priorities):** each frame's stream gets a priority one lower than the frame before it (starting at `0`, back to `0` whenever nothing is in flight), so frames go out whole and in order. noq round-robins streams of equal priority: later deltas overtook a keyframe still being sent, the receiver gave up waiting for it, and the keyframe it asked for reset the one already on the way. Control (`10`) stays ahead of all video.
-- **Keyframe requests (sender, `crates/video/src/sharer.rs`):** `RequestKeyframe` is ignored while the sender's last keyframe is still on its way over the link or finished less than `200 ms` ago (`KEYFRAME_REQUEST_SLACK`): the request was sent before the viewer could have that keyframe, and a new one would reset it in flight. The receiver asks again (every ~500 ms) if it still needs one.
+- **Keyframe requests (sender, `crates/video/src/sharer.rs`):** `RequestKeyframe` is ignored while the sender's last keyframe is still on its way over the link or finished less than `200 ms` ago (`KEYFRAME_REQUEST_SLACK`): the request was sent before the viewer could have that keyframe, and a new one would reset it in flight. The receiver asks again (every ~500 ms) if it still needs one. When a new viewer starts watching (`WatchShare(true)`), `ScreenSharer::force_keyframe()` emits an IDR immediately without waiting for `KEYFRAME_REQUEST_SLACK`, because that viewer was never sent the previous keyframe.
 - **Gap recovery (receiver, `crates/video/src/decoder.rs`):**
   - Drops stale/duplicate frames at or before the last decoded `frame_id`, except when a stream restart is detected (a `frame_id == 0` keyframe well behind `expected`, or 30 consecutive stale frames without forward progress), in which case stream tracking resets and requests a keyframe if needed.
   - Newer keyframes decode immediately (preserving a same-codec decoder when in order, flushing reference state on discontinuity/recovery, immediately retrying once on a fresh decoder if a reused decoder rejects a keyframe, and recreating the decoder on codec changes, decode errors, or silent output stalls after 16 consecutive empty decodes).
-  - Resets receiver generation and drops the decoder on `ScreenShareStarted` and `ScreenShareStopped` (`VideoReceiver::reset`) so queued frames from an older share are discarded and GPU resources are released immediately. If a hardware (DXVA) decoder panics, or repeatedly fails or stops producing pictures, the receiver decodes that codec on the CPU, unless the CPU decoder returns no pictures, and tries the GPU again now and then (which takes a keyframe request each time). One that never returns is handled by the decoder watchdog (below).
+  - Resets receiver generation and drops the decoder on `ScreenShareStarted` and `ScreenShareStopped`, and when the viewer switches to another peer's share (`VideoReceiver::reset`), so queued frames from an older share, and a picture being decoded at that moment, are discarded and GPU resources are released immediately. If a hardware (DXVA) decoder panics, or repeatedly fails or stops producing pictures, the receiver decodes that codec on the CPU, unless the CPU decoder returns no pictures, and tries the GPU again now and then (which takes a keyframe request each time). One that never returns is handled by the decoder watchdog (below).
   - Holds delta frames it can't decode yet, whether they are ahead of a gap or overtook the keyframe they follow, and decodes them all as soon as the missing frame arrives. A lost packet costs its frame about 9/8 RTT while the frames behind it keep arriving, so the limit is the time a frame is missing, never how many frames are ahead of it. At most 60 frames are held (`MAX_PENDING`; the oldest go first), each for at most 2 s (`PENDING_EXPIRY`).
   - Frames don't say which share they belong to, so a late one from the share before can be held too. A keyframe therefore keeps only the held deltas of its own codec that are 1 to 60 ids ahead of it, and a newer frame replaces a held one with the same id.
   - Calls `RequestKeyframe` (rate-limited to at most once every ~500 ms) when a frame has been missing for `150 ms` (`REORDER_WAIT`) or on a decode error. The missing frame is still accepted until the keyframe arrives.
@@ -74,7 +84,7 @@ Media-over-QUIC style: each encoded access unit gets its own uni stream so frame
 
 ## Bitrate & FPS Adaptation (`crates/video/src/bitrate.rs`)
 
-Polled ~1× per second using `LinkSample { rtt_ms, lost_delta, sent_delta, dropped_frames_delta }`:
+Polled ~1× per second using `LinkSample { rtt_ms, lost_delta, sent_delta, dropped_frames_delta }` aggregated across active watchers (`aggregate_link_sample` takes worst RTT, worst loss ratio, and worst dropped frames; adaptation pauses when 0 peers are watching):
 
 - **Bandwidth budget (`1.5 Mbps` total, `crates/app/src/config.rs`):** voice `VOICE_KBPS = 52` (32 kbps Opus + packet overhead) + screen share (video and its sound) up to `SHARE_MAX_BITRATE_KBPS = 1300` + ~8% QUIC packet overhead ≈ `1.45 Mbps`, under the transport cap. A compile-time assert keeps the share ceiling, voice and overhead within `MAX_SEND_KBPS`.
 - **Audio budget first:** When sharing audio, video bitrate is reduced by `SHARE_AUDIO_KBPS` (~116 kbps), clamped to at least half the target; at the top of the budget video gets ~1184 kbps.

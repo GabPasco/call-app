@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use call_net::ConnStats;
+use call_proto::{MAX_ROOM_SIZE, MAX_ROSTER_MEMBERS, PeerMember, RoomId};
 use call_video::{LinkSample, VideoCodec};
 
+use super::{PeerStatus, Phase};
 use crate::config::{SHARE_MAX_BITRATE_KBPS, SHARE_MIN_BITRATE_KBPS};
 
 /// Shares starting on a relayed path begin below the ceiling so frame 0 doesn't fill
@@ -21,18 +23,32 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RING_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long we try to restore a dropped call.
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+/// How long after the lower id should have dialed the higher one dials itself, in case
+/// the other side can't (see [`mesh_dial_delay`]).
+pub const MESH_FALLBACK: Duration = Duration::from_secs(5);
+/// How long someone who left stays out of the roster: others may still list them.
+pub const LEFT_PEER_TTL: Duration = Duration::from_secs(30);
+
+/// Longest name shown for a peer, in characters.
+pub const MAX_NAME_CHARS: usize = 64;
+/// Longest ticket accepted from a peer. Ours are a few hundred characters.
+pub const MAX_TICKET_LEN: usize = 2048;
 
 /// What the controller is doing, as far as an incoming call is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity<'a> {
+pub enum Activity {
     Idle,
-    /// Ringing, dialing, or in a call with this peer (`None` while dialing before connect).
-    Busy {
-        peer_id: Option<&'a str>,
-    },
-    /// Waiting for `peer_id` to call back after a drop.
-    AwaitingReconnect {
-        peer_id: &'a str,
+    /// Dialing someone, or someone else is ringing here.
+    Busy,
+    /// In a call, connected or reconnecting.
+    InRoom {
+        room_id: RoomId,
+        /// The caller is one of the people in it already (in any state).
+        is_member: bool,
+        /// The caller recently left or was declined in this room (`left_peers` tombstone).
+        was_left: bool,
+        /// People in it, ourselves and those still connecting included.
+        size: usize,
     },
     /// Not ready (still starting).
     Unavailable,
@@ -40,61 +56,253 @@ pub enum Activity<'a> {
 
 /// Inputs for deciding what to do with an incoming call once its `Hello` arrived.
 #[derive(Debug, Clone, Copy)]
-pub struct IncomingCtx<'a> {
-    pub activity: Activity<'a>,
-    pub peer_id: &'a str,
+pub struct IncomingCtx {
+    pub activity: Activity,
     pub peer_version: u16,
     pub our_version: u16,
     pub only_contacts: bool,
     pub is_contact: bool,
+    /// The room the caller is in, if any.
+    pub room_id: Option<RoomId>,
+    /// The caller takes us to be in that room already.
+    pub rejoin: bool,
+    /// The room we last left.
+    pub left_room: Option<RoomId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncomingDecision {
     /// Show the Accept / Decline prompt.
     Ring,
-    /// Same peer coming back after a drop: accept without asking.
+    /// Someone in our room let them in: connect without asking.
+    JoinMesh,
+    /// Someone calls us while we are in a call: ask whether to let them in.
+    JoinRequest,
+    /// Someone in our room (re)connecting: accept without asking.
     Resume,
     Decline(String),
 }
 
-pub fn decide_incoming(ctx: IncomingCtx<'_>) -> IncomingDecision {
+/// Decline reasons shown to the caller.
+const BUSY: &str = "busy in another call";
+const FULL: &str = "the call is full";
+const CONTACTS_ONLY: &str = "only accepting calls from contacts";
+const CALL_OVER: &str = "the call is over";
+
+pub fn decide_incoming(ctx: IncomingCtx) -> IncomingDecision {
     if ctx.peer_version != ctx.our_version {
         return IncomingDecision::Decline(format!(
             "incompatible app version (they use protocol v{}, we use v{})",
             ctx.peer_version, ctx.our_version
         ));
     }
+    let decline = |reason: &str| IncomingDecision::Decline(reason.into());
+    let stranger = ctx.only_contacts && !ctx.is_contact;
     match ctx.activity {
-        Activity::AwaitingReconnect { peer_id } if peer_id == ctx.peer_id => {
-            IncomingDecision::Resume
+        Activity::Unavailable => decline("not ready yet"),
+        Activity::Busy => decline(BUSY),
+        Activity::InRoom {
+            room_id,
+            is_member,
+            was_left,
+            size,
+        } => match ctx.room_id {
+            // They are in another call and want us there: two calls can't merge.
+            Some(theirs) if theirs != room_id => decline(BUSY),
+            // Also when the old connection still looks alive here, or their app was
+            // restarted and forgot the room.
+            _ if is_member => IncomingDecision::Resume,
+            // Someone who recently left cannot silently re-enter via `JoinMesh`; require
+            // explicit approval (and respect contacts-only) unless re-invited by us.
+            Some(_) if was_left => {
+                if stranger {
+                    decline(CONTACTS_ONLY)
+                } else if size >= MAX_ROOM_SIZE {
+                    decline(FULL)
+                } else {
+                    IncomingDecision::JoinRequest
+                }
+            }
+            // The room id is proof that a member let them in.
+            Some(_) if size >= MAX_ROOM_SIZE => decline(FULL),
+            Some(_) => IncomingDecision::JoinMesh,
+            None if stranger => decline(CONTACTS_ONLY),
+            None if size >= MAX_ROOM_SIZE => decline(FULL),
+            None => IncomingDecision::JoinRequest,
+        },
+        // They didn't hear us leave: don't ring for a call we just ended.
+        Activity::Idle if ctx.rejoin && ctx.room_id.is_some() && ctx.room_id == ctx.left_room => {
+            decline(CALL_OVER)
         }
-        // The peer redialed before we noticed the old connection died.
-        Activity::Busy { peer_id: Some(p) } if p == ctx.peer_id => IncomingDecision::Resume,
-        Activity::Busy { .. } | Activity::AwaitingReconnect { .. } => {
-            IncomingDecision::Decline("busy in another call".into())
-        }
-        Activity::Unavailable => IncomingDecision::Decline("not ready yet".into()),
-        Activity::Idle if ctx.only_contacts && !ctx.is_contact => {
-            IncomingDecision::Decline("only accepting calls from contacts".into())
-        }
+        Activity::Idle if stranger => decline(CONTACTS_ONLY),
         Activity::Idle => IncomingDecision::Ring,
     }
 }
 
-/// What to do when an established call's connection closes.
+/// Which side of a pair in the same room dials the other, so that only one does: the
+/// one with the lower id.
+pub fn should_dial_mesh_peer(my_id: &str, peer_id: &str) -> bool {
+    my_id < peer_id
+}
+
+/// When to dial someone who just appeared in our room. The higher id waits a little and
+/// then dials too: the other side may not know about us, or still hold us for gone.
+pub fn mesh_dial_delay(my_id: &str, peer_id: &str) -> Duration {
+    if should_dial_mesh_peer(my_id, peer_id) {
+        Duration::ZERO
+    } else {
+        MESH_FALLBACK
+    }
+}
+
+/// Both sides dialed each other at once. Whether to keep our connection and refuse
+/// theirs: only if ours got as far as our `Hello` and we are the side that dials. The
+/// other side then decides the opposite, so exactly one connection survives.
+pub fn keep_own_dial(my_id: &str, peer_id: &str, hello_sent: bool) -> bool {
+    hello_sent && should_dial_mesh_peer(my_id, peer_id)
+}
+
+/// A peer-supplied name, safe to show: no control, BiDi override, zero-width, or
+/// line/paragraph separator characters; bounded length.
+pub fn clean_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
+    name.trim().chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// Whether `reason` from a peer's `Control::Decline` during mesh connect is transient
+/// (e.g. they haven't processed their own `Hello` yet and are still in `Ringing`).
+pub fn is_transient_mesh_decline(reason: &str) -> bool {
+    matches!(reason, BUSY | "not ready yet")
+}
+
+/// Normalize a peer's announced decoder list: unique entries in preference order,
+/// always including H.264, bounded to `VideoCodec::PREFERENCE.len()` (3 items).
+pub fn normalize_decoders(codecs: &[VideoCodec]) -> Vec<VideoCodec> {
+    VideoCodec::PREFERENCE
+        .into_iter()
+        .filter(|c| *c == VideoCodec::H264 || codecs.contains(c))
+        .collect()
+}
+
+/// Whether `id` is a canonical, valid peer endpoint ID (not a ticket or arbitrary bytes).
+pub fn is_valid_peer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_TICKET_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && call_net::target_id(id).ok().as_deref() == Some(id)
+}
+
+/// A peer-supplied ticket, dropped unless it is a valid `EndpointTicket` for `peer_id`
+/// with safe addresses (trusted relays, bounded IPs, no loopback/link-local unless `allow_local`).
+/// Bare peer IDs return `None` so they never occupy `p.ticket` and block a real ticket upgrade.
+pub fn clean_ticket_for(peer_id: &str, ticket: Option<String>, allow_local: bool) -> Option<String> {
+    let t = clean_ticket(ticket)?;
+    call_net::sanitize_peer_ticket(&t, peer_id, allow_local)
+}
+
+/// A peer-supplied ticket, dropped unless it could be one.
+pub fn clean_ticket(ticket: Option<String>) -> Option<String> {
+    ticket.filter(|t| {
+        !t.is_empty() && t.len() <= MAX_TICKET_LEN && t.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The people in a received roster we still have to connect to: not us, nobody we
+/// already have (`known`, in any state) or who just left, only valid endpoint IDs,
+/// and no more than fit in the room. Names and tickets come out cleaned (with tickets
+/// cryptographically verified to match each member's `id`).
+pub fn reconcile_roster(
+    my_id: &str,
+    known: &[&str],
+    left: &[&str],
+    members: &[PeerMember],
+    allow_local: bool,
+) -> Vec<PeerMember> {
+    let room_left = (MAX_ROOM_SIZE - 1).saturating_sub(known.len());
+    let mut new: Vec<PeerMember> = Vec::new();
+    for m in members.iter().take(MAX_ROSTER_MEMBERS) {
+        let id = m.id.as_str();
+        if new.len() >= room_left {
+            break;
+        }
+        if !is_valid_peer_id(id)
+            || id == my_id
+            || known.contains(&id)
+            || left.contains(&id)
+            || new.iter().any(|n| n.id == id)
+        {
+            continue;
+        }
+        new.push(PeerMember {
+            id: m.id.clone(),
+            ticket: clean_ticket_for(id, m.ticket.clone(), allow_local),
+            display_name: clean_name(&m.display_name),
+        });
+    }
+    new
+}
+
+/// Which screen share to watch, given who shares (in the order they started): stay with
+/// the current one, else the first.
+pub fn choose_watched_share(current: Option<&str>, sharers: &[&str]) -> Option<String> {
+    current
+        .filter(|c| sharers.contains(c))
+        .or_else(|| sharers.first().copied())
+        .map(str::to_string)
+}
+
+/// The app-wide phase while in a room. One live connection is enough to be in a call;
+/// the room as a whole reconnects when only dropped connections are left.
+pub fn room_phase(statuses: &[PeerStatus]) -> Phase {
+    let deadline = statuses.iter().filter_map(|s| match s {
+        PeerStatus::Reconnecting { deadline } => Some(*deadline),
+        _ => None,
+    });
+    match deadline.max() {
+        Some(deadline) if !statuses.contains(&PeerStatus::Connected) => {
+            Phase::Reconnecting { deadline }
+        }
+        _ => Phase::InCall,
+    }
+}
+
+/// "Bob", "Bob, Carol", "Bob, Carol +2": as many names as `max`, then a count.
+pub fn join_names<S: AsRef<str>>(names: &[S], max: usize) -> String {
+    let shown: Vec<&str> = names.iter().take(max.max(1)).map(AsRef::as_ref).collect();
+    let mut text = shown.join(", ");
+    if names.len() > shown.len() {
+        text.push_str(&format!(" +{}", names.len() - shown.len()));
+    }
+    text
+}
+
+/// What to do when the connection to someone in our room closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
-    /// Clean end (the peer said Bye, or we hung up).
+    /// Clean end: they said Bye.
     End,
-    /// We dialed: redial until the window ends.
+    /// Our side dials (see [`should_dial_mesh_peer`]): redial until the window ends.
     Redial,
-    /// They dialed: wait for them to call back.
+    /// Their side dials: wait for them to call back.
     WaitForPeer,
 }
 
-pub fn on_close(got_bye: bool, we_are_caller: bool) -> CloseAction {
-    match (got_bye, we_are_caller) {
+pub fn on_close(got_bye: bool, we_dial: bool) -> CloseAction {
+    match (got_bye, we_dial) {
         (true, _) => CloseAction::End,
         (false, true) => CloseAction::Redial,
         (false, false) => CloseAction::WaitForPeer,
@@ -129,7 +337,25 @@ pub fn loss_pct(sample: &LinkSample) -> f32 {
     }
 }
 
-/// Bytes over an interval → kilobits per second.
+/// One sample for the whole audience of a share, which is encoded once for everybody:
+/// the worst of each measure, so it adapts to the weakest link. `None` when nobody
+/// watches (nothing to adapt to).
+pub fn aggregate_link_sample(watchers: &[LinkSample]) -> Option<LinkSample> {
+    let ratio = |s: &LinkSample| match s.sent_delta {
+        0 => 0.0,
+        sent => s.lost_delta as f64 / sent as f64,
+    };
+    let lossiest = watchers
+        .iter()
+        .max_by(|a, b| ratio(a).total_cmp(&ratio(b)))?;
+    Some(LinkSample {
+        rtt_ms: watchers.iter().map(|s| s.rtt_ms).max()?,
+        lost_delta: lossiest.lost_delta,
+        sent_delta: lossiest.sent_delta,
+        dropped_frames_delta: watchers.iter().map(|s| s.dropped_frames_delta).max()?,
+    })
+}
+
 /// The video's share of a `total_kbps` link budget when the share's audio (about
 /// [`call_audio::SHARE_AUDIO_KBPS`]) rides along: what is left, but never less than half.
 pub fn video_kbps(total_kbps: u32, with_audio: bool) -> u32 {
@@ -141,6 +367,7 @@ pub fn video_kbps(total_kbps: u32, with_audio: bool) -> u32 {
         .max(total_kbps / 2)
 }
 
+/// Bytes over an interval → kilobits per second.
 pub fn kbps(bytes: u64, interval: Duration) -> u32 {
     let secs = interval.as_secs_f64();
     if secs <= 0.0 {
@@ -181,20 +408,21 @@ pub fn short_id(id: &str) -> String {
     }
 }
 
-/// Pick the codec for a screen share: honor `preferred` when both sides support it,
-/// otherwise pick the best common codec.
-pub fn choose_share_codec(
+/// Pick the codec for a screen share, which is encoded once for everyone in the call:
+/// honor `preferred` when we can encode it and every one of `peers` can decode it,
+/// otherwise the best codec common to all.
+pub fn choose_group_share_codec(
     preferred: Option<VideoCodec>,
     ours: &[VideoCodec],
-    theirs: &[VideoCodec],
+    peers: &[&[VideoCodec]],
 ) -> VideoCodec {
     if let Some(c) = preferred
         && ours.contains(&c)
-        && theirs.contains(&c)
+        && peers.iter().all(|p| p.contains(&c))
     {
         return c;
     }
-    VideoCodec::best_common(ours, theirs)
+    VideoCodec::best_common_all(ours, peers)
 }
 
 /// Compute `(start_kbps, max_kbps)` for a screen share (video and its sound together)
@@ -286,15 +514,34 @@ pub fn format_duration(d: Duration) -> String {
 mod tests {
     use super::*;
 
-    fn ctx<'a>(activity: Activity<'a>) -> IncomingCtx<'a> {
+    const ROOM: RoomId = [7; 16];
+    const OTHER_ROOM: RoomId = [8; 16];
+
+    fn ctx(activity: Activity) -> IncomingCtx {
         IncomingCtx {
             activity,
-            peer_id: "peer",
             peer_version: 1,
             our_version: 1,
             only_contacts: false,
             is_contact: false,
+            room_id: None,
+            rejoin: false,
+            left_room: None,
         }
+    }
+
+    /// In `ROOM` with `size` people, the caller being one of them if `is_member`.
+    fn in_room(is_member: bool, size: usize) -> Activity {
+        Activity::InRoom {
+            room_id: ROOM,
+            is_member,
+            was_left: false,
+            size,
+        }
+    }
+
+    fn declines_with(c: IncomingCtx, text: &str) -> bool {
+        matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains(text))
     }
 
     #[test]
@@ -309,40 +556,140 @@ mod tests {
         assert!(
             matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("version"))
         );
-        // Even a reconnecting peer must match versions.
-        let mut c = ctx(Activity::AwaitingReconnect { peer_id: "peer" });
-        c.peer_version = 2;
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
+        // Even someone reconnecting, or let in by the others, must match versions.
+        for activity in [in_room(true, 2), in_room(false, 2)] {
+            let mut c = ctx(activity);
+            c.room_id = Some(ROOM);
+            c.rejoin = true;
+            c.peer_version = 2;
+            assert!(declines_with(c, "version"));
+        }
     }
 
     #[test]
-    fn incoming_busy_declines_other_peers() {
-        let c = ctx(Activity::Busy {
-            peer_id: Some("someone-else"),
-        });
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(r) if r.contains("busy")));
-        let c = ctx(Activity::Busy { peer_id: None });
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
-        let c = ctx(Activity::AwaitingReconnect {
-            peer_id: "someone-else",
-        });
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
-        let c = ctx(Activity::Unavailable);
-        assert!(matches!(decide_incoming(c), IncomingDecision::Decline(_)));
+    fn incoming_declined_while_dialing_ringing_or_starting() {
+        assert!(declines_with(ctx(Activity::Busy), "busy"));
+        let invite = IncomingCtx {
+            room_id: Some(ROOM),
+            ..ctx(Activity::Busy)
+        };
+        assert!(declines_with(invite, "busy"));
+        assert!(declines_with(ctx(Activity::Unavailable), "not ready"));
     }
 
     #[test]
-    fn incoming_same_peer_resumes() {
+    fn incoming_member_resumes() {
+        let rejoin = IncomingCtx {
+            room_id: Some(ROOM),
+            rejoin: true,
+            ..ctx(in_room(true, 2))
+        };
+        assert_eq!(decide_incoming(rejoin), IncomingDecision::Resume);
+        // Their app was restarted and calls as if for the first time.
         assert_eq!(
-            decide_incoming(ctx(Activity::AwaitingReconnect { peer_id: "peer" })),
+            decide_incoming(ctx(in_room(true, 2))),
             IncomingDecision::Resume
         );
+        // A full room doesn't keep out someone who is in it, contact or not.
+        let full = IncomingCtx {
+            only_contacts: true,
+            ..ctx(in_room(true, MAX_ROOM_SIZE))
+        };
+        assert_eq!(decide_incoming(full), IncomingDecision::Resume);
+    }
+
+    #[test]
+    fn incoming_with_our_room_id_joins_the_mesh() {
+        let c = IncomingCtx {
+            room_id: Some(ROOM),
+            rejoin: true,
+            // Someone in the room let them in, so our own filter doesn't apply.
+            only_contacts: true,
+            ..ctx(in_room(false, MAX_ROOM_SIZE - 1))
+        };
+        assert_eq!(decide_incoming(c), IncomingDecision::JoinMesh);
+        let full = IncomingCtx {
+            activity: in_room(false, MAX_ROOM_SIZE),
+            ..c
+        };
+        assert!(declines_with(full, "full"));
+    }
+
+    #[test]
+    fn incoming_from_recently_left_peer_cannot_silently_join_mesh() {
+        let mut c = IncomingCtx {
+            room_id: Some(ROOM),
+            rejoin: true,
+            activity: Activity::InRoom {
+                room_id: ROOM,
+                is_member: false,
+                was_left: true,
+                size: 2,
+            },
+            ..ctx(in_room(false, 2))
+        };
+        assert_eq!(decide_incoming(c), IncomingDecision::JoinRequest);
+        c.only_contacts = true;
+        assert!(declines_with(c, "contacts"));
+        c.is_contact = true;
+        assert_eq!(decide_incoming(c), IncomingDecision::JoinRequest);
+    }
+
+    #[test]
+    fn incoming_while_in_a_call_asks_to_join() {
+        let c = ctx(in_room(false, 2));
+        assert_eq!(decide_incoming(c), IncomingDecision::JoinRequest);
         assert_eq!(
-            decide_incoming(ctx(Activity::Busy {
-                peer_id: Some("peer")
-            })),
-            IncomingDecision::Resume
+            decide_incoming(ctx(in_room(false, MAX_ROOM_SIZE - 1))),
+            IncomingDecision::JoinRequest
         );
+        assert!(declines_with(ctx(in_room(false, MAX_ROOM_SIZE)), "full"));
+        let stranger = IncomingCtx {
+            only_contacts: true,
+            ..c
+        };
+        assert!(declines_with(stranger, "contacts"));
+        let contact = IncomingCtx {
+            is_contact: true,
+            ..stranger
+        };
+        assert_eq!(decide_incoming(contact), IncomingDecision::JoinRequest);
+    }
+
+    #[test]
+    fn incoming_from_another_room_is_busy() {
+        for is_member in [false, true] {
+            let c = IncomingCtx {
+                room_id: Some(OTHER_ROOM),
+                ..ctx(in_room(is_member, 2))
+            };
+            assert!(declines_with(c, "busy"));
+        }
+    }
+
+    #[test]
+    fn incoming_for_a_room_we_left_does_not_ring() {
+        let c = IncomingCtx {
+            room_id: Some(ROOM),
+            rejoin: true,
+            left_room: Some(ROOM),
+            ..ctx(Activity::Idle)
+        };
+        assert!(declines_with(c, "over"));
+        // Being invited back does ring.
+        let invite = IncomingCtx { rejoin: false, ..c };
+        assert_eq!(decide_incoming(invite), IncomingDecision::Ring);
+        // So does a call we can't have left (our app was restarted).
+        let restarted = IncomingCtx {
+            left_room: None,
+            ..c
+        };
+        assert_eq!(decide_incoming(restarted), IncomingDecision::Ring);
+        let plain = IncomingCtx {
+            rejoin: true,
+            ..ctx(Activity::Idle)
+        };
+        assert_eq!(decide_incoming(plain), IncomingDecision::Ring);
     }
 
     #[test]
@@ -354,6 +701,219 @@ mod tests {
         );
         c.is_contact = true;
         assert_eq!(decide_incoming(c), IncomingDecision::Ring);
+    }
+
+    #[test]
+    fn exactly_one_side_of_a_pair_dials() {
+        assert!(should_dial_mesh_peer("a", "b"));
+        assert!(!should_dial_mesh_peer("b", "a"));
+        assert!(!should_dial_mesh_peer("a", "a"));
+        assert_eq!(mesh_dial_delay("a", "b"), Duration::ZERO);
+        assert_eq!(mesh_dial_delay("b", "a"), MESH_FALLBACK);
+    }
+
+    #[test]
+    fn glare_keeps_exactly_one_connection() {
+        // Both said hello on their own connection: the lower id's survives on both sides.
+        assert!(keep_own_dial("a", "b", true));
+        assert!(!keep_own_dial("b", "a", true));
+        // Ours isn't up yet: take theirs, whoever is lower.
+        assert!(!keep_own_dial("a", "b", false));
+        assert!(!keep_own_dial("b", "a", false));
+    }
+
+    async fn test_node_id_and_ticket(seed: u8) -> (String, String) {
+        let node = call_net::Node::bind_local(Some([seed; 32])).await.unwrap();
+        let id = node.id();
+        let ticket = node.ticket().await.unwrap();
+        node.shutdown().await;
+        (id, ticket)
+    }
+
+    fn member_with(id: &str, ticket: Option<String>, name: &str) -> PeerMember {
+        PeerMember {
+            id: id.into(),
+            ticket,
+            display_name: name.into(),
+        }
+    }
+
+    fn ids(members: &[PeerMember]) -> Vec<&str> {
+        members.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn roster_yields_only_new_people() {
+        let (me, _) = test_node_id_and_ticket(1).await;
+        let (a, ta) = test_node_id_and_ticket(2).await;
+        let (b, tb) = test_node_id_and_ticket(3).await;
+        let (gone, tg) = test_node_id_and_ticket(4).await;
+        let (c, tc) = test_node_id_and_ticket(5).await;
+        let members = [
+            member_with(&me, None, "Me"),
+            member_with(&a, Some(ta), "A"),
+            member_with(&b, Some(tb.clone()), "B"),
+            member_with(&gone, Some(tg), "Gone"),
+            member_with(&c, Some(tc.clone()), "C"),
+            member_with(&b, Some(tb.clone()), "B dup"),
+        ];
+        let new = reconcile_roster(&me, &[&a], &[&gone], &members, true);
+        assert_eq!(
+            new,
+            vec![
+                member_with(&b, Some(tb), "B"),
+                member_with(&c, Some(tc), "C"),
+            ]
+        );
+        assert!(reconcile_roster(&me, &[&a, &b, &c], &[&gone], &members, true).is_empty());
+        assert!(reconcile_roster(&me, &[], &[], &[], true).is_empty());
+        // Once the tombstone expired they can come back.
+        assert_eq!(
+            ids(&reconcile_roster(&me, &[&a, &b, &c], &[], &members, true)),
+            [gone.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn roster_is_bounded_by_the_room() {
+        let (me, _) = test_node_id_and_ticket(10).await;
+        let mut many = Vec::new();
+        for seed in 11..25u8 {
+            let (id, ticket) = test_node_id_and_ticket(seed).await;
+            many.push(member_with(&id, Some(ticket), &format!("P{seed}")));
+        }
+        assert_eq!(
+            reconcile_roster(&me, &[], &[], &many, true).len(),
+            MAX_ROOM_SIZE - 1
+        );
+        let known: Vec<String> = (0..MAX_ROOM_SIZE - 2).map(|i| format!("k{i}")).collect();
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert_eq!(
+            ids(&reconcile_roster(&me, &known, &[], &many, true)),
+            [many[0].id.as_str()]
+        );
+        let full = [known.as_slice(), &["x"]].concat();
+        assert!(reconcile_roster(&me, &full, &[], &many, true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn roster_names_ids_and_tickets_are_verified_and_cleaned() {
+        let (me, _) = test_node_id_and_ticket(30).await;
+        let (alice, alice_ticket) = test_node_id_and_ticket(31).await;
+        let (eve, eve_ticket) = test_node_id_and_ticket(32).await;
+
+        // Valid member ID with oversized ticket and control-char name: ticket dropped, name cleaned.
+        let hostile = PeerMember {
+            id: alice.clone(),
+            ticket: Some("x".repeat(MAX_TICKET_LEN + 1)),
+            display_name: format!(" \u{7}{}\n", "é".repeat(500)),
+        };
+        let new = reconcile_roster(&me, &[], &[], &[hostile], true);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].ticket, None);
+        assert_eq!(new[0].display_name, "é".repeat(MAX_NAME_CHARS));
+
+        // Spoofed ticket: Eve's ticket attached to Alice's ID must be dropped!
+        let spoofed = PeerMember {
+            id: alice.clone(),
+            ticket: Some(eve_ticket.clone()),
+            display_name: "Alice".into(),
+        };
+        let new = reconcile_roster(&me, &[], &[], &[spoofed], true);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].id, alice);
+        assert_eq!(new[0].ticket, None);
+
+        // Matching local ticket is kept when allow_local=true, dropped when allow_local=false.
+        assert_eq!(
+            clean_ticket_for(&alice, Some(alice_ticket.clone()), true),
+            Some(alice_ticket.clone())
+        );
+        assert_eq!(clean_ticket_for(&alice, Some(alice_ticket.clone()), false), None);
+        assert_eq!(clean_ticket_for(&alice, Some(eve_ticket), true), None);
+        // Bare IDs are not tickets (so they don't occupy `p.ticket` and block ticket upgrades).
+        assert_eq!(clean_ticket_for(&alice, Some(alice.clone()), true), None);
+        assert_eq!(clean_ticket_for(&alice, Some(eve), true), None);
+
+        // Invalid / non-canonical / ticket-as-id / oversized member IDs are rejected.
+        let bad_ids = [
+            member_with("", None, "Empty"),
+            member_with("not-a-valid-endpoint-id", None, "Bad"),
+            member_with(&alice_ticket, None, "TicketAsId"),
+            member_with(&"a".repeat(10_000), None, "Huge"),
+        ];
+        assert!(reconcile_roster(&me, &[], &[], &bad_ids, true).is_empty());
+
+        assert_eq!(clean_name(" \t "), "");
+        assert_eq!(clean_name("Ana\r\nMaria"), "AnaMaria");
+        assert_eq!(clean_name("A\u{202E}lice\u{200B}\u{FEFF}\u{2028}B"), "AliceB");
+        assert_eq!(clean_ticket(Some("endpointab12".into())), Some("endpointab12".into()));
+        assert_eq!(clean_ticket(Some("with space".into())), None);
+        assert_eq!(clean_ticket(Some(String::new())), None);
+        assert_eq!(clean_ticket(None), None);
+    }
+
+    #[test]
+    fn transient_mesh_declines_and_decoder_normalization() {
+        assert!(is_transient_mesh_decline("busy in another call"));
+        assert!(is_transient_mesh_decline("not ready yet"));
+        assert!(!is_transient_mesh_decline("the call is over"));
+        assert!(!is_transient_mesh_decline("the call is full"));
+        assert!(!is_transient_mesh_decline("declined"));
+
+        use VideoCodec::{Av1, H264, Hevc};
+        assert_eq!(normalize_decoders(&[]), vec![H264]);
+        let flood = vec![Av1; 10_000];
+        assert_eq!(normalize_decoders(&flood), vec![Av1, H264]);
+        assert_eq!(
+            normalize_decoders(&[H264, Hevc, Av1, Hevc]),
+            vec![Av1, Hevc, H264]
+        );
+    }
+
+    #[test]
+    fn watched_share_is_sticky_and_falls_back() {
+        // Nobody shares; the first sharer is picked up.
+        assert_eq!(choose_watched_share(None, &[]), None);
+        assert_eq!(choose_watched_share(None, &["bob"]).as_deref(), Some("bob"));
+        // Another share doesn't take over, wherever it is in the list.
+        for sharers in [["bob", "carol"], ["carol", "bob"]] {
+            assert_eq!(
+                choose_watched_share(Some("bob"), &sharers).as_deref(),
+                Some("bob")
+            );
+        }
+        // The watched one stopped or left.
+        assert_eq!(
+            choose_watched_share(Some("bob"), &["carol", "dan"]).as_deref(),
+            Some("carol")
+        );
+        assert_eq!(choose_watched_share(Some("bob"), &[]), None);
+    }
+
+    #[test]
+    fn room_reconnects_only_when_nobody_is_connected() {
+        use std::time::Instant;
+        let deadline = Instant::now() + RECONNECT_WINDOW;
+        let later = deadline + Duration::from_secs(5);
+        let dropped = PeerStatus::Reconnecting { deadline };
+        assert_eq!(room_phase(&[PeerStatus::Connected, dropped]), Phase::InCall);
+        assert_eq!(room_phase(&[dropped]), Phase::Reconnecting { deadline });
+        assert_eq!(
+            room_phase(&[dropped, PeerStatus::Reconnecting { deadline: later }]),
+            Phase::Reconnecting { deadline: later }
+        );
+        // Waiting for someone to answer or connect is not reconnecting.
+        assert_eq!(room_phase(&[PeerStatus::Ringing]), Phase::InCall);
+        assert_eq!(room_phase(&[PeerStatus::Connecting]), Phase::InCall);
+    }
+
+    #[test]
+    fn names_are_joined_and_counted() {
+        assert_eq!(join_names::<&str>(&[], 2), "");
+        assert_eq!(join_names(&["Bob"], 2), "Bob");
+        assert_eq!(join_names(&["Bob", "Carol"], 2), "Bob, Carol");
+        assert_eq!(join_names(&["Bob", "Carol", "Dan", "Eve"], 2), "Bob, Carol +2");
     }
 
     #[test]
@@ -391,6 +951,36 @@ mod tests {
         assert_eq!(loss_pct(&s), 0.0);
         let s = link_sample(None, &b);
         assert_eq!(s.sent_delta, 0);
+    }
+
+    #[test]
+    fn share_adapts_to_the_worst_watching_link() {
+        assert!(aggregate_link_sample(&[]).is_none(), "nobody watches");
+        let sample = |rtt_ms, lost_delta, sent_delta, dropped_frames_delta| LinkSample {
+            rtt_ms,
+            lost_delta,
+            sent_delta,
+            dropped_frames_delta,
+        };
+        let one = aggregate_link_sample(&[sample(30, 1, 100, 2)]).unwrap();
+        assert_eq!(
+            (one.rtt_ms, one.lost_delta, one.sent_delta, one.dropped_frames_delta),
+            (30, 1, 100, 2)
+        );
+        // Each measure from the link that is worst at it. Loss is compared as a ratio:
+        // 5 of 50 is worse than 8 of 1000.
+        let worst = aggregate_link_sample(&[
+            sample(20, 8, 1000, 0),
+            sample(90, 0, 0, 1),
+            sample(40, 5, 50, 4),
+        ])
+        .unwrap();
+        assert_eq!(
+            (worst.rtt_ms, worst.lost_delta, worst.sent_delta, worst.dropped_frames_delta),
+            (90, 5, 50, 4)
+        );
+        // An idle link has no loss.
+        assert_eq!(loss_pct(&aggregate_link_sample(&[sample(10, 0, 0, 0)]).unwrap()), 0.0);
     }
 
     #[test]
@@ -442,17 +1032,37 @@ mod tests {
     #[test]
     fn codec_preference_honored_when_supported() {
         let ours = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
-        let theirs = [VideoCodec::Hevc, VideoCodec::H264];
-        assert_eq!(choose_share_codec(None, &ours, &theirs), VideoCodec::Hevc);
+        let theirs: &[VideoCodec] = &[VideoCodec::Hevc, VideoCodec::H264];
         assert_eq!(
-            choose_share_codec(Some(VideoCodec::H264), &ours, &theirs),
+            choose_group_share_codec(None, &ours, &[theirs]),
+            VideoCodec::Hevc
+        );
+        assert_eq!(
+            choose_group_share_codec(Some(VideoCodec::H264), &ours, &[theirs]),
             VideoCodec::H264
         );
         // Preferred codec not supported by peer → falls back to best common.
         assert_eq!(
-            choose_share_codec(Some(VideoCodec::Av1), &ours, &theirs),
+            choose_group_share_codec(Some(VideoCodec::Av1), &ours, &[theirs]),
             VideoCodec::Hevc
         );
+    }
+
+    #[test]
+    fn group_codec_is_one_everybody_decodes() {
+        use VideoCodec::{Av1, H264, Hevc};
+        let ours = [Av1, Hevc, H264];
+        let (all, no_av1, basic): (&[_], &[_], &[_]) = (&[Av1, Hevc, H264], &[Hevc, H264], &[H264]);
+        assert_eq!(choose_group_share_codec(None, &ours, &[all, all]), Av1);
+        assert_eq!(choose_group_share_codec(None, &ours, &[all, no_av1]), Hevc);
+        assert_eq!(choose_group_share_codec(None, &ours, &[all, no_av1, basic]), H264);
+        // One peer without it is enough to overrule the preference.
+        assert_eq!(choose_group_share_codec(Some(Av1), &ours, &[all, no_av1]), Hevc);
+        assert_eq!(choose_group_share_codec(Some(Hevc), &ours, &[all, no_av1]), Hevc);
+        // We can't encode it ourselves.
+        assert_eq!(choose_group_share_codec(Some(Av1), &[Hevc, H264], &[all]), Hevc);
+        // Nobody else here yet: our own best.
+        assert_eq!(choose_group_share_codec(None, &ours, &[]), Av1);
     }
 
     #[test]

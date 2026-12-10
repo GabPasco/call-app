@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
             if line.trim() == "/quit" {
                 break;
             }
-            let msg = Control::Hello { version: call_proto::PROTOCOL_VERSION, display_name: line };
+            let msg = Control::hello(call_proto::PROTOCOL_VERSION, line);
             if tx_call.send_control(msg).is_err() {
                 return;
             }
