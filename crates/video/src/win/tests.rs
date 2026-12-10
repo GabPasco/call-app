@@ -19,9 +19,10 @@ use super::decoder::MfDecoder;
 use super::encoder::{Encoded, HwEncoder};
 use super::vp::Converter;
 use crate::EncodedFrame;
-use crate::decoder::{DecodeState, DecoderChoice, Outcome, ReceiverInner};
+use crate::decoder::{DecodeState, DecoderChoice, Outcome, ReceiverInner, new_decoder};
 use crate::quality::scene::{Canvas, SceneKind};
 use crate::quality::sim::{self, SimConfig, SimEncoder, Source};
+use crate::watchdog::{Step, StepCell};
 
 const W: u32 = 640;
 const H: u32 = 360;
@@ -488,6 +489,26 @@ fn hevc_4k_survives_the_cpu_fallback() {
     }
     eprintln!("{shown} of 40 pictures, at the end from {:?}", st.decoder_name());
     assert!(shown >= 20, "only {shown} pictures");
+}
+
+/// Or the log would name the wrong step when a driver call hangs.
+#[test]
+fn decoders_tell_how_far_they_are() {
+    if !super::decoder::available(VideoCodec::H264) {
+        eprintln!("no Media Foundation H.264 decoder: skipping");
+        return;
+    }
+    let yuv = openh264::formats::YUVBuffer::new(W as usize, H as usize);
+    for prefer_cpu in [false, true] {
+        let mut enc = crate::encoder::H264Encoder::new(W, H, 30, 2000).unwrap();
+        let step = StepCell::default();
+        let mut d = new_decoder(VideoCodec::H264, DecoderChoice::Auto, prefer_cpu, &step).unwrap();
+        for t in 0..3 {
+            step.set(Step::Open);
+            d.decode(&enc.encode(&yuv, t * 33).unwrap().unwrap().data).unwrap();
+            assert_ne!(step.get(), Step::Open, "{}", d.name());
+        }
+    }
 }
 
 /// The viewer's decoder moves from the CPU back to the GPU without a hitch.

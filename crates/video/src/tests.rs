@@ -1,6 +1,6 @@
 //! Encoder/decoder pipeline tests with synthetic frames (no screen capture).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,8 @@ use openh264::formats::YUVBuffer;
 use crate::convert::bgra_to_i420;
 use crate::decoder::{
     DXVA_FALLBACK_FAILURES, DecodeState, DecoderChoice, FrameDecoder, KEYFRAME_REQUEST_INTERVAL,
-    MAX_EMPTY_DECODES, MAX_PENDING, MAX_STUCK_THREADS, MOCK_STEP_LIMIT, Outcome, PENDING_EXPIRY, REORDER_WAIT,
-    ReceiverInner, STALE_RESYNC_THRESHOLD, TRIAL_PICTURES,
+    MAX_EMPTY_DECODES, MAX_PENDING, MAX_STUCK_THREADS, MOCK_STEP_LIMIT, Outcome, PENDING_EXPIRY, QUEUE_LEN,
+    REORDER_WAIT, ReceiverInner, STALE_RESYNC_THRESHOLD, TRIAL_PICTURES, TRIAL_QUEUE_LEN,
 };
 use crate::encoder::H264Encoder;
 use crate::sharer::{IDLE_REPEAT, KEYFRAME_REQUEST_SLACK, Pipeline, REFINE};
@@ -1311,11 +1311,13 @@ fn a_trial_ends_with_its_share() {
         assert!(start.elapsed() < SECS_5, "a decoder is still there");
         std::thread::sleep(Duration::from_millis(2));
     }
-    // The next one has its own trial, which starts from zero.
+    // The next one has its own trial, which starts from zero, with the same keyframe.
     assert_eq!(stuck.new_share().as_deref(), Some("mock-cpu"));
+    let requests = stuck.rx.stats().keyframe_requests;
     let mut stream = Stream { stuck: &stuck, id: 1 };
     stream.run(|| stuck.rx.stats().decoder_name.as_deref() == Some("mock-hw"));
     assert!(stream.id >= TRIAL_PICTURES);
+    assert_eq!(stuck.rx.stats().keyframe_requests, requests);
 }
 
 #[test]
@@ -1372,6 +1374,246 @@ fn trials_that_fail_get_rarer() {
         let st = rx.stats();
         assert_eq!(st.decode_errors, 0, "the viewer saw none");
         assert_eq!(st.decoded_frames, st.received_frames);
+    }
+}
+
+#[test]
+fn trials_cut_short_count_as_stuck() {
+    let stuck = stuck_receiver(Step::Input, false);
+    let caught = || stuck.trap.caught.load(Ordering::Relaxed);
+    let mut stream = stuck.move_to_cpu();
+    stuck.rx.retry_gpu_after(Duration::from_millis(10));
+    // Every share ends while its trial hangs.
+    for n in 3..MAX_STUCK_THREADS {
+        stream.run(|| caught() == n);
+        stuck.new_share();
+        stream.id = 1;
+    }
+    stream.run_for(REORDER_WAIT + Duration::from_millis(100));
+    assert_eq!(caught(), MAX_STUCK_THREADS - 1, "no room for the CPU decoder");
+    stuck.trap.release();
+}
+
+/// How the decoders of a [`PacedReceiver`] behave.
+#[derive(Default)]
+struct Pace {
+    /// GPU decoders opened so far.
+    opened: AtomicUsize,
+    /// ms per frame.
+    gpu: AtomicU64,
+    cpu: AtomicU64,
+    /// The GPU doesn't return until this is over.
+    gpu_paused: AtomicBool,
+    /// Like Windows' HEVC decoder in 4K.
+    cpu_without_pictures: AtomicBool,
+}
+
+struct Paced {
+    hw: bool,
+    pace: Arc<Pace>,
+}
+
+impl FrameDecoder for Paced {
+    fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+        let ms = if self.hw { &self.pace.gpu } else { &self.pace.cpu }.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        while self.hw && self.pace.gpu_paused.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let picture = self.hw || !self.pace.cpu_without_pictures.load(Ordering::Relaxed);
+        Ok(picture.then(|| DecodedFrame { y: data.to_vec(), ..dummy_decoded() }))
+    }
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn name(&self) -> &str {
+        if self.hw { "mock-hw" } else { "mock-cpu" }
+    }
+    fn is_hardware(&self) -> bool {
+        self.hw
+    }
+}
+
+/// A receiver whose decoders take their time, starting on the CPU.
+struct PacedReceiver {
+    rx: ReceiverInner,
+    pace: Arc<Pace>,
+    /// Ids of the frames shown.
+    shown: mpsc::Receiver<u32>,
+    need_keyframe: mpsc::Receiver<()>,
+    id: u32,
+}
+
+impl PacedReceiver {
+    fn new() -> Self {
+        let pace = Arc::new(Pace::default());
+        let pace2 = pace.clone();
+        let (stx, shown) = mpsc::channel();
+        let (ktx, need_keyframe) = mpsc::channel();
+        let rx = ReceiverInner::start_with_factory(
+            Box::new(move |_, prefer_cpu| {
+                pace2.opened.fetch_add(usize::from(!prefer_cpu), Ordering::Relaxed);
+                Ok(Box::new(Paced { hw: !prefer_cpu, pace: pace2.clone() }))
+            }),
+            Box::new(move |f| {
+                let _ = stx.send(u32::from_le_bytes(f.y[..].try_into().unwrap()));
+            }),
+            Box::new(move || {
+                let _ = ktx.send(());
+            }),
+        );
+        rx.avoid_hardware(VideoCodec::Hevc);
+        Self { rx, pace, shown, need_keyframe, id: 0 }
+    }
+
+    /// With a GPU decoder that was just opened to try it.
+    fn on_trial() -> Self {
+        let mut r = Self::new();
+        r.rx.retry_gpu_after(Duration::from_millis(10));
+        r.show_until(|r| r.pace.opened.load(Ordering::Relaxed) > 0);
+        r
+    }
+
+    /// Push the next frame, a keyframe if one was asked for.
+    fn push(&mut self) {
+        let keyframe = self.need_keyframe.try_iter().count() > 0 || self.id == 0;
+        self.push_as(keyframe);
+    }
+
+    fn push_as(&mut self, keyframe: bool) {
+        self.rx.push(EncodedFrame { data: self.id.to_le_bytes().to_vec(), ..dummy_frame(self.id, keyframe) });
+        self.id += 1;
+    }
+
+    /// Push a frame, which must be the next one shown.
+    fn show(&mut self) {
+        self.push();
+        assert_eq!(self.shown.recv_timeout(MOCK_STEP_LIMIT), Ok(self.id - 1));
+    }
+
+    fn show_until(&mut self, mut done: impl FnMut(&Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < SECS_5, "still waiting");
+            self.show();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn on_gpu(&self) -> bool {
+        self.rx.stats().decoder_name.as_deref() == Some("mock-hw")
+    }
+}
+
+#[test]
+fn a_gpu_that_missed_frames_doesnt_take_over() {
+    let mut r = PacedReceiver::on_trial();
+    r.pace.gpu_paused.store(true, Ordering::Relaxed);
+    for _ in 0..TRIAL_QUEUE_LEN + 50 {
+        r.show();
+    }
+    // Now it decodes plenty of pictures, but the frames after those are gone.
+    r.pace.gpu_paused.store(false, Ordering::Relaxed);
+    r.show_until(PacedReceiver::on_gpu);
+    assert!(r.pace.opened.load(Ordering::Relaxed) > 1, "that try failed");
+}
+
+#[test]
+fn a_gpu_may_start_slowly() {
+    let mut r = PacedReceiver::on_trial();
+    r.pace.gpu_paused.store(true, Ordering::Relaxed);
+    for _ in 0..2 * QUEUE_LEN {
+        r.show();
+    }
+    r.pace.gpu_paused.store(false, Ordering::Relaxed);
+    r.show_until(PacedReceiver::on_gpu);
+    assert_eq!(r.pace.opened.load(Ordering::Relaxed), 1, "at the first try");
+}
+
+#[test]
+fn a_gpu_thats_behind_doesnt_take_over() {
+    let mut r = PacedReceiver::on_trial();
+    r.pace.gpu.store(3, Ordering::Relaxed);
+    for _ in 0..200 {
+        r.show(); // the GPU would show an older one
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    r.pace.gpu.store(0, Ordering::Relaxed);
+    r.show_until(PacedReceiver::on_gpu);
+}
+
+#[test]
+fn a_gap_starts_a_trial_over() {
+    let mut r = PacedReceiver::on_trial();
+    for _ in 0..TRIAL_PICTURES - 5 {
+        r.show();
+    }
+    r.id += 1; // lost
+    let start = Instant::now();
+    while start.elapsed() < KEYFRAME_REQUEST_INTERVAL + REORDER_WAIT + Duration::from_millis(50) {
+        r.push_as(false);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let keyframe = r.id;
+    r.show_until(PacedReceiver::on_gpu);
+    assert!(r.id - keyframe >= TRIAL_PICTURES, "after {} pictures", r.id - keyframe);
+}
+
+#[test]
+fn the_cpu_shows_nothing_after_the_gpu_took_over() {
+    let mut r = PacedReceiver::on_trial();
+    r.pace.cpu.store(10, Ordering::Relaxed); // it has a backlog when that happens
+    let start = Instant::now();
+    while !r.on_gpu() {
+        assert!(start.elapsed() < SECS_5, "still on the CPU");
+        r.push();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..20 {
+        r.push();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut shown = Vec::new();
+    while shown.last() != Some(&(r.id - 1)) {
+        shown.push(r.shown.recv_timeout(SECS_5).expect("the last frame"));
+    }
+    assert!(shown.is_sorted_by(|a, b| a < b), "{shown:?}");
+}
+
+#[test]
+fn the_queue_stays_short_after_a_trial() {
+    let mut r = PacedReceiver::on_trial();
+    r.show_until(PacedReceiver::on_gpu);
+    r.pace.gpu_paused.store(true, Ordering::Relaxed);
+    for _ in 0..QUEUE_LEN + 10 {
+        r.push();
+    }
+    let dropped = r.rx.stats().queue_dropped_frames;
+    r.pace.gpu_paused.store(false, Ordering::Relaxed);
+    assert!((9..=10).contains(&dropped), "dropped {dropped}"); // one may be in the decoder
+}
+
+#[test]
+fn the_cpu_gets_another_chance_in_the_next_share() {
+    let mut r = PacedReceiver::new();
+    r.pace.cpu_without_pictures.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    while !r.on_gpu() {
+        assert!(start.elapsed() < SECS_5, "still on the CPU");
+        r.push();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    r.pace.cpu_without_pictures.store(false, Ordering::Relaxed); // a smaller picture
+    // For this share that was it, but not for the next one.
+    for on_gpu in [true, false] {
+        r.rx.avoid_hardware(VideoCodec::Hevc);
+        r.push_as(true);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.on_gpu(), on_gpu);
+        r.rx.reset();
+        r.id = 0;
     }
 }
 

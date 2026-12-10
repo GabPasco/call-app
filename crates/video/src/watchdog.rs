@@ -88,6 +88,8 @@ pub(crate) struct Watch {
     trial: AtomicBool,
     /// Pictures decoded on trial since the thread last needed a keyframe.
     pub(crate) trial_pictures: AtomicU32,
+    /// Messages the thread is done with.
+    pub(crate) handled: AtomicU32,
     pub(crate) step: StepCell,
     /// Never locked during a decoder call.
     decoder: Mutex<Option<DecoderInfo>>,
@@ -101,6 +103,7 @@ impl Watch {
             busy: AtomicU64::new(IDLE),
             trial: AtomicBool::new(trial),
             trial_pictures: AtomicU32::new(0),
+            handled: AtomicU32::new(0),
             step: StepCell::default(),
             decoder: Mutex::new(None),
         }
@@ -160,11 +163,6 @@ impl Watch {
         self.busy.store(RETIRED, Ordering::Release);
     }
 
-    /// No decoder call in progress.
-    pub(crate) fn idle(&self) -> bool {
-        self.busy.load(Ordering::Acquire) == IDLE
-    }
-
     /// Whether the thread only tries the GPU out, while another one shows the video.
     pub(crate) fn on_trial(&self) -> bool {
         self.trial.load(Ordering::Acquire)
@@ -197,6 +195,10 @@ impl CodecSet {
 
     pub(crate) fn remove(&self, codec: VideoCodec) {
         self.0.fetch_and(!(1 << codec as u32), Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn contains(&self, codec: VideoCodec) -> bool {

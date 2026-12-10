@@ -63,7 +63,7 @@ pub(crate) enum DecoderChoice {
 }
 
 /// A decoder for `codec`, which reports its progress within a call to `step`.
-fn new_decoder(
+pub(crate) fn new_decoder(
     codec: VideoCodec,
     choice: DecoderChoice,
     prefer_cpu: bool,
@@ -171,7 +171,7 @@ pub(crate) const MAX_PENDING: usize = 60;
 pub(crate) const PENDING_EXPIRY: Duration = Duration::from_secs(2);
 /// Frames queued for the decoder before `push` starts dropping (which shows up
 /// as a frame-id gap and triggers keyframe recovery).
-const QUEUE_LEN: usize = 32;
+pub(crate) const QUEUE_LEN: usize = 32;
 /// Log a warning on the first queue drop and every N drops thereafter so a wedged
 /// decoder shows up in default-level call logs.
 const QUEUE_FULL_WARN_INTERVAL: u64 = 60;
@@ -197,6 +197,10 @@ const GPU_RETRY_WAIT: Duration = Duration::from_secs(60);
 const MAX_GPU_RETRY_WAIT: Duration = Duration::from_secs(16 * 60);
 /// Pictures in a row that show that the GPU works again.
 pub(crate) const TRIAL_PICTURES: u32 = 30;
+/// Frames queued for a decoder on trial: over 5 s at 60 fps, the longest [`Step::limit`].
+/// So a slow start is fine, one that hangs is seen to hang, and only one that is slower
+/// than the stream fills the queue.
+pub(crate) const TRIAL_QUEUE_LEN: usize = 320;
 /// How long dropping the receiver waits for its thread to end.
 const STOP_WAIT: Duration = Duration::from_millis(500);
 
@@ -257,7 +261,8 @@ struct Shared {
     /// [`ReceiverInner::try_gpu`] finds that it works.
     cpu_codecs: CodecSet,
     /// Codecs the CPU decoder takes without ever returning a picture, as Windows' HEVC
-    /// one does in 4K. A GPU decoder that breaks now and then is still better.
+    /// one does in 4K. A GPU decoder that breaks now and then is still better. Only for
+    /// this share: the next one may be smaller.
     gpu_only: CodecSet,
     generation: AtomicU64,
     counters: ReceiverCounters,
@@ -300,9 +305,13 @@ impl Shared {
         Arc::new(Watch::new(limit, trial))
     }
 
-    fn deliver(&self, outcome: Outcome) {
+    /// `from`: the thread it comes from.
+    fn deliver(&self, outcome: Outcome, from: &Watch) {
         let c = &self.counters;
         let mut callbacks = lock(&self.callbacks);
+        if from.retired() {
+            return; // while it waited for the lock
+        }
         match outcome {
             Outcome::Decoded(f) => {
                 c.decoded_frames.fetch_add(1, Ordering::Relaxed);
@@ -339,6 +348,8 @@ enum Role {
 /// A decode thread and its queue.
 struct Worker {
     tx: Sender<DecodeMsg>,
+    /// Frames sent on trial.
+    sent: u32,
     watch: Arc<Watch>,
     thread: JoinHandle<()>,
     /// Disconnects when the thread ends.
@@ -347,7 +358,7 @@ struct Worker {
 
 impl Worker {
     fn spawn(shared: Arc<Shared>, role: Role) -> std::io::Result<Self> {
-        let (tx, rx) = crossbeam_channel::bounded(QUEUE_LEN);
+        let (tx, rx) = crossbeam_channel::bounded(if role == Role::Trial { TRIAL_QUEUE_LEN } else { QUEUE_LEN });
         let (done_tx, done) = crossbeam_channel::bounded(0);
         let watch = shared.new_watch(role == Role::Trial);
         let watch2 = watch.clone();
@@ -362,12 +373,12 @@ impl Worker {
                 );
             }
         })?;
-        Ok(Self { tx, watch, thread, done })
+        Ok(Self { tx, sent: 0, watch, thread, done })
     }
 
     /// End the thread, without waiting long.
     fn stop(self) {
-        let Self { tx, watch, thread, done } = self;
+        let Self { tx, watch, thread, done, .. } = self;
         drop(tx);
         if thread.thread().id() != std::thread::current().id() {
             if done.recv_timeout(STOP_WAIT) == Err(RecvTimeoutError::Disconnected) {
@@ -454,12 +465,15 @@ impl ReceiverInner {
         self.check_workers(&mut workers);
         self.try_gpu(&mut workers, frame.codec);
         let generation = self.shared.generation.load(Ordering::Acquire);
-        if let Some(t) = &workers.trial {
-            // If that leaves a gap, it asks for a keyframe like any other.
+        if let Some(t) = &mut workers.trial {
+            // Fits, or `try_gpu` would have ended the trial.
             let _ = t.tx.try_send(DecodeMsg::Frame(generation, frame.clone()));
+            t.sent += 1;
         }
         let frame_id = frame.frame_id;
         let sent = match &workers.current {
+            // The queue of one that was on trial is longer, which must not become lag.
+            Some(w) if w.tx.len() >= QUEUE_LEN => Err(TrySendError::Full(DecodeMsg::Frame(generation, frame))),
             Some(w) => w.tx.try_send(DecodeMsg::Frame(generation, frame)),
             None => Err(TrySendError::Disconnected(DecodeMsg::Frame(generation, frame))),
         };
@@ -531,11 +545,12 @@ impl ReceiverInner {
         }
         if let Some(t) = workers.trial.take() {
             let stalled = t.watch.retire_if_stalled();
-            let kept_up = t.watch.trial_pictures.load(Ordering::Relaxed) >= TRIAL_PICTURES
-                && t.tx.is_empty()
-                && t.watch.idle();
-            let passed = stalled.is_none() && kept_up && t.watch.end_trial();
-            if stalled.is_none() && !passed && t.watch.on_trial() {
+            let too_slow = t.tx.is_full();
+            // Its next picture is then the one after the last the CPU got.
+            let kept_up = t.watch.handled.load(Ordering::Acquire) == t.sent
+                && t.watch.trial_pictures.load(Ordering::Relaxed) >= TRIAL_PICTURES;
+            let passed = kept_up && t.watch.end_trial();
+            if stalled.is_none() && !too_slow && !passed && t.watch.on_trial() {
                 workers.trial = Some(t);
                 return;
             }
@@ -552,8 +567,10 @@ impl ReceiverInner {
             tracing::warn!(
                 codec = codec.name(),
                 stuck_in = ?stalled.map(|(step, _)| step),
+                too_slow,
                 "the GPU video decoder still doesn't work; staying on the CPU"
             );
+            t.watch.retire();
             workers.stuck.push(t.done);
         }
         let now = Instant::now();
@@ -597,6 +614,7 @@ impl ReceiverInner {
         // Frames pushed before this carry an older generation and are discarded;
         // also wake the decoder thread so any held decoder/DXVA resources are dropped now.
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.gpu_only.clear();
         let mut workers = lock(&self.workers);
         if let Some(w) = &workers.current {
             let _ = w.tx.try_send(DecodeMsg::Reset);
@@ -688,10 +706,11 @@ fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, 
                 Outcome::NeedKeyframe => watch.trial_pictures.store(0, Ordering::Relaxed),
             }
         }
-        shared.deliver(o);
+        shared.deliver(o, &watch);
     };
-    if role != Role::First {
-        // This decoder doesn't have the stream's reference frames.
+    if role == Role::Replacement {
+        // The stream's reference frames went with the old decoder. A trial has time to
+        // wait for a keyframe that may come anyway, and asks for one if it doesn't.
         state.request_keyframe(Instant::now(), &mut out);
     }
     loop {
@@ -708,6 +727,7 @@ fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, 
                 Err(_) => break,
             }
         };
+        let handled = u32::from(msg.is_some());
         let step = catch_unwind(AssertUnwindSafe(|| {
             // Check generation before matching the message so a `reset()` whose
             // `DecodeMsg::Reset` was dropped on a full queue still drops the old
@@ -731,6 +751,7 @@ fn decode_loop(rx: Receiver<DecodeMsg>, shared: Arc<Shared>, watch: Arc<Watch>, 
             );
             state.recover_from_panic(Instant::now(), &mut out);
         }
+        watch.handled.fetch_add(handled, Ordering::Release);
         if watch.retired() {
             return;
         }
