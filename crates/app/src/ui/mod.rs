@@ -193,12 +193,21 @@ impl Flash {
 
     /// True while `what` was flashed recently. Schedules the repaint that hides it.
     pub fn active(&self, ctx: &egui::Context, what: &str) -> bool {
-        match self.what {
-            Some((w, at)) if w == what && at.elapsed() < Self::SHOW_FOR => {
-                ctx.request_repaint_after(Self::SHOW_FOR.saturating_sub(at.elapsed()));
-                true
-            }
-            _ => false,
+        self.progress(ctx, what).is_some()
+    }
+
+    /// Elapsed fraction (`0.0..1.0`) while `what` is flashing, else `None`.
+    pub fn progress(&self, ctx: &egui::Context, what: &str) -> Option<f32> {
+        let (w, at) = self.what?;
+        if w != what {
+            return None;
+        }
+        let elapsed = at.elapsed();
+        if elapsed < Self::SHOW_FOR {
+            ctx.request_repaint_after(Self::SHOW_FOR.saturating_sub(elapsed));
+            Some((elapsed.as_secs_f32() / Self::SHOW_FOR.as_secs_f32()).clamp(0.0, 1.0))
+        } else {
+            None
         }
     }
 }
@@ -236,6 +245,8 @@ pub struct App {
     settings_shown: bool,
     /// The settings tab last shown (kept while the app runs).
     settings_tab: settings::SettingsTab,
+    /// egui frame time when the user switched tabs inside an already-open settings sheet.
+    settings_tab_switched_at: Option<f64>,
     /// Audio devices as last published by call-audio's device watcher.
     devices: Arc<call_audio::AudioDevices>,
     /// Watcher generation of `devices` (0 = no scan finished yet).
@@ -252,6 +263,7 @@ pub struct App {
     source_filter: String,
     /// In-call "+ Add" invite modal.
     invite_open: bool,
+    invite_focus: bool,
     invite_input: String,
     invite_error: Option<String>,
     /// Last non-zero per-peer volume, for one-click mute/unmute toggles.
@@ -281,6 +293,8 @@ pub struct App {
     dismissed_notice: Option<Instant>,
     /// (notice id, when it hides).
     notice_deadline: Option<(Instant, Instant)>,
+    /// O(1) toast exit-opacity smoother: `(notice_at, vis, last_frame)`.
+    toast_exit_state: Option<(Instant, f32, Instant)>,
     last_peer: Option<LastPeer>,
     /// The notice (by time) whose technical details are expanded.
     details_open: Option<Instant>,
@@ -288,6 +302,8 @@ pub struct App {
     key_activity: Instant,
     /// The reduce-motion setting currently applied to the style.
     motion_applied: Option<bool>,
+    /// The tooltip wrap width currently applied to the style.
+    tooltip_w_applied: f32,
     /// Present while `close_to_tray` is on (and the OS has a tray).
     tray: Option<tray::Tray>,
     /// Creating the tray failed; don't retry every frame.
@@ -308,13 +324,15 @@ impl App {
         render_state: Option<eframe::egui_wgpu::RenderState>,
     ) -> Self {
         let shared = ctl.shared.clone();
-        let (name_edit, always_on_top, show_stats, picker_draft) = {
+        let (name_edit, always_on_top, show_stats, picker_draft, saved_voice_volume, saved_share_volume) = {
             let c = shared.config();
             (
                 c.display_name.clone(),
                 c.always_on_top,
                 c.show_stats,
                 PickerDraft::from_config(&c),
+                if c.output_volume > 0.01 { c.output_volume } else { 1.0 },
+                if c.share_volume > 0.01 { c.share_volume } else { 1.0 },
             )
         };
         let mut app = Self {
@@ -339,6 +357,7 @@ impl App {
             settings_open: false,
             settings_shown: false,
             settings_tab: settings::SettingsTab::default(),
+            settings_tab_switched_at: None,
             devices: Arc::default(),
             devices_gen: 0,
             incoming_since: None,
@@ -348,13 +367,14 @@ impl App {
             picker_draft,
             source_filter: String::new(),
             invite_open: false,
+            invite_focus: false,
             invite_input: String::new(),
             invite_error: None,
             saved_peer_volumes: HashMap::new(),
             always_on_top,
             always_on_top_applied: None,
-            saved_voice_volume: 1.0,
-            saved_share_volume: 1.0,
+            saved_voice_volume,
+            saved_share_volume,
             fs_controls_rect: None,
             show_stats,
             relay_since: None,
@@ -365,10 +385,12 @@ impl App {
             remote_video_peer: None,
             dismissed_notice: None,
             notice_deadline: None,
+            toast_exit_state: None,
             last_peer: None,
             details_open: None,
             key_activity: Instant::now(),
             motion_applied: None,
+            tooltip_w_applied: 0.0,
             tray: None,
             tray_failed: false,
             hiding: false,
@@ -493,6 +515,7 @@ impl App {
         self.settings_open = false;
         self.picker_open = false;
         self.invite_open = true;
+        self.invite_focus = true;
         self.invite_error = None;
     }
 
@@ -555,28 +578,25 @@ impl App {
         }
 
         // Settings open over any screen; ringing calls keep the screen to themselves.
+        // (`egui::Modal::should_close()` handles Esc for the settings sheet after
+        // open popups and text fields inside it get first crack at the key.)
         if pressed(&keys::SETTINGS) && !matches!(state.phase, Phase::Incoming { .. }) {
             self.toggle_settings();
-        }
-        // Esc closes the settings sheet before anything behind it reacts.
-        if self.settings_open
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.settings_open = false;
         }
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if pressed(&keys::FULLSCREEN) && state.phase.is_in_call() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
-        // Esc leaves full screen (unless a dialog wants Esc to close itself).
-        if fullscreen
-            && !self.picker_open
-            && !self.invite_open
-            && !self.settings_open
-            && self.rename_contact.is_none()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        // Esc leaves full screen (unless a dialog or popup wants Esc to close itself).
+        if can_escape_fullscreen(
+            fullscreen,
+            self.picker_open,
+            self.invite_open,
+            self.settings_open,
+            self.rename_contact.is_some(),
+            egui::Popup::is_any_open(ctx),
+        ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -584,9 +604,12 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
 
-        if matches!(state.phase, Phase::Outgoing { .. })
-            && self.rename_contact.is_none()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        if can_escape_outgoing(
+            &state.phase,
+            self.settings_open,
+            self.rename_contact.is_some(),
+            egui::Popup::is_any_open(ctx),
+        ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.send(Command::Cancel);
         }
@@ -614,6 +637,28 @@ impl App {
             self.last_title = title;
         }
     }
+}
+
+/// True when pressing `Esc` should exit full screen rather than closing an overlay.
+fn can_escape_fullscreen(
+    fullscreen: bool,
+    picker_open: bool,
+    invite_open: bool,
+    settings_open: bool,
+    rename_open: bool,
+    popup_open: bool,
+) -> bool {
+    fullscreen && !picker_open && !invite_open && !settings_open && !rename_open && !popup_open
+}
+
+/// True when pressing `Esc` should cancel an outgoing call rather than closing a sheet/popup.
+fn can_escape_outgoing(
+    phase: &Phase,
+    settings_open: bool,
+    rename_open: bool,
+    popup_open: bool,
+) -> bool {
+    matches!(phase, Phase::Outgoing { .. }) && !settings_open && !rename_open && !popup_open
 }
 
 /// Size of the RGBA image handed to the tray; Windows scales it to the small
@@ -692,11 +737,12 @@ impl eframe::App for App {
             desktop::window::set_cloaked(frame, false);
             self.cloaked = false;
         }
-        let (in_call, incoming, title) = {
+        let (in_call, incoming, busy, title) = {
             let s = self.shared.state();
             (
                 s.phase.is_in_call(),
                 matches!(s.phase, Phase::Incoming { .. }),
+                s.phase.is_in_call() || matches!(s.phase, Phase::Outgoing { .. } | Phase::Incoming { .. }),
                 status_title(&self.base_title, &s),
             )
         };
@@ -709,6 +755,13 @@ impl eframe::App for App {
             self.fs_controls_rect = None;
             self.remote_video.clear();
             self.remote_video_peer = None;
+        }
+        // Leaving the home screen cancels inline name editing so it can't get stuck
+        // unfocused when returning to Home after a call.
+        if busy && self.editing_name {
+            self.editing_name = false;
+            self.focus_name = false;
+            self.name_edit = self.shared.config().display_name.clone();
         }
         // A call coming in takes the whole window: close sheets that would cover it.
         if incoming {
@@ -736,6 +789,11 @@ impl eframe::App for App {
         if self.motion_applied != Some(reduce) {
             ctx.all_styles_mut(|s| s.animation_time = if reduce { 0.0 } else { 1.0 / 12.0 });
             self.motion_applied = Some(reduce);
+        }
+        let tip_w = kit::tooltip_width(ctx.content_rect().width());
+        if (tip_w - self.tooltip_w_applied).abs() > 1.0 {
+            ctx.all_styles_mut(|s| s.spacing.tooltip_width = tip_w);
+            self.tooltip_w_applied = tip_w;
         }
         if self.always_on_top_applied != Some(self.always_on_top) {
             let level = if self.always_on_top {
@@ -786,6 +844,7 @@ impl eframe::App for App {
             self.incoming_keys(&ctx);
         }
 
+        let focused_before = ctx.memory(|m| m.focused());
         let page = egui::Frame::new()
             .fill(kit::PAL.bg)
             .inner_margin(Margin::symmetric(18, 14));
@@ -835,11 +894,78 @@ impl eframe::App for App {
         if self.settings_open {
             self.settings_sheet(&ctx, &state);
         }
-        let lift = if in_call && !fullscreen { -92.0 } else { -18.0 };
-        self.toast(&ctx, &state, lift);
+        let video_fullscreen = fullscreen
+            && state.call.as_ref().is_some_and(|c| c.watched().is_some())
+            && self.remote_video.texture().is_some();
+        let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
+        self.toast(&ctx, &state, lift, focused_before.is_none());
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         kit::PAL.bg.to_normalized_gamma_f32()
+    }
+}
+
+fn toast_lift(in_call: bool, video_fullscreen: bool, fs_controls_visible: bool) -> f32 {
+    if in_call && (!video_fullscreen || fs_controls_visible) {
+        -92.0
+    } else {
+        -18.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flash_progress_tracks_key_and_expiry() {
+        let ctx = egui::Context::default();
+        let mut f = Flash::default();
+        assert!(!f.active(&ctx, "ticket"));
+        assert_eq!(f.progress(&ctx, "ticket"), None);
+
+        f.set("ticket");
+        let p = f.progress(&ctx, "ticket").expect("active right after set");
+        assert!((0.0..1.0).contains(&p));
+        assert!(f.active(&ctx, "ticket"));
+        assert!(!f.active(&ctx, "other"));
+
+        // Expired flash returns None.
+        f.what = Some(("ticket", Instant::now() - Flash::SHOW_FOR - Duration::from_millis(10)));
+        assert_eq!(f.progress(&ctx, "ticket"), None);
+        assert!(!f.active(&ctx, "ticket"));
+    }
+
+    #[test]
+    fn esc_precedence_yields_to_open_popups_and_settings() {
+        let outgoing = Phase::Outgoing {
+            peer_label: "Bob".into(),
+            peer_id: "bob".into(),
+            ringing: true,
+            since: Instant::now(),
+        };
+        assert!(can_escape_fullscreen(true, false, false, false, false, false));
+        // Open right-click menu in fullscreen absorbs Esc instead of exiting fullscreen.
+        assert!(!can_escape_fullscreen(true, false, false, false, false, true));
+        assert!(!can_escape_fullscreen(true, false, false, true, false, false));
+
+        assert!(can_escape_outgoing(&outgoing, false, false, false));
+        // Open settings sheet or dropdown inside settings must not cancel the outgoing call.
+        assert!(!can_escape_outgoing(&outgoing, true, false, false));
+        assert!(!can_escape_outgoing(&outgoing, false, false, true));
+        assert!(!can_escape_outgoing(&outgoing, true, false, true));
+    }
+
+    #[test]
+    fn toast_lift_clears_control_pill_and_visible_fullscreen_controls() {
+        // Home / ringing: low near bottom edge.
+        assert_eq!(toast_lift(false, false, false), -18.0);
+        // Normal call (and F11 voice call without watched video): clears control_pill.
+        assert_eq!(toast_lift(true, false, false), -92.0);
+        // Video fullscreen with controls shown: clears fs_controls.
+        assert_eq!(toast_lift(true, true, true), -92.0);
+        // Video fullscreen with controls auto-hidden: low near bottom edge.
+        assert_eq!(toast_lift(true, true, false), -18.0);
     }
 }

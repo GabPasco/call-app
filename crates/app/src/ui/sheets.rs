@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use super::call_view::{source_matches_filter, visible_picker_selection};
+use super::home::NAME_MAX;
 use super::kit::{self, PAL, Palette, Tone};
 use super::settings::{SHARE_AUDIO_HINT, bitrate_choices, codec_choice_label};
 use super::widgets::{self, Icon};
@@ -29,12 +30,15 @@ impl App {
         let switching = info.sharing.is_some();
         let screen = ctx.content_rect();
         let width = kit::sheet_width(ctx, 460.0);
-        // The list gives up height first so the quality and buttons stay visible.
-        let list_h = (screen.height() - 400.0).clamp(80.0, 300.0);
+        // Keep the body scrollable on short windows (WINDOW_MIN = 380x480) so the
+        // bottom action row (Refresh / Cancel / Share) is always visible.
+        let body_max_h = (screen.height() - 160.0).clamp(160.0, 460.0);
+        let list_h = (screen.height() - 360.0).clamp(80.0, 260.0);
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         // Sample focus before widgets run: a single-line field gives up focus on
         // Enter, so checking afterwards would mistake Enter-in-filter for "nothing focused".
-        let nothing_focused_before = ctx.memory(|m| m.focused().is_none());
+        let focused_before = ctx.memory(|m| m.focused());
+        let nothing_focused_before = focused_before.is_none();
         let list = self.sources.value.clone();
         if self.picker_selected.is_none()
             && let Some(Ok(l)) = &list
@@ -43,90 +47,188 @@ impl App {
         }
         let mut chosen: Option<CaptureSource> = None;
         let mut close = false;
+        let mut filter_submitted = false;
         let title = if switching { "Switch what you share" } else { "Share your screen" };
         let resp = kit::sheet(ctx, pal, "share_picker", width, |ui| {
             close |= kit::sheet_header(ui, pal, title, None);
-            match &list {
-                None => {
-                    ui.horizontal(|ui| {
-                        widgets::spinner(ui, 16.0, pal.accent_text);
-                        ui.label(kit::weak(pal, "Finding screens and windows…"));
-                    });
-                }
-                Some(Err(e)) => {
-                    kit::status(ui, pal.stop_text, Icon::Warning, "Couldn't list your screens and windows. Try Refresh list.")
-                        .on_hover_text(e.to_string());
-                }
-                Some(Ok(sources)) if sources.is_empty() => {
-                    kit::hint(ui, pal, "Nothing to share was found. Open the window you want to share, then Refresh list.");
-                }
-                Some(Ok(sources)) => {
-                    if sources.len() >= PICKER_FILTER_MIN || !self.source_filter.is_empty() {
-                        ui.horizontal(|ui| {
-                            widgets::icon(ui, Icon::Search, 16.0, pal.weak);
-                            let has_query = !self.source_filter.is_empty();
-                            let w = ui.available_width() - if has_query { 34.0 } else { 0.0 };
-                            let f = kit::field(ui, pal, &mut self.source_filter, "Filter screens and windows", w, false, "Filter");
-                            // First Esc clears the filter (egui has already dropped
-                            // focus by now); the next one closes the sheet.
-                            if (f.has_focus() || f.lost_focus())
-                                && has_query
-                                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                            {
-                                self.source_filter.clear();
+            egui::ScrollArea::vertical()
+                .id_salt("share_picker_body")
+                .max_height(body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // Inner margin so left-aligned segmented focus rings never clip against the scroll edge.
+                    egui::Frame::new().inner_margin(Margin::symmetric(5, 4)).show(ui, |ui| {
+                    match &list {
+                        None => {
+                            ui.horizontal(|ui| {
+                                widgets::spinner(ui, 16.0, pal.accent_text);
+                                ui.label(kit::weak(pal, "Finding screens and windows…"));
+                            });
+                        }
+                        Some(Err(e)) => {
+                            kit::status(ui, pal.stop_text, Icon::Warning, "Couldn't list your screens and windows. Try Refresh.")
+                                .on_hover_text(e.to_string());
+                        }
+                        Some(Ok(sources)) if sources.is_empty() => {
+                            kit::hint(ui, pal, "Nothing to share was found. Open the window you want to share, then Refresh.");
+                        }
+                        Some(Ok(sources)) => {
+                            let mut filter_id = None;
+                            let mut filter_changed = false;
+                            if sources.len() >= PICKER_FILTER_MIN || !self.source_filter.is_empty() {
+                                ui.horizontal(|ui| {
+                                    widgets::icon(ui, Icon::Search, 16.0, pal.weak);
+                                    let has_query = !self.source_filter.is_empty();
+                                    // 28 px button + 8 px item spacing keeps the field width steady.
+                                    let w = ui.available_width() - if has_query { 36.0 } else { 0.0 };
+                                    let f = kit::field(ui, pal, &mut self.source_filter, "Filter screens and windows", w, false, "Filter");
+                                    filter_id = Some(f.id);
+                                    filter_changed = f.changed();
+                                    if f.has_focus() {
+                                        ui.memory_mut(|m| {
+                                            m.set_focus_lock_filter(
+                                                f.id,
+                                                egui::EventFilter {
+                                                    horizontal_arrows: true,
+                                                    vertical_arrows: true,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        });
+                                    }
+                                    if f.lost_focus() && enter {
+                                        filter_submitted = true;
+                                    }
+                                    // First Esc clears the filter (egui has already dropped
+                                    // focus by now); the next one closes the sheet.
+                                    if (f.has_focus() || f.lost_focus())
+                                        && has_query
+                                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                                    {
+                                        self.source_filter.clear();
+                                        filter_changed = true;
+                                    }
+                                    if has_query && kit::round(ui, pal, Icon::Close, Tone::Ghost, 28.0, "Clear filter (Esc)", 0.0).clicked() {
+                                        self.source_filter.clear();
+                                        filter_changed = true;
+                                        f.request_focus();
+                                    }
+                                });
+                                ui.add_space(4.0);
                             }
-                            if has_query && kit::round(ui, pal, Icon::Close, Tone::Ghost, 28.0, "Clear filter (Esc)", 0.0).clicked() {
-                                self.source_filter.clear();
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                    let filter = self.source_filter.clone();
-                    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        let mut matched_any = false;
-                        for (kind, heading) in [(SourceKind::Monitor, "Screens"), (SourceKind::Window, "Windows")] {
-                            let items: Vec<&CaptureSource> = sources
+                            let filter = self.source_filter.clone();
+                            let row_ids_key = ui.scope_id().with("picker_row_ids");
+                            let prev_row_ids = ui.data(|d| d.get_temp::<Vec<egui::Id>>(row_ids_key).unwrap_or_default());
+                            // Up / Down arrow keys step through visible sources ONLY when no
+                            // ComboBox popup is open and focus is on the list, filter, or nothing.
+                            let visible: Vec<&CaptureSource> = sources
                                 .iter()
-                                .filter(|s| s.kind == kind && source_matches_filter(&s.name, &filter))
+                                .filter(|s| source_matches_filter(&s.name, &filter))
                                 .collect();
-                            if items.is_empty() {
-                                continue;
+                            // When typing in the filter hides the previous selection, auto-select
+                            // the first visible match so "type to filter -> Enter" works in one step.
+                            if filter_changed
+                                && visible_picker_selection(self.picker_selected.as_ref(), sources, &filter).is_none()
+                                && let Some(first) = visible.first()
+                            {
+                                self.picker_selected = Some((*first).clone());
                             }
-                            matched_any = true;
-                            kit::section(ui, pal, heading);
-                            for s in items {
-                                let selected = self.picker_selected.as_ref() == Some(s);
-                                let row = source_row(ui, pal, s, selected);
-                                if row.clicked() || row.gained_focus() {
-                                    self.picker_selected = Some(s.clone());
-                                }
-                                if row.gained_focus() {
-                                    row.scroll_to_me(None);
-                                }
-                                if row.double_clicked() || (row.has_focus() && enter) {
-                                    chosen = Some(s.clone());
+                            let mut arrow_moved = false;
+                            if !visible.is_empty()
+                                && picker_allows_list_arrows(
+                                    egui::Popup::is_any_open(ctx),
+                                    focused_before,
+                                    filter_id,
+                                    &prev_row_ids,
+                                )
+                            {
+                                let step = ui.input_mut(|i| {
+                                    if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                                        Some(1isize)
+                                    } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                                        Some(-1isize)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(d) = step {
+                                    self.picker_selected = step_picker_selection(
+                                        self.picker_selected.as_ref(),
+                                        &visible,
+                                        d,
+                                    );
+                                    arrow_moved = true;
                                 }
                             }
+                            let mut cur_row_ids = Vec::with_capacity(visible.len());
+                            egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let mut matched_any = false;
+                                for (kind, heading) in [(SourceKind::Monitor, "Screens"), (SourceKind::Window, "Windows")] {
+                                    let items: Vec<&CaptureSource> = sources
+                                        .iter()
+                                        .filter(|s| s.kind == kind && source_matches_filter(&s.name, &filter))
+                                        .collect();
+                                    if items.is_empty() {
+                                        continue;
+                                    }
+                                    matched_any = true;
+                                    kit::section(ui, pal, heading);
+                                    for s in items {
+                                        let selected = self.picker_selected.as_ref() == Some(s);
+                                        let row = source_row(ui, pal, s, selected);
+                                        cur_row_ids.push(row.id);
+                                        if row.has_focus() {
+                                            ui.memory_mut(|m| {
+                                                m.set_focus_lock_filter(
+                                                    row.id,
+                                                    egui::EventFilter {
+                                                        vertical_arrows: true,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        if row.clicked() || (row.gained_focus() && !arrow_moved) {
+                                            self.picker_selected = Some(s.clone());
+                                        }
+                                        if row.gained_focus() || (arrow_moved && selected) {
+                                            row.scroll_to_me(None);
+                                        }
+                                        if arrow_moved && selected {
+                                            row.request_focus();
+                                        }
+                                        if row.double_clicked() || (row.has_focus() && enter) {
+                                            chosen = Some(s.clone());
+                                        }
+                                    }
+                                }
+                                if !matched_any {
+                                    kit::hint(ui, pal, &format!("No screen or window matches \"{}\".", filter.trim()));
+                                }
+                            });
+                            ui.data_mut(|d| d.insert_temp(row_ids_key, cur_row_ids));
                         }
-                        if !matched_any {
-                            kit::hint(ui, pal, &format!("No screen or window matches \"{}\".", filter.trim()));
-                        }
+                    }
+                    kit::divider(ui, pal);
+                    self.picker_quality(ui, pal, info);
+                    ui.add_space(4.0);
+                    kit::switch(ui, pal, &mut self.picker_draft.audio, "Share sound").on_hover_text(SHARE_AUDIO_HINT);
                     });
-                }
-            }
-            ui.add_space(8.0);
-            self.picker_quality(ui, pal, info);
-            ui.add_space(4.0);
-            kit::switch(ui, pal, &mut self.picker_draft.audio, "Share sound").on_hover_text(SHARE_AUDIO_HINT);
-            ui.add_space(8.0);
+                });
+            kit::divider(ui, pal);
             ui.horizontal(|ui| {
-                if !self.sources.loading
-                    && kit::button(ui, pal, Tone::Ghost, Some(Icon::Refresh), "Refresh list", vec2(0.0, 36.0)).clicked()
-                {
-                    self.picker_selected = info.sharing_source.clone();
-                    self.sources.value = None;
-                    self.refresh_sources(ctx);
+                if !self.sources.loading {
+                    let refresh_clicked = if share_picker_compact(width) {
+                        kit::round(ui, pal, Icon::Refresh, Tone::Ghost, 36.0, "Refresh list", 0.0).clicked()
+                    } else {
+                        kit::button(ui, pal, Tone::Ghost, Some(Icon::Refresh), "Refresh list", vec2(0.0, 36.0)).clicked()
+                    };
+                    if refresh_clicked {
+                        self.picker_selected = info.sharing_source.clone();
+                        self.sources.value = None;
+                        self.refresh_sources(ctx);
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let pick = match &self.sources.value {
@@ -143,9 +245,9 @@ impl App {
                         .inner
                         .on_hover_text("Enter")
                         .on_disabled_hover_text("Pick a screen or window first");
-                    // Enter on a focused control activates that control; with nothing
-                    // focused before this frame it submits the visible selection.
-                    if ok.clicked() || (enter && nothing_focused_before && pick.is_some()) {
+                    // Enter submits the visible selection when nothing else was focused
+                    // or right after pressing Enter in the filter box.
+                    if ok.clicked() || ((filter_submitted || (enter && nothing_focused_before)) && pick.is_some()) {
                         chosen = pick;
                     }
                     if kit::button(ui, pal, Tone::Ghost, None, "Cancel", vec2(0.0, 36.0))
@@ -206,22 +308,40 @@ impl App {
         let encodable = call_video::encodable_codecs();
         let common = info.common_decoders();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.label(kit::weak(pal, "Bitrate")).on_hover_text(share_bitrate_hint());
-            egui::ComboBox::from_id_salt("picker_bitrate")
-                .width(96.0)
-                .selected_text(share_bitrate_label(draft.max_bitrate_kbps))
-                .show_ui(ui, |ui| bitrate_choices(ui, &mut draft.max_bitrate_kbps));
+            let bitrate_shown = share_bitrate_label(draft.max_bitrate_kbps);
+            let br_resp = egui::ComboBox::from_id_salt("picker_bitrate")
+                .width(86.0)
+                .selected_text(&bitrate_shown)
+                .show_ui(ui, |ui| bitrate_choices(ui, &mut draft.max_bitrate_kbps))
+                .response;
+            br_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::ComboBox,
+                    ui.is_enabled(),
+                    format!("Max bitrate: {bitrate_shown}"),
+                )
+            });
             ui.label(kit::weak(pal, "Codec"));
-            egui::ComboBox::from_id_salt("picker_codec")
-                .width(110.0)
-                .selected_text(draft.codec.label())
+            let codec_shown = draft.codec.label();
+            let cd_resp = egui::ComboBox::from_id_salt("picker_codec")
+                .width(94.0)
+                .selected_text(codec_shown)
                 .show_ui(ui, |ui| {
                     for c in ShareCodec::ALL {
                         let label = codec_choice_label(c, &encodable, Some(&common));
                         ui.selectable_value(&mut draft.codec, c, label);
                     }
-                });
+                })
+                .response;
+            cd_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::ComboBox,
+                    ui.is_enabled(),
+                    format!("Video codec: {codec_shown}"),
+                )
+            });
         });
     }
 
@@ -241,13 +361,41 @@ impl App {
             ui.add_enabled_ui(!info.is_full(), |ui| {
                 let mut submit = false;
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 92.0).max(120.0);
+                    let has_input = !self.invite_input.is_empty();
+                    let clear_w = if has_input { 34.0 } else { 0.0 };
+                    let w = (ui.available_width() - 92.0 - clear_w).max(110.0);
                     let te = kit::field(ui, pal, &mut self.invite_input, "Paste a code or ID", w, true, "Invite code");
+                    if std::mem::take(&mut self.invite_focus) {
+                        te.request_focus();
+                    }
                     if te.changed() {
                         self.invite_error = None;
                     }
+                    if (te.has_focus() || te.lost_focus())
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                    {
+                        if has_input {
+                            self.invite_input.clear();
+                            self.invite_error = None;
+                        } else {
+                            close = true;
+                        }
+                    }
                     submit |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    submit |= kit::button(ui, pal, Tone::Accent, None, "Invite", vec2(84.0, 36.0)).clicked();
+                    if has_input
+                        && kit::round(ui, pal, Icon::Close, Tone::Ghost, 26.0, "Clear (Esc)", 0.0).clicked()
+                    {
+                        self.invite_input.clear();
+                        self.invite_error = None;
+                        te.request_focus();
+                    }
+                    let can_invite = !self.invite_input.trim().is_empty();
+                    let ok = ui
+                        .add_enabled_ui(can_invite, |ui| {
+                            kit::button(ui, pal, Tone::Accent, None, "Invite", vec2(84.0, 36.0))
+                        })
+                        .inner;
+                    submit |= ok.clicked();
                 });
                 if submit {
                     match normalize_target(&self.invite_input) {
@@ -274,27 +422,51 @@ impl App {
                     ui.add_space(6.0);
                     kit::section(ui, pal, "Contacts");
                     egui::ScrollArea::vertical().max_height((screen.height() - 300.0).clamp(80.0, 240.0)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         for c in available {
                             ui.push_id(&c.id, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                    kit::paint_avatar(ui.painter(), r.center(), 30.0, &c.name, &c.id, 0.0, pal.go_text);
-                                    ui.add(egui::Label::new(RichText::new(&c.name).color(pal.text)).truncate());
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if kit::button(ui, pal, Tone::Plain, Some(Icon::UserPlus), "Invite", vec2(0.0, 28.0))
-                                            .on_hover_text(format!("Ring {} into this call", c.name))
-                                            .clicked()
-                                        {
-                                            self.send(Command::InvitePeer { target: c.id.clone(), label: c.name.clone() });
-                                        }
+                                let row_id = ui.scope_id().with("row");
+                                // Reserve a background slot painted after measuring the row rect (zero 1-frame lag).
+                                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                                let frame = egui::Frame::new()
+                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                            kit::paint_avatar(ui.painter(), r.center(), 30.0, &c.name, &c.id, 0.0, pal.go_text);
+                                            // Place Invite button first (right-to-left) so long names truncate
+                                            // instead of pushing the button past the right edge of the sheet.
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if kit::button(ui, pal, Tone::Plain, Some(Icon::UserPlus), "Invite", vec2(0.0, 28.0))
+                                                    .on_hover_text(format!("Ring {} into this call", c.name))
+                                                    .clicked()
+                                                {
+                                                    self.send(Command::InvitePeer { target: c.id.clone(), label: c.name.clone() });
+                                                }
+                                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                    ui.add(egui::Label::new(RichText::new(&c.name).color(pal.text)).truncate());
+                                                });
+                                            });
+                                        });
                                     });
-                                });
+                                let hovered = ui.is_enabled() && ui.rect_contains_pointer(frame.response.rect);
+                                let hov = kit::hover_t(ui, row_id, hovered);
+                                if hov > 0.01 {
+                                    ui.painter().set(
+                                        bg_idx,
+                                        egui::Shape::rect_filled(
+                                            frame.response.rect,
+                                            CornerRadius::same(10),
+                                            pal.raised.gamma_multiply(0.65 * hov),
+                                        ),
+                                    );
+                                }
                             });
                         }
                     });
                 }
             });
-            ui.add_space(8.0);
+            kit::divider(ui, pal);
             kit::section(ui, pal, "Or send them your code");
             let copied = self.flash.active(ctx, "ticket");
             let (tone, icon, label) = if copied {
@@ -327,14 +499,23 @@ impl App {
         let mut save = false;
         let resp = kit::sheet(ctx, pal, "rename_contact", width, |ui| {
             close |= kit::sheet_header(ui, pal, "Rename contact", None);
-            let w = ui.available_width();
-            let te = kit::field(ui, pal, &mut name, "Name", w, false, "Contact name");
-            if std::mem::take(&mut self.rename_focus) {
-                te.request_focus();
-            }
-            save |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.label(kit::weak(pal, crate::call::logic::short_id(&id))).on_hover_text(&id);
-            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (av, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                let preview = if name.trim().is_empty() { "?" } else { name.as_str() };
+                kit::paint_avatar(ui.painter(), av.center(), 34.0, preview, &id, 0.0, pal.go_text);
+                let w = ui.available_width();
+                let te = kit::field_limited(ui, pal, &mut name, "Name", w, false, "Contact name", Some(NAME_MAX));
+                if std::mem::take(&mut self.rename_focus) {
+                    te.request_focus();
+                }
+                if te.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    close = true;
+                }
+                save |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            });
+            ui.add_space(2.0);
+            ui.label(kit::weak(pal, format!("ID: {}", crate::call::logic::short_id(&id)))).on_hover_text(&id);
+            ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ok = ui
                     .add_enabled_ui(!name.trim().is_empty(), |ui| {
@@ -367,11 +548,13 @@ impl App {
     }
 
     /// The latest notice as a small card near the bottom. Hover or focus keeps it open.
-    pub(super) fn toast(&mut self, ctx: &egui::Context, state: &UiState, lift: f32) {
+    pub(super) fn toast(&mut self, ctx: &egui::Context, state: &UiState, lift: f32, nothing_focused_before: bool) {
         let pal = &PAL;
         let Some(n) = &state.notice else { return };
         let busy = state.phase.is_in_call() || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
         let sticky = n.kind == NoticeKind::Error && !busy;
+        let details_expanded = self.details_open == Some(n.at);
+        let paused = sticky || details_expanded;
         let ttl = match n.kind {
             NoticeKind::Info => NOTICE_TTL,
             NoticeKind::Error => ERROR_TTL,
@@ -381,7 +564,7 @@ impl App {
             Some((at, d)) if at == n.at => d,
             _ => Instant::now() + ttl,
         };
-        if (!sticky && Instant::now() > deadline) || self.dismissed_notice == Some(n.at) {
+        if (!paused && Instant::now() > deadline) || self.dismissed_notice == Some(n.at) {
             return;
         }
         // A failed or dropped call to someone we know how to reach: offer to retry.
@@ -391,7 +574,34 @@ impl App {
             }
             _ => None,
         };
-        ctx.request_repaint_after(Duration::from_millis(500));
+        let reduce = ctx.global_style().animation_time == 0.0;
+        let now = Instant::now();
+        let enter_secs = 0.16_f32;
+        let exit_dur = Duration::from_millis(220);
+        let enter_t = toast_enter_opacity(n.at.elapsed().as_secs_f32(), enter_secs, reduce);
+        let remaining = deadline.saturating_duration_since(now);
+        let raw_exit_t = if paused || reduce || remaining >= exit_dur {
+            1.0
+        } else {
+            (remaining.as_secs_f32() / exit_dur.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        // O(1) toast exit/rescue smoothing: resets cleanly on a new notice (`n.at`)
+        // without allocating unbounded per-toast animation IDs in egui memory.
+        let (exit_t, rescue_animating) =
+            step_toast_exit_vis(&mut self.toast_exit_state, n.at, raw_exit_t, now, reduce);
+        let opacity = enter_t.min(exit_t);
+        let slide_y = 10.0 * (1.0 - enter_t) + 6.0 * (1.0 - exit_t);
+
+        if rescue_animating {
+            ctx.request_repaint();
+        } else {
+            match toast_repaint(enter_t, paused, reduce, remaining, exit_dur) {
+                ToastRepaint::Now => ctx.request_repaint(),
+                ToastRepaint::After(wait) => ctx.request_repaint_after(wait),
+                ToastRepaint::None => {}
+            }
+        }
+
         let (color, icon) = match n.kind {
             NoticeKind::Info => (pal.accent_text, Icon::Info),
             NoticeKind::Error => (pal.stop_text, Icon::Warning),
@@ -399,21 +609,28 @@ impl App {
         let max_w = (ctx.content_rect().width() - 48.0).clamp(200.0, 460.0);
         let mut focus_inside = false;
         let area = egui::Area::new(egui::Id::unique("toast"))
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, lift))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, lift + slide_y))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.multiply_opacity(opacity);
                 egui::Frame::new()
-                    .fill(pal.raised)
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, kit::mix(pal.border, color, 0.25)))
                     .corner_radius(CornerRadius::same(pal.radius.min(14)))
-                    .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 })
+                    .inner_margin(Margin { left: 10, right: 6, top: 7, bottom: 7 })
                     .shadow(ui.visuals().popup_shadow)
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
                         ui.horizontal(|ui| {
-                            widgets::icon(ui, icon, 16.0, color);
-                            let reserve = 40.0 + if redial.is_some() { 96.0 } else { 0.0 };
-                            let text_w = (max_w - reserve).max(100.0);
+                            let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                            ui.painter().circle_filled(badge_r.center(), 12.0, color.gamma_multiply(0.14));
+                            widgets::paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(badge_r.center(), Vec2::splat(14.0)),
+                                icon,
+                                color,
+                            );
+                            let text_w = toast_text_width(max_w, redial.is_some());
                             let message = |ui: &mut Ui| {
                                 // A pre-laid-out galley is one widget of known size, so the
                                 // row centers it next to the icon and the close button.
@@ -485,17 +702,19 @@ impl App {
                         });
                     });
             });
-        // Esc dismisses a sticky error when nothing else wants the key.
+        // Esc dismisses a sticky error only when nothing (sheet, field, or menu) had focus.
         if sticky
+            && nothing_focused_before
             && self.dismissed_notice != Some(n.at)
             && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(ctx)
             && !self.settings_open
             && self.rename_contact.is_none()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.dismissed_notice = Some(n.at);
         }
-        let deadline = if area.response.contains_pointer() || focus_inside {
+        let deadline = if area.response.contains_pointer() || focus_inside || details_expanded {
             deadline.max(Instant::now() + Duration::from_secs(3))
         } else {
             deadline
@@ -508,33 +727,315 @@ impl App {
 fn source_row(ui: &mut Ui, pal: &Palette, src: &CaptureSource, selected: bool) -> Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &src.name));
-    let p = ui.painter();
-    let r = CornerRadius::same(pal.radius.min(10));
-    let fill = if selected {
-        pal.accent.gamma_multiply(0.14)
-    } else if resp.hovered() {
-        pal.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected { Stroke::new(1.5, pal.accent) } else { Stroke::NONE };
-    p.rect(rect, r, fill, stroke, StrokeKind::Inside);
-    let icon = if src.kind == SourceKind::Monitor { Icon::Screen } else { Icon::Window };
-    let tint = if selected { pal.accent_text } else { pal.weak };
-    widgets::paint_icon(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(18.0)), icon, tint);
-    let right = if selected { 30.0 } else { 10.0 };
-    let max_text = (rect.width() - 38.0 - right).max(20.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(src.name.clone(), egui::FontId::proportional(13.5), pal.text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text);
-    let g = p.layout_job(job);
-    p.galley(pos2(rect.left() + 38.0, rect.center().y - g.size().y / 2.0), g, pal.text);
-    if selected {
-        let at = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0));
-        widgets::paint_icon(p, at, Icon::Check, pal.accent_text);
-    }
-    if resp.has_focus() {
-        kit::focus_ring(ui, pal, rect, r);
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, &src.name));
+    kit::cursor_hand(ui, &resp);
+    if ui.is_rect_visible(rect) {
+        let sel_t = kit::bool_t(ui, resp.id.with("sel"), selected, 0.13);
+        let hov = kit::hover_t(ui, resp.id, resp.hovered() && enabled && !selected);
+        let p = ui.painter();
+        let r = CornerRadius::same(pal.radius.min(10));
+        let hov_fill = if hov > 0.01 { pal.hover.gamma_multiply(hov) } else { Color32::TRANSPARENT };
+        let sel_fill = pal.accent.gamma_multiply(0.14);
+        let fill = kit::mix(hov_fill, sel_fill, sel_t);
+        let stroke = if sel_t > 0.02 {
+            Stroke::new(1.5, pal.accent.gamma_multiply(sel_t))
+        } else {
+            Stroke::NONE
+        };
+        p.rect(rect, r, fill, stroke, StrokeKind::Inside);
+        let icon = if src.kind == SourceKind::Monitor { Icon::Screen } else { Icon::Window };
+        let tint = kit::mix(kit::mix(pal.weak, pal.text, hov), pal.accent_text, sel_t);
+        widgets::paint_icon(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(18.0)), icon, tint);
+        let right = if sel_t > 0.05 { 30.0 } else { 10.0 };
+        let max_text = (rect.width() - 38.0 - right).max(20.0);
+        let g = p.layout_job(kit::one_line(&src.name, egui::FontId::proportional(13.5), pal.text, max_text));
+        p.galley(pos2(rect.left() + 38.0, rect.center().y - g.size().y / 2.0), g, pal.text);
+        if sel_t > 0.05 {
+            let at = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0));
+            widgets::paint_icon(p, at, Icon::Check, pal.accent_text.gamma_multiply(sel_t));
+        }
+        if resp.has_focus() {
+            kit::focus_ring_inset(ui, pal, rect, r);
+        }
     }
     resp.on_hover_text(&src.name)
+}
+
+/// True when the share picker is narrow enough that Refresh should use a compact icon button.
+fn share_picker_compact(sheet_w: f32) -> bool {
+    sheet_w < 340.0
+}
+
+/// True when Up/Down arrows inside the share picker should step through the source list
+/// rather than being left for an open ComboBox popup or another focused control.
+fn picker_allows_list_arrows(
+    popup_open: bool,
+    focused: Option<egui::Id>,
+    filter_id: Option<egui::Id>,
+    row_ids: &[egui::Id],
+) -> bool {
+    if popup_open {
+        return false;
+    }
+    match focused {
+        None => true,
+        Some(id) => filter_id == Some(id) || row_ids.contains(&id),
+    }
+}
+
+/// O(1) toast exit/hover-rescue visibility smoother: tracks a single notice at a time,
+/// resets to `1.0` when `notice_at` changes, follows fade-out directly, and glides smoothly
+/// back up to `1.0` over ~120 ms when pointer hover rescues a fading toast.
+fn step_toast_exit_vis(
+    slot: &mut Option<(Instant, f32, Instant)>,
+    notice_at: Instant,
+    raw_exit_t: f32,
+    now: Instant,
+    reduce: bool,
+) -> (f32, bool) {
+    if reduce {
+        *slot = Some((notice_at, raw_exit_t, now));
+        return (raw_exit_t, false);
+    }
+    let prev = match *slot {
+        Some((at, vis, last)) if at == notice_at => (vis, last),
+        _ => (1.0, now),
+    };
+    let (vis, animating) = if raw_exit_t < prev.0 {
+        // Fading out: follow the countdown directly.
+        (raw_exit_t, false)
+    } else if raw_exit_t > prev.0 {
+        // Rescued by hover: glide back up to 1.0 over 120 ms.
+        let dt = now.saturating_duration_since(prev.1).as_secs_f32().clamp(0.0, 0.25);
+        let next = (prev.0 + dt / 0.12).min(raw_exit_t);
+        (next, next < raw_exit_t)
+    } else {
+        (raw_exit_t, false)
+    };
+    *slot = Some((notice_at, vis, now));
+    (vis, animating)
+}
+
+/// Step the share picker selection by `delta` (+1 down, -1 up) across `visible` items.
+fn step_picker_selection(
+    current: Option<&CaptureSource>,
+    visible: &[&CaptureSource],
+    delta: isize,
+) -> Option<CaptureSource> {
+    if visible.is_empty() {
+        return None;
+    }
+    let cur = current.and_then(|sel| visible.iter().position(|s| *s == sel));
+    let next = match cur {
+        Some(idx) => (idx as isize + delta).rem_euclid(visible.len() as isize) as usize,
+        None if delta > 0 => 0,
+        None => visible.len() - 1,
+    };
+    Some(visible[next].clone())
+}
+
+/// Entrance opacity for a toast (`0.25..=1.0` so frame 0 never flashes blank).
+fn toast_enter_opacity(elapsed_secs: f32, enter_secs: f32, reduce: bool) -> f32 {
+    if reduce || enter_secs <= 0.0 {
+        return 1.0;
+    }
+    let raw = (elapsed_secs / enter_secs).clamp(0.0, 1.0);
+    if raw < 1.0 {
+        0.25 + 0.75 * kit::ease_out_cubic(raw)
+    } else {
+        1.0
+    }
+}
+
+/// Available text width inside a toast of `max_w`, accounting for the badge, close
+/// button, frame margins, item gaps, and optional redial button.
+const TOAST_CHROME_W: f32 = 86.0;
+const TOAST_REDIAL_W: f32 = 96.0;
+
+fn toast_text_width(max_w: f32, has_redial: bool) -> f32 {
+    let reserve = TOAST_CHROME_W + if has_redial { TOAST_REDIAL_W } else { 0.0 };
+    (max_w - reserve).max(80.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastRepaint {
+    None,
+    Now,
+    After(Duration),
+}
+
+fn toast_repaint(
+    enter_t: f32,
+    paused: bool,
+    reduce: bool,
+    remaining: Duration,
+    exit_dur: Duration,
+) -> ToastRepaint {
+    if enter_t < 1.0 || (!paused && !reduce && remaining <= exit_dur) {
+        ToastRepaint::Now
+    } else if !paused {
+        let wait = if reduce {
+            remaining
+        } else {
+            remaining.saturating_sub(exit_dur)
+        };
+        ToastRepaint::After(wait.max(Duration::from_millis(16)))
+    } else {
+        ToastRepaint::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_text_fits_inside_window_min_with_and_without_redial() {
+        // At WINDOW_MIN (380 px), max_w = 380 - 48 = 332 px.
+        let max_w = (kit::WINDOW_MIN.x - 48.0).clamp(200.0, 460.0);
+        let w_plain = toast_text_width(max_w, false);
+        assert!(w_plain + TOAST_CHROME_W <= max_w + 0.1);
+        let w_redial = toast_text_width(max_w, true);
+        assert!(w_redial + TOAST_CHROME_W + TOAST_REDIAL_W <= max_w + 0.1);
+        assert!(w_redial >= 80.0);
+    }
+
+    #[test]
+    fn toast_repaint_is_idle_for_sticky_and_avoids_exit_spin_under_reduce_motion() {
+        let exit = Duration::from_millis(220);
+        // Settled sticky error toast schedules zero repaints.
+        assert_eq!(toast_repaint(1.0, true, false, Duration::from_secs(5), exit), ToastRepaint::None);
+        // Non-sticky normal mode sleeps until the fade-out window, then repaints.
+        assert_eq!(
+            toast_repaint(1.0, false, false, Duration::from_secs(2), exit),
+            ToastRepaint::After(Duration::from_millis(1780))
+        );
+        assert_eq!(
+            toast_repaint(1.0, false, false, Duration::from_millis(100), exit),
+            ToastRepaint::Now
+        );
+        // Under Reduce Motion, even inside the last 220 ms it sleeps straight to expiry.
+        assert_eq!(
+            toast_repaint(1.0, false, true, Duration::from_millis(100), exit),
+            ToastRepaint::After(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn sequential_toasts_do_not_inherit_stale_zero_exit_opacity() {
+        let mut slot = None;
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_millis(1);
+        // First toast fades down to 0.05.
+        let (v1, anim1) = step_toast_exit_vis(&mut slot, t1, 0.05, t1 + Duration::from_millis(200), false);
+        assert!((v1 - 0.05).abs() < 1e-4 && !anim1);
+        // Hover rescues first toast smoothly back toward 1.0 over 120 ms.
+        let (rescued, anim_r) = step_toast_exit_vis(&mut slot, t1, 1.0, t1 + Duration::from_millis(260), false);
+        assert!(rescued > 0.4 && rescued < 1.0 && anim_r);
+        // A brand-new toast (`t2`) resets cleanly to 1.0 with O(1) state, so combined
+        // opacity starts cleanly at the 0.25 entrance floor.
+        let (exit_new, anim_new) = step_toast_exit_vis(&mut slot, t2, 1.0, t2, false);
+        let enter_new = toast_enter_opacity(0.0, 0.16, false);
+        assert_eq!(exit_new, 1.0);
+        assert!(!anim_new);
+        assert!(enter_new.min(exit_new) >= 0.25);
+    }
+
+    #[test]
+    fn share_picker_bottom_row_and_combos_fit_window_min() {
+        // At WINDOW_MIN (380x480), sheet_width = 304 px.
+        let min_sheet_w = (kit::WINDOW_MIN.x - 40.0 - 36.0).clamp(260.0, 460.0);
+        assert!(share_picker_compact(min_sheet_w));
+        // Compact Refresh (36) + Cancel (~76) + Share (108) + 2 gaps (16) = 236 <= 304.
+        assert!(36.0 + 76.0 + 108.0 + 16.0 <= min_sheet_w);
+        // Bitrate label (~42) + combo (86) + Codec label (~38) + combo (94) + 3 gaps (18) = 278 <= 304.
+        assert!(42.0 + 86.0 + 38.0 + 94.0 + 18.0 <= min_sheet_w);
+        // Wider sheet shows full "Refresh list" button.
+        assert!(!share_picker_compact(460.0));
+    }
+
+    #[test]
+    fn share_picker_arrows_yield_to_open_popups_and_other_controls() {
+        let filter = egui::Id::unique("f");
+        let row = egui::Id::unique("r");
+        let combo = egui::Id::unique("c");
+        assert!(picker_allows_list_arrows(false, None, Some(filter), &[row]));
+        assert!(picker_allows_list_arrows(false, Some(filter), Some(filter), &[row]));
+        assert!(picker_allows_list_arrows(false, Some(row), Some(filter), &[row]));
+        // Open ComboBox popup or focus on a control below the list must NOT steal arrows.
+        assert!(!picker_allows_list_arrows(true, None, Some(filter), &[row]));
+        assert!(!picker_allows_list_arrows(true, Some(row), Some(filter), &[row]));
+        assert!(!picker_allows_list_arrows(false, Some(combo), Some(filter), &[row]));
+    }
+
+    #[test]
+    fn picker_arrow_selection_wraps_filtered_list_cleanly() {
+        let a = CaptureSource { id: 1, name: "Monitor 1".into(), kind: SourceKind::Monitor };
+        let b = CaptureSource { id: 2, name: "Firefox".into(), kind: SourceKind::Window };
+        let c = CaptureSource { id: 3, name: "Code".into(), kind: SourceKind::Window };
+        let visible = [&a, &b, &c];
+        // No selection + Down picks first; + Up picks last.
+        assert_eq!(step_picker_selection(None, &visible, 1), Some(a.clone()));
+        assert_eq!(step_picker_selection(None, &visible, -1), Some(c.clone()));
+        // Stepping down wraps cleanly back to first; up wraps to last.
+        assert_eq!(step_picker_selection(Some(&a), &visible, 1), Some(b.clone()));
+        assert_eq!(step_picker_selection(Some(&c), &visible, 1), Some(a.clone()));
+        assert_eq!(step_picker_selection(Some(&a), &visible, -1), Some(c.clone()));
+        // Selection filtered out + Down jumps to first visible match.
+        let filtered = [&b, &c];
+        assert_eq!(step_picker_selection(Some(&a), &filtered, 1), Some(b.clone()));
+    }
+
+    #[test]
+    fn picker_filter_keeps_focus_on_horizontal_and_vertical_arrows() {
+        let ctx = egui::Context::default();
+        let mut query = String::from("Monitor");
+
+        let run_step = |query: &mut String, key: Option<Key>, time: f64| -> (egui::Id, Option<egui::Id>) {
+            let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+            if let Some(k) = key {
+                raw.events.push(egui::Event::Key {
+                    key: k,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut field_id = egui::Id::NULL;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.horizontal(|ui| {
+                    let f = kit::field(ui, &PAL, query, "Filter screens and windows", 200.0, false, "Filter");
+                    field_id = f.id;
+                    if f.has_focus() {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                f.id,
+                                egui::EventFilter {
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                    }
+                    let _ = kit::round(ui, &PAL, Icon::Close, Tone::Ghost, 28.0, "Clear filter", 0.0);
+                });
+            });
+            out.textures_delta.clear();
+            (field_id, ctx.memory(|m| m.focused()))
+        };
+
+        let (field_id, _) = run_step(&mut query, None, 1.0);
+        ctx.memory_mut(|m| m.request_focus(field_id));
+        let (_, focused) = run_step(&mut query, None, 1.1);
+        assert_eq!(focused, Some(field_id));
+
+        // Left/Right move the text caret; Down steps the list — none should eject focus to the Clear button.
+        for (i, k) in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowDown].into_iter().enumerate() {
+            let (_, focused_after) = run_step(&mut query, Some(k), 1.2 + i as f64 * 0.1);
+            assert_eq!(focused_after, Some(field_id), "{k:?} stole focus from picker filter");
+        }
+    }
 }

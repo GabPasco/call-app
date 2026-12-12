@@ -28,8 +28,18 @@ const ACCEPT_KEY_DELAY: Duration = Duration::from_millis(700);
 const FS_IDLE_HIDE: f32 = 2.5;
 /// Width of the hover toolbar on the shared screen, volume slider included.
 const HOVER_BAR_W: f32 = 228.0;
-/// Height kept under the shared screen for the strip of people.
-const PEOPLE_STRIP_H: f32 = 88.0;
+/// Height of each compact tile in the people strip under a watched screen.
+const PEOPLE_STRIP_TILE_H: f32 = 76.0;
+/// Inner padding around the people strip so tile focus rings never clip.
+const PEOPLE_STRIP_PAD: f32 = 5.0;
+/// Height kept under the shared screen for the strip of people:
+/// 6 px item_spacing + 2 px gap + 10 px vertical frame margin + 76 px tile + 14 px scrollbar clearance.
+const PEOPLE_STRIP_H: f32 = 6.0 + 2.0 + 2.0 * PEOPLE_STRIP_PAD + PEOPLE_STRIP_TILE_H + 14.0;
+
+/// Maximum height reserved for the watched video stage above the people strip.
+fn watched_stage_max_height(avail_y: f32) -> f32 {
+    (avail_y - PEOPLE_STRIP_H).max(80.0)
+}
 
 /// Largest size that fits `avail` while keeping `img`'s aspect ratio.
 pub fn fit_size(img: Vec2, avail: Vec2) -> Vec2 {
@@ -118,11 +128,14 @@ struct BigTile<'a> {
 
 impl App {
     /// Seconds for ripple animations, or `None` with reduced motion. Schedules the
-    /// next frame either way (the timer still ticks).
-    fn anim_t(&self, ui: &Ui, since: Instant) -> Option<f32> {
+    /// next frame at 30 fps while animating, or 250 ms only when `has_timer` is true.
+    fn anim_t(&self, ui: &Ui, since: Instant, has_timer: bool) -> Option<f32> {
         let still = self.reduce_motion();
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(if still { 250 } else { 33 }));
+        if !still {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if has_timer {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         (!still).then(|| since.elapsed().as_secs_f32())
     }
 
@@ -135,7 +148,7 @@ impl App {
         since: Instant,
     ) {
         let pal = &PAL;
-        let t = self.anim_t(ui, since).filter(|_| ringing);
+        let t = self.anim_t(ui, since, true);
         let tile = BigTile {
             name: label,
             id: peer_id,
@@ -153,7 +166,7 @@ impl App {
             tip: None,
         };
         let cancel = [("Cancel", Icon::HangUp, Tone::Stop, "Esc")];
-        if big_tile(ui, pal, &tile, t, &cancel).is_some() {
+        if big_tile(ui, pal, &tile, t, ringing, &cancel).is_some() {
             self.send(Command::Cancel);
         }
     }
@@ -161,7 +174,7 @@ impl App {
     pub(super) fn incoming(&mut self, ui: &mut Ui, name: &str, peer_id: &str, room: &[String]) {
         let pal = &PAL;
         let since = self.incoming_since.unwrap_or_else(Instant::now);
-        let t = self.anim_t(ui, since);
+        let t = self.anim_t(ui, since, false);
         let is_contact = self.shared.config().is_contact(peer_id);
         let sid = short_id(peer_id);
         let tile = BigTile {
@@ -183,19 +196,23 @@ impl App {
             ("Decline", Icon::HangUp, Tone::Stop, "Esc"),
             ("Answer", Icon::Phone, Tone::Go, "Enter"),
         ];
-        match big_tile(ui, pal, &tile, t, &buttons) {
+        match big_tile(ui, pal, &tile, t, true, &buttons) {
             Some(0) => self.send(Command::Decline),
             Some(_) => self.send(Command::Accept),
             None => {}
         }
     }
 
-    /// Enter answers (after a short delay), Esc declines.
+    /// Enter answers (after a short delay, when no button like "Decline" has focus);
+    /// Esc declines.
     pub(super) fn incoming_keys(&mut self, ctx: &egui::Context) {
         let ready = self
             .incoming_since
             .is_none_or(|t| t.elapsed() > ACCEPT_KEY_DELAY);
-        if ready && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        if incoming_enter_accepts(ready, nothing_focused)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        {
             self.send(Command::Accept);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.send(Command::Decline);
@@ -205,9 +222,8 @@ impl App {
     pub(super) fn in_call(&mut self, ui: &mut Ui, state: &UiState, fullscreen: bool) {
         let pal = &PAL;
         let ctx = ui.ctx().clone();
-        // Timer, level rings and stats move continuously.
-        ctx.request_repaint_after(Duration::from_millis(50));
         let Some(info) = state.call.clone() else {
+            ctx.request_repaint_after(Duration::from_millis(50));
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(pal.bg))
                 .show(ui, |ui| {
@@ -223,6 +239,7 @@ impl App {
         }
         self.fs_controls_rect = None;
 
+        let mut any_level_active = false;
         egui::Panel::bottom("call_pill")
             .frame(egui::Frame::new().fill(pal.bg).inner_margin(Margin {
                 left: 12,
@@ -231,7 +248,9 @@ impl App {
                 bottom: 14,
             }))
             .show_separator_line(false)
-            .show(ui, |ui| self.control_pill(ui, pal, state, &info));
+            .show(ui, |ui| {
+                any_level_active |= self.control_pill(ui, pal, state, &info);
+            });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.bg).inner_margin(Margin {
@@ -249,11 +268,11 @@ impl App {
                 if info.watched().is_some() {
                     self.sharer_chips(ui, pal, &info);
                     let avail = ui.available_size();
-                    let max_h = (avail.y - PEOPLE_STRIP_H).max(120.0);
+                    let max_h = watched_stage_max_height(avail.y);
                     // The picture and the people under it sit together, centered,
                     // instead of the picture floating in the middle of a tall gap.
                     let h = match self.remote_video.texture() {
-                        Some((_, size)) => fit_size(size, vec2(avail.x, max_h)).y.max(80.0),
+                        Some((_, size)) => fit_size(size, vec2(avail.x, max_h)).y.clamp(80.0, max_h),
                         None => max_h,
                     };
                     ui.add_space(((max_h - h) / 2.0).max(0.0));
@@ -264,39 +283,61 @@ impl App {
                         .id_salt("people_strip")
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                self.people(ui, pal, state, &info, vec2(96.0, 76.0), None);
-                            });
+                            egui::Frame::new()
+                                .inner_margin(Margin::same(PEOPLE_STRIP_PAD as i8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        any_level_active |= self.people(
+                                            ui,
+                                            pal,
+                                            state,
+                                            &info,
+                                            vec2(96.0, PEOPLE_STRIP_TILE_H),
+                                            None,
+                                        );
+                                    });
+                                });
                         });
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| self.people_board(ui, pal, state, &info));
+                        .show(ui, |ui| {
+                            egui::Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
+                                any_level_active |= self.people_board(ui, pal, state, &info);
+                            });
+                        });
                 }
                 if self.show_stats {
                     let at = Rect::from_min_size(board.min + vec2(8.0, 8.0), vec2(264.0, board.height() - 16.0));
-                    let mut child = ui.new_child(UiBuilder::new().max_rect(at));
-                    if stats_overlay(&mut child, pal, &info) {
+                    if stats_overlay_area(&ctx, pal, &info, at) {
                         self.set_show_stats(false);
                     }
                 }
             });
+
+        // Drive live rings at 20 fps while audio or pending animations are active;
+        // back off to 250 ms during quiet calls (decoded video frames already trigger
+        // their own repaints, and Settings' mic meter schedules its own 50 ms tick).
+        let any_pending = info.peers.iter().any(|p| !p.is_connected());
+        let fast_tick = any_level_active || (any_pending && kit::motion_on(ui));
+        ctx.request_repaint_after(Duration::from_millis(if fast_tick { 50 } else { 250 }));
     }
 
     /// Title, link quality, timer, pin and settings.
     fn call_header(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            let right_w = 192.0;
+            let right_w = 208.0;
             ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - right_w).max(120.0));
+                ui.set_max_width((ui.available_width() - right_w).max(110.0));
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let title = info.title();
                 ui.add(egui::Label::new(RichText::new(&title).size(19.0).strong().color(pal.text)).truncate().show_tooltip_when_elided(false))
                     .on_hover_text(&title);
                 let (color, text, tip) = connection_summary(pal, state, info);
-                kit::dot_label(ui, color, &text, pal.weak).on_hover_text(tip);
+                let reconnecting = matches!(state.phase, Phase::Reconnecting { .. });
+                kit::dot_label_pulsing(ui, color, &text, pal.weak, reconnecting).on_hover_text(tip);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -310,7 +351,15 @@ impl App {
                 if kit::round(ui, pal, Icon::Stats, tone, 34.0, &tip, 0.0).clicked() {
                     self.set_show_stats(!self.show_stats);
                 }
-                ui.label(RichText::new(call_timer(info)).monospace().size(15.0).color(pal.text))
+                egui::Frame::new()
+                    .fill(pal.raised)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(call_timer(info)).monospace().size(13.5).color(pal.text));
+                    })
+                    .response
                     .on_hover_text("Time in this call");
             });
         });
@@ -590,11 +639,16 @@ impl App {
             Some((id, _)) => {
                 if fullscreen {
                     p.rect_filled(area, CornerRadius::ZERO, Color32::BLACK);
+                } else {
+                    kit::paint_shadow(&p, rect, radius, 6, 22, 34);
                 }
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 p.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(id, uv));
                 if !fullscreen {
                     p.rect_stroke(rect, radius, Stroke::new(1.0, pal.border), StrokeKind::Outside);
+                    if resp.has_focus() {
+                        kit::focus_ring(ui, pal, rect, radius);
+                    }
                 }
                 if resp.double_clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -602,6 +656,9 @@ impl App {
             }
             None => {
                 // Waiting for the first decoded keyframe of the watched share.
+                if !fullscreen {
+                    kit::paint_shadow(&p, area, radius, 6, 22, 30);
+                }
                 p.rect_filled(area, radius, kit::mix(pal.text, Color32::BLACK, 0.25));
                 p.text(
                     area.center() + vec2(0.0, 18.0),
@@ -617,12 +674,31 @@ impl App {
                 return;
             }
         }
-        if fullscreen || !ui.rect_contains_pointer(rect) {
+        if fullscreen {
             return;
         }
-        // Stream size, top-left (the stats overlay shows it when open).
+        let vol_slider_key = ui.scope_id().with("stage_vol_id");
+        let hud_ids_key = ui.scope_id().with("stage_hud_ids");
+        let last_vol_id = ui.data(|d| d.get_temp::<egui::Id>(vol_slider_key));
+        let dragging_vol = ui.ctx().dragged_id().is_some_and(|d| Some(d) == last_vol_id)
+            || ui.ctx().drag_stopped_id().is_some_and(|d| Some(d) == last_vol_id);
+        let focused = ui.ctx().memory(|m| m.focused());
+        let last_hud_ids = ui.data(|d| d.get_temp::<[Option<egui::Id>; 5]>(hud_ids_key).unwrap_or([None; 5]));
+        let stage_active = video_hud_active(
+            ui.rect_contains_pointer(rect),
+            dragging_vol,
+            resp.has_focus(),
+            focused,
+            &last_hud_ids,
+        );
+        let hud_vis = kit::bool_t(ui, ui.scope_id().with("video_hud"), stage_active, 0.14);
+        if hud_vis <= 0.01 {
+            return;
+        }
+        // Stream size, top-left (capped so it never runs under the top-right toolbar).
         if !self.show_stats
             && let Some((w, h)) = peer.remote_share
+            && let Some(max_w) = stream_tag_max_width(rect.width())
         {
             let fps = if info.stats.video_recv_fps > 0 {
                 info.stats.video_recv_fps
@@ -633,14 +709,10 @@ impl App {
             if fps > 0 {
                 text.push_str(&format!(" · {fps} fps"));
             }
-            let font = FontId::proportional(12.0);
-            let max_w = (rect.width() - 24.0).max(40.0);
-            let mut job = egui::text::LayoutJob::simple_singleline(text, font, Color32::WHITE);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
-            let g = p.layout_job(job);
+            let g = p.layout_job(kit::one_line(&text, FontId::proportional(12.0), Color32::WHITE, max_w));
             let tag = Rect::from_min_size(rect.min + vec2(10.0, 10.0), g.size() + vec2(16.0, 8.0));
-            p.rect_filled(tag, CornerRadius::same(10), Color32::from_black_alpha(160));
-            p.galley(tag.min + vec2(8.0, 4.0), g, Color32::WHITE);
+            p.rect_filled(tag, CornerRadius::same(10), Color32::from_black_alpha((165.0 * hud_vis) as u8));
+            p.galley(tag.min + vec2(8.0, 4.0), g, Color32::WHITE.gamma_multiply(hud_vis));
         }
         // Quick actions, top-right; the volume slider goes first on a narrow picture.
         let Some((bar_w, with_slider)) = hover_bar_layout(rect.width()) else {
@@ -652,23 +724,36 @@ impl App {
                 .max_rect(bar)
                 .layout(Layout::right_to_left(Align::Min)),
         );
+        child.multiply_opacity(hud_vis);
         let ctx = ui.ctx().clone();
+        let mut hud_ids = [None; 5];
         egui::Frame::new()
-            .fill(pal.surface.gamma_multiply(0.94))
+            .fill(pal.surface.gamma_multiply(0.95))
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(20))
             .inner_margin(Margin::symmetric(6, 4))
+            .shadow(egui::Shadow {
+                offset: [0, 3],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_black_alpha(32),
+            })
             .show(&mut child, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let mut vol = self.shared.config().share_volume;
+                    if ui.ctx().dragged_id().is_none() && vol > 0.01 {
+                        self.saved_share_volume = vol;
+                    }
                     let muted = vol <= 0.001;
                     let (icon, tip) = if muted {
                         (Icon::VolumeOff, "Unmute the sound they share")
                     } else {
                         (Icon::Volume, "Mute the sound they share")
                     };
-                    if kit::round(ui, pal, icon, if muted { Tone::Stop } else { Tone::Ghost }, 30.0, tip, 0.0).clicked() {
+                    let mute_r = kit::round(ui, pal, icon, if muted { Tone::Stop } else { Tone::Ghost }, 30.0, tip, 0.0);
+                    hud_ids[0] = Some(mute_r.id);
+                    if stage_active && mute_r.clicked() {
                         self.toggle_share_sound_mute();
                         vol = self.shared.config().share_volume;
                     }
@@ -678,21 +763,42 @@ impl App {
                             let s = ui
                                 .add(egui::Slider::new(&mut vol, 0.0..=2.0).show_value(false).trailing_fill(true))
                                 .on_hover_text(format!("Shared sound volume: {:.0}%", vol * 100.0));
-                            self.apply_volume(&s, |c| c.share_volume = vol);
+                            s.widget_info(|| {
+                                egui::WidgetInfo::slider(
+                                    ui.is_enabled(),
+                                    (vol * 100.0).round() as f64,
+                                    "Shared sound volume",
+                                )
+                            });
+                            hud_ids[1] = Some(s.id);
+                            ui.data_mut(|d| d.insert_temp(vol_slider_key, s.id));
+                            if stage_active || s.dragged() || s.drag_stopped() {
+                                self.apply_volume(&s, |c| c.share_volume = vol);
+                                if !s.dragged() && vol > 0.01 {
+                                    self.saved_share_volume = vol;
+                                }
+                            }
                         });
                     }
-                    if kit::round(ui, pal, Icon::Refresh, Tone::Ghost, 30.0, "Refresh the picture (asks for a fresh frame)", 0.0).clicked() {
+                    let ref_r = kit::round(ui, pal, Icon::Refresh, Tone::Ghost, 30.0, "Refresh the picture (asks for a fresh frame)", 0.0);
+                    hud_ids[2] = Some(ref_r.id);
+                    if stage_active && ref_r.clicked() {
                         self.send(Command::RequestKeyframe);
                     }
                     let tip = format!("Stop watching {}'s screen", peer.name);
-                    if kit::round(ui, pal, Icon::Close, Tone::Ghost, 30.0, &tip, 0.0).clicked() {
+                    let close_r = kit::round(ui, pal, Icon::Close, Tone::Ghost, 30.0, &tip, 0.0);
+                    hud_ids[3] = Some(close_r.id);
+                    if stage_active && close_r.clicked() {
                         self.send(Command::WatchShare(None));
                     }
-                    if kit::round(ui, pal, Icon::Fullscreen, Tone::Ghost, 30.0, "Full screen (F11 or double-click)", 0.0).clicked() {
+                    let fs_r = kit::round(ui, pal, Icon::Fullscreen, Tone::Ghost, 30.0, "Full screen (F11 or double-click)", 0.0);
+                    hud_ids[4] = Some(fs_r.id);
+                    if stage_active && fs_r.clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                     }
                 });
             });
+        ui.data_mut(|d| d.insert_temp(hud_ids_key, hud_ids));
     }
 
     /// Full screen: only the picture, with the controls on mouse movement or a key.
@@ -705,8 +811,7 @@ impl App {
                 self.video_stage(ui, pal, rect, info, true);
                 if self.show_stats {
                     let at = Rect::from_min_size(rect.min + vec2(16.0, 16.0), vec2(264.0, rect.height() - 120.0));
-                    let mut child = ui.new_child(UiBuilder::new().max_rect(at));
-                    if stats_overlay(&mut child, pal, info) {
+                    if stats_overlay_area(&ctx, pal, info, at) {
                         self.set_show_stats(false);
                     }
                 }
@@ -731,25 +836,46 @@ impl App {
             || self.settings_open
             || self.picker_open
             || self.invite_open;
-        if !show {
+        let vis = kit::bool_t(ui, egui::Id::unique("fs_controls_vis"), show, 0.18);
+        if !show && vis <= 0.01 {
             self.fs_controls_rect = None;
             ctx.set_cursor_icon(egui::CursorIcon::None);
             // Hidden controls shouldn't keep focus (Space would press an invisible button).
             if let Some(id) = ctx.memory(|m| m.focused()) {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
+            if matches!(state.phase, Phase::Reconnecting { .. }) || self.show_stats {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Only schedule the 250 ms idle poll when a countdown or live overlay needs it
+        // (not continuously while an open settings/picker/invite sheet holds controls up).
+        let needs_tick = pointer_idle < FS_IDLE_HIDE
+            || key_idle < FS_IDLE_HIDE
+            || matches!(state.phase, Phase::Reconnecting { .. })
+            || self.show_stats;
+        if needs_tick {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let slide_y = -24.0 + 10.0 * (1.0 - vis);
         let area = egui::Area::new(egui::Id::unique("fs_controls"))
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, slide_y))
             .order(egui::Order::Foreground)
+            .interactable(show)
             .show(&ctx, |ui| {
+                ui.multiply_opacity(vis);
                 egui::Frame::new()
                     .fill(pal.surface.gamma_multiply(0.95))
                     .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(CornerRadius::same(30))
                     .inner_margin(Margin::symmetric(10, 8))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(52),
+                    })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -796,15 +922,23 @@ impl App {
         if !any {
             return None;
         }
+        let reveal = kit::reveal_t(ctx, egui::Id::unique("fs_status_reveal"), 0.14);
         let area = egui::Area::new(egui::Id::unique("fs_status"))
             .anchor(Align2::CENTER_TOP, vec2(0.0, 16.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.multiply_opacity(reveal);
                 egui::Frame::new()
                     .fill(pal.surface.gamma_multiply(0.95))
                     .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::symmetric(14, 6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(48),
+                    })
                     .show(ui, |ui| {
                         ui.set_max_width((ctx.content_rect().width() - 64.0).max(240.0));
                         ui.horizontal_wrapped(|ui| {
@@ -881,7 +1015,8 @@ impl App {
     }
 
     /// Everyone as big tiles when nobody's screen is on.
-    fn people_board(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) {
+    /// Returns true while any tile's live audio ring is non-zero.
+    fn people_board(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) -> bool {
         let count = info.peers.len() + 1;
         let (avail_w, avail_h) = (ui.available_width(), ui.available_height());
         // Two people share the board: stacked in a tall window, side by side in a wide one.
@@ -898,13 +1033,15 @@ impl App {
         // Each tile goes in its own cell, so a tall, narrow window can't push the
         // second person off to the right.
         let origin = ui.available_rect_before_wrap().min;
-        self.people(ui, pal, state, info, vec2(w, h), Some((origin, cols)));
+        let active = self.people(ui, pal, state, info, vec2(w, h), Some((origin, cols)));
         let rows = count.div_ceil(cols);
         ui.allocate_exact_size(vec2(avail_w, rows as f32 * (h + GAP) - GAP), Sense::hover());
+        active
     }
 
     /// "You" first, then everyone else, as tiles of `size`: in a grid of `cols`
     /// columns from `origin` when given, else one after another in `ui`'s layout.
+    /// Returns true while any tile's smoothed audio level is non-zero.
     fn people(
         &mut self,
         ui: &mut Ui,
@@ -913,14 +1050,24 @@ impl App {
         info: &CallInfo,
         size: Vec2,
         grid: Option<(Pos2, usize)>,
-    ) {
+    ) -> bool {
         let cell = |i: usize| grid.map(|(origin, cols)| grid_cell(origin, cols, size, i));
         let me_name = self.shared.config().display_name.clone();
         let me_id = state.my_id.clone().unwrap_or_else(|| "me".into());
         let level = if info.muted { 0.0 } else { info.input_level };
         let me_note = if info.deafened { "Deafened" } else { "" };
-        let me = PersonTile { name: &me_name, id: &me_id, note: me_note, level, muted: info.muted, me: true };
-        in_cell(ui, cell(0), |ui| person_tile(ui, pal, size, &me)).on_hover_text("You");
+        let me = PersonTile {
+            name: &me_name,
+            id: &me_id,
+            note: me_note,
+            level,
+            muted: info.muted,
+            me: true,
+            sharing: info.sharing.is_some(),
+            pending: false,
+        };
+        let (me_resp, mut any_active) = in_cell(ui, cell(0), |ui| person_tile(ui, pal, size, &me));
+        me_resp.on_hover_text("You");
         // Not mid-drag: unmuting after dragging to 0 % restores the level from before.
         let settled = ui.ctx().dragged_id().is_none();
         for (i, peer) in info.peers.iter().enumerate() {
@@ -937,11 +1084,24 @@ impl App {
                     String::new()
                 }
             });
-            let tile = PersonTile { name: &peer.name, id: &peer.id, note: &note, level, muted: peer.muted, me: false };
-            let resp = in_cell(ui, cell(i + 1), |ui| ui.push_id(&peer.id, |ui| person_tile(ui, pal, size, &tile)).inner)
-                .on_hover_text(format!("{} · right-click for volume and more", peer.name));
+            let tile = PersonTile {
+                name: &peer.name,
+                id: &peer.id,
+                note: &note,
+                level,
+                muted: peer.muted,
+                me: false,
+                sharing: peer.remote_share.is_some(),
+                pending: !peer.is_connected(),
+            };
+            let (resp, active) = in_cell(ui, cell(i + 1), |ui| {
+                ui.push_id(&peer.id, |ui| person_tile(ui, pal, size, &tile)).inner
+            });
+            any_active |= active;
+            let resp = resp.on_hover_text(format!("{} · click or right-click for volume and more", peer.name));
             self.peer_popup(&resp, pal, peer);
         }
+        any_active
     }
 
     /// Mute/unmute one person for us with a click, remembering their volume.
@@ -958,10 +1118,10 @@ impl App {
         });
     }
 
-    /// Right-click menu on a participant: volume, watch their screen, contact actions.
+    /// Click or right-click menu on a participant: volume, watch their screen, contact actions.
     fn peer_popup(&mut self, resp: &Response, pal: &Palette, peer: &PeerInfo) {
         let contact = self.shared.config().contact(&peer.id).cloned();
-        kit::context_menu(resp, pal)
+        kit::tile_menu(resp, pal)
             .width(250.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -989,13 +1149,25 @@ impl App {
                     let s = ui
                         .add(egui::Slider::new(&mut v, 0.0..=2.0).show_value(false).trailing_fill(true))
                         .on_hover_text(format!("Volume for {} (only for you)", peer.name));
+                    s.widget_info(|| {
+                        egui::WidgetInfo::slider(
+                            ui.is_enabled(),
+                            (v * 100.0).round() as f64,
+                            format!("{} volume", peer.name),
+                        )
+                    });
                     if s.changed() {
                         self.send(Command::SetPeerVolume {
                             peer_id: peer.id.clone(),
                             volume: v,
                         });
                     }
-                    ui.label(kit::weak(pal, format!("{:.0}%", v * 100.0)));
+                    ui.label(
+                        RichText::new(format!("{:>3.0}%", v * 100.0))
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.weak),
+                    );
                 });
                 kit::menu_separator(ui, pal);
                 if peer.remote_share.is_some() {
@@ -1062,6 +1234,7 @@ impl App {
         let devices = self.devices.clone();
         kit::context_menu(resp, pal)
             .width(280.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(270.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1075,24 +1248,30 @@ impl App {
                 } else {
                     (&devices.outputs, devices.default_output.as_deref())
                 };
-                for (value, label) in device_entries(list, default, current.as_ref()) {
-                    let on = value == current;
-                    let icon = on.then_some(Icon::Check);
-                    let color = if on { pal.accent_text } else { pal.text };
-                    if kit::menu_item(ui, pal, icon, &label, color).on_hover_text(&label).clicked() {
-                        if !on {
-                            self.shared.edit_config(|c| {
-                                if input {
-                                    c.input_device = value;
-                                } else {
-                                    c.output_device = value;
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (value, label) in device_entries(list, default, current.as_ref()) {
+                            let on = value == current;
+                            let icon = on.then_some(Icon::Check);
+                            let color = if on { pal.accent_text } else { pal.text };
+                            if kit::menu_item(ui, pal, icon, &label, color).clicked() {
+                                if !on {
+                                    self.shared.edit_config(|c| {
+                                        if input {
+                                            c.input_device = value;
+                                        } else {
+                                            c.output_device = value;
+                                        }
+                                    });
+                                    self.send(Command::RestartAudio);
                                 }
-                            });
-                            self.send(Command::RestartAudio);
+                                ui.close();
+                            }
                         }
-                        ui.close();
-                    }
-                }
+                    });
                 kit::menu_separator(ui, pal);
                 if kit::menu_item(ui, pal, Some(Icon::Sliders), "Sound settings", pal.text).clicked() {
                     self.open_settings(super::settings::SettingsTab::Audio);
@@ -1132,6 +1311,10 @@ impl App {
             .add_enabled_ui(can || sharing, |ui| kit::round(ui, pal, Icon::ShareScreen, tone, d, &tip, 0.0))
             .inner
             .on_disabled_hover_text(if info.share_starting { "Starting your screen share…" } else { "Wait for the call to reconnect" });
+        if info.share_starting {
+            let spin = Rect::from_center_size(r.rect.center(), Vec2::splat(d - 6.0));
+            widgets::spinner(&mut ui.new_child(UiBuilder::new().max_rect(spin)), d - 6.0, pal.accent_text);
+        }
         if r.clicked() {
             if sharing {
                 self.send(Command::StopShare);
@@ -1163,12 +1346,15 @@ impl App {
     }
 
     /// The floating controls, centered under the board.
-    fn control_pill(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) {
+    /// Returns true when the mic button has a non-zero live input level.
+    fn control_pill(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) -> bool {
         let d = 42.0;
         let gap = 8.0;
+        let sep_w = 1.0 + 2.0 * gap;
         let leave_w = 104.0;
         let pad = 8.0;
-        let w = 4.0 * d + 4.0 * gap + leave_w + 2.0 * pad;
+        let w = 4.0 * d + 3.0 * gap + sep_w + leave_w + 2.0 * pad;
+        let mut mic_active = false;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
             egui::Frame::new()
@@ -1177,18 +1363,27 @@ impl App {
                 .corner_radius(CornerRadius::same(((d + 2.0 * pad) / 2.0) as u8))
                 .inner_margin(Margin::same(pad as i8))
                 .shadow(egui::Shadow {
-                    offset: [0, 4],
-                    blur: 16,
+                    offset: [0, 5],
+                    blur: 18,
                     spread: 0,
-                    color: Color32::from_black_alpha(28),
+                    color: Color32::from_black_alpha(32),
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        self.mute_button(ui, pal, info, d);
+                        let mic_r = self.mute_button(ui, pal, info, d);
+                        mic_active = (!info.muted && info.input_level >= 0.02)
+                            || kit::level_active(ui, mic_r.id);
                         self.deafen_button(ui, pal, info, d);
                         self.share_button(ui, pal, state, info, d);
                         self.add_button(ui, pal, state, info, d);
+                        // Visual separator before the destructive Leave button.
+                        let (sep_r, _) = ui.allocate_exact_size(vec2(1.0, d - 14.0), Sense::hover());
+                        ui.painter().vline(
+                            sep_r.center().x,
+                            sep_r.top()..=sep_r.bottom(),
+                            Stroke::new(1.0, pal.border),
+                        );
                         let tip = format!("Leave call ({})", shortcut_text(ui.ctx(), &keys::HANG_UP));
                         if kit::button(ui, pal, Tone::Stop, Some(Icon::HangUp), "Leave", vec2(leave_w, d))
                             .on_hover_text(tip)
@@ -1199,6 +1394,7 @@ impl App {
                     });
                 });
         });
+        mic_active
     }
 }
 
@@ -1266,11 +1462,36 @@ fn hover_bar_layout(stage_w: f32) -> Option<(f32, bool)> {
     }
 }
 
+/// Max text width for the top-left stream tag so it never overlaps the top-right
+/// hover toolbar; returns `None` when too little horizontal room remains.
+fn stream_tag_max_width(stage_w: f32) -> Option<f32> {
+    let bar_reserve = hover_bar_layout(stage_w).map_or(0.0, |(w, _)| w + 16.0);
+    // 10 px left inset + 16 px tag horizontal padding + 10 px right inset.
+    let avail = stage_w - 36.0 - bar_reserve;
+    (avail >= 80.0).then_some(avail)
+}
+
+/// Bare `Enter` answers an incoming call only after `ACCEPT_KEY_DELAY` and when no
+/// specific button (such as "Decline") currently holds keyboard focus.
+fn incoming_enter_accepts(elapsed_ready: bool, nothing_focused: bool) -> bool {
+    elapsed_ready && nothing_focused
+}
+
+/// True when the windowed video-stage hover toolbar should stay visible & interactive.
+fn video_hud_active(
+    pointer_in_stage: bool,
+    dragging_vol: bool,
+    stage_focused: bool,
+    focused_id: Option<egui::Id>,
+    hud_ids: &[Option<egui::Id>],
+) -> bool {
+    let hud_focused = focused_id.is_some_and(|f| hud_ids.contains(&Some(f)));
+    pointer_in_stage || dragging_vol || stage_focused || hud_focused
+}
+
 /// One line of text centered on `center`, cut with an ellipsis past `max_w`.
 fn paint_line(p: &egui::Painter, center: Pos2, text: &str, font: FontId, color: Color32, max_w: f32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(20.0));
-    let g = p.layout_job(job);
+    let g = p.layout_job(kit::one_line(text, font, color, max_w.max(20.0)));
     p.galley(center - g.size() / 2.0, g, color);
 }
 
@@ -1281,50 +1502,63 @@ fn big_tile(
     pal: &Palette,
     tile: &BigTile,
     t: Option<f32>,
+    ringing: bool,
     buttons: &[(&str, Icon, Tone, &str)],
 ) -> Option<usize> {
+    let reveal = kit::reveal_t(ui.ctx(), ui.scope_id().with("big_tile_reveal"), 0.18);
     let area = ui.available_rect_before_wrap();
     let w = (area.width() - 8.0).min(320.0);
     let h = (area.height() - 130.0).clamp(200.0, 330.0);
-    let top = area.top() + ((area.height() - 100.0 - h) / 2.0).max(0.0);
+    let top = area.top() + ((area.height() - 100.0 - h) / 2.0).max(0.0) + 8.0 * (1.0 - reveal);
     let card = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
     if let Some(tip) = tile.tip {
         ui.interact(card, ui.scope_id().with("big_tile"), Sense::hover())
             .on_hover_text(tip);
     }
-    let p = ui.painter();
-    let tint = widgets::avatar_color(tile.id);
-    p.rect(
-        card,
-        CornerRadius::same(pal.radius),
-        kit::mix(pal.surface, tint, 0.16),
-        Stroke::new(1.0, pal.border),
-        StrokeKind::Inside,
-    );
-    let d = (h * 0.3).clamp(72.0, 100.0);
-    let c = pos2(card.center().x, card.top() + h * 0.4);
-    widgets::paint_ripples(p, c, d / 2.0, t, kit::mix(tint, pal.text, 0.2));
-    kit::paint_avatar(p, c, d, tile.name, tile.id, 0.0, pal.go_text);
-    paint_line(p, pos2(c.x, card.bottom() - 62.0), tile.name, FontId::proportional(22.0), pal.text, w - 32.0);
-    paint_line(p, pos2(c.x, card.bottom() - 34.0), &tile.sub, FontId::proportional(13.0), pal.weak, w - 32.0);
-
-    let bw = 128.0;
-    let total = buttons.len() as f32 * bw + (buttons.len().saturating_sub(1)) as f32 * GAP;
-    let mut x = card.center().x - total / 2.0;
-    let mut clicked = None;
-    for (i, (label, icon, tone, key)) in buttons.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x, card.bottom() + 18.0), vec2(bw, 44.0));
-        let resp = ui.put(r, |ui: &mut Ui| kit::button(ui, pal, *tone, Some(*icon), label, vec2(bw, 44.0)));
-        if resp.on_hover_text(*key).clicked() {
-            clicked = Some(i);
+    ui.scope(|ui| {
+        ui.multiply_opacity(reveal);
+        let p = ui.painter();
+        let tint = widgets::avatar_color(tile.id);
+        let r = CornerRadius::same(pal.radius);
+        kit::paint_shadow(p, card, r, 8, 28, 34);
+        p.rect(
+            card,
+            r,
+            kit::mix(pal.surface, tint, 0.16),
+            Stroke::new(1.0, pal.border),
+            StrokeKind::Inside,
+        );
+        let d = (h * 0.3).clamp(72.0, 100.0);
+        let c = pos2(card.center().x, card.top() + h * 0.4);
+        let ring_c = kit::mix(tint, pal.text, 0.2);
+        if ringing {
+            widgets::paint_ripples(p, c, d / 2.0, t, ring_c);
+        } else {
+            widgets::paint_pulse_halo(p, c, d / 2.0, t, ring_c);
         }
-        x += bw + GAP;
-    }
-    if let Some((note, color)) = &tile.note {
-        let y = card.bottom() + 18.0 + 44.0 + 20.0;
-        paint_line(ui.painter(), pos2(card.center().x, y), note, FontId::proportional(12.5), *color, area.width() - 16.0);
-    }
-    clicked
+        kit::paint_avatar(p, c, d, tile.name, tile.id, 0.0, pal.go_text);
+        paint_line(p, pos2(c.x, card.bottom() - 62.0), tile.name, FontId::proportional(22.0), pal.text, w - 32.0);
+        paint_line(p, pos2(c.x, card.bottom() - 34.0), &tile.sub, FontId::proportional(13.0), pal.weak, w - 32.0);
+
+        let bw = 128.0;
+        let total = buttons.len() as f32 * bw + (buttons.len().saturating_sub(1)) as f32 * GAP;
+        let mut x = card.center().x - total / 2.0;
+        let mut clicked = None;
+        for (i, (label, icon, tone, key)) in buttons.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, card.bottom() + 18.0), vec2(bw, 44.0));
+            let resp = ui.put(r, |ui: &mut Ui| kit::button(ui, pal, *tone, Some(*icon), label, vec2(bw, 44.0)));
+            if resp.on_hover_text(*key).clicked() {
+                clicked = Some(i);
+            }
+            x += bw + GAP;
+        }
+        if let Some((note, color)) = &tile.note {
+            let y = card.bottom() + 18.0 + 44.0 + 20.0;
+            paint_line(ui.painter(), pos2(card.center().x, y), note, FontId::proportional(12.5), *color, area.width() - 16.0);
+        }
+        clicked
+    })
+    .inner
 }
 
 /// What a person tile shows.
@@ -1335,47 +1569,139 @@ struct PersonTile<'a> {
     level: f32,
     muted: bool,
     me: bool,
+    sharing: bool,
+    pending: bool,
 }
 
-/// A person in the call, glowing while they speak.
-fn person_tile(ui: &mut Ui, pal: &Palette, size: Vec2, t: &PersonTile) -> Response {
+/// Vertical geometry of a [`person_tile`]: avatar center & diameter, name center Y,
+/// and optional note center Y — all guaranteed to stay strictly inside `rect`.
+#[derive(Debug, Clone, Copy)]
+struct PersonTileLayout {
+    avatar_center: Pos2,
+    avatar_d: f32,
+    name_y: f32,
+    name_font: f32,
+    note_y: Option<f32>,
+    small: bool,
+}
+
+fn person_tile_layout(rect: Rect, has_note: bool) -> PersonTileLayout {
+    let h = rect.height();
+    let small = h < 100.0;
+    let show_note = has_note && !small;
+    let name_font = if small { 11.5 } else if h < 126.0 { 13.5 } else { 14.5 };
+    let note_gap = if h < 126.0 { 15.0 } else { 19.0 };
+    let name_gap = if small { 10.0 } else if h < 126.0 { 12.0 } else { 17.0 };
+    let pad_y = if small { 8.0 } else { 10.0 };
+    let text_block = name_font + if show_note { note_gap + 12.0 } else { 0.0 };
+    let max_d = (h - 2.0 * pad_y - name_gap - text_block).max(24.0);
+    let avatar_d = (h * if small { 0.42 } else { 0.38 }).clamp(26.0, 108.0).min(max_d);
+    let total_h = avatar_d + name_gap + text_block;
+    let top = rect.center().y - total_h / 2.0;
+    let avatar_center = pos2(rect.center().x, top + avatar_d / 2.0);
+    let name_y = top + avatar_d + name_gap + name_font / 2.0;
+    let note_y = show_note.then_some(name_y + note_gap);
+    PersonTileLayout {
+        avatar_center,
+        avatar_d,
+        name_y,
+        name_font,
+        note_y,
+        small,
+    }
+}
+
+/// A person in the call, glowing smoothly while they speak.
+/// Returns `(response, level_active)` so `in_call` knows when to back off its tick rate.
+fn person_tile(ui: &mut Ui, pal: &Palette, size: Vec2, t: &PersonTile) -> (Response, bool) {
     let sense = if t.me { Sense::hover() } else { Sense::click() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let label = if t.me { format!("{} (you)", t.name) } else { t.name.to_string() };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !t.me, &label));
+    resp.widget_info(|| {
+        let role = if t.me { egui::Role::Label } else { egui::Role::Button };
+        egui::WidgetInfo::labeled(role, true, &label)
+    });
+    if !t.me {
+        kit::cursor_hand(ui, &resp);
+    }
+    let hov = if t.me {
+        0.0
+    } else {
+        kit::hover_t(ui, resp.id, resp.hovered() || resp.has_focus())
+    };
+    let press = if t.me {
+        0.0
+    } else {
+        kit::press_t(ui, resp.id, resp.is_pointer_button_down_on())
+    };
+    let shift = if kit::motion_on(ui) { press * 1.0 - hov * 0.6 } else { 0.0 };
+    let draw_rect = rect.translate(vec2(0.0, shift));
+
+    let smooth_lvl = kit::smooth_level(ui, resp.id, t.level);
+    let speak_amt = ((smooth_lvl - 0.025) / 0.975).clamp(0.0, 1.0).sqrt();
+
     let p = ui.painter();
     let r = CornerRadius::same(pal.radius.min(20));
     let tint = widgets::avatar_color(t.id);
-    let speaking = t.level > 0.05;
-    let hovered = resp.hovered() && !t.me;
-    let fill = kit::mix(pal.surface, tint, if hovered { 0.22 } else { 0.12 });
-    let stroke = if speaking {
-        Stroke::new(3.0, pal.go.gamma_multiply(0.45 + 0.55 * t.level.sqrt()))
-    } else {
-        Stroke::new(1.0, pal.border)
-    };
-    p.rect(rect, r, fill, stroke, StrokeKind::Inside);
-    let small = size.y < 100.0;
-    let d = (size.y * if small { 0.42 } else { 0.4 }).clamp(28.0, 110.0);
-    let c = pos2(rect.center().x, rect.top() + size.y * if small { 0.38 } else { 0.42 });
-    kit::paint_avatar(p, c, d, t.name, t.id, 0.0, pal.go_text);
+    if hov > 0.01 {
+        kit::paint_shadow(p, draw_rect, r, 4, 14, (20.0 * hov * (1.0 - 0.5 * press)) as u8);
+    }
+    let base_tint = if t.pending { 0.06 } else { 0.12 };
+    let fill = kit::mix(pal.surface, tint, base_tint + 0.10 * hov + 0.03 * press);
+    let border_c = kit::mix(
+        kit::mix(pal.border, kit::mix(tint, pal.text, 0.2), hov),
+        pal.go,
+        speak_amt,
+    );
+    let stroke_w = 1.0 + 0.5 * hov + 2.0 * speak_amt;
+    p.rect(draw_rect, r, fill, Stroke::new(stroke_w, border_c), StrokeKind::Inside);
+
+    let lay = person_tile_layout(draw_rect, !t.note.is_empty());
+    let (c, d) = (lay.avatar_center, lay.avatar_d);
+    if t.pending {
+        let anim = kit::motion_on(ui).then(|| ui.input(|i| i.time) as f32);
+        widgets::paint_pulse_halo(p, c, d / 2.0, anim, pal.weak);
+    }
+    kit::paint_avatar(p, c, d, t.name, t.id, smooth_lvl, pal.go);
     if t.muted {
         kit::badge(p, pal, c + Vec2::splat(d * 0.36), (d * 0.36).max(16.0), Icon::MicOff, pal.stop);
     }
-    let font = FontId::proportional(if small { 11.5 } else { 14.5 });
-    let y = c.y + d / 2.0 + if small { 10.0 } else { 18.0 };
-    paint_line(p, pos2(rect.center().x, y), &label, font, pal.text, rect.width() - 16.0);
-    if !small && !t.note.is_empty() {
-        paint_line(p, pos2(rect.center().x, y + 20.0), t.note, FontId::proportional(12.0), pal.weak, rect.width() - 16.0);
+    if t.sharing {
+        let bd = if lay.small { 18.0 } else { 24.0 };
+        let bc = pos2(draw_rect.right() - bd / 2.0 - 8.0, draw_rect.top() + bd / 2.0 + 8.0);
+        kit::badge(p, pal, bc, bd, Icon::Screen, pal.accent);
+    }
+    paint_line(
+        p,
+        pos2(draw_rect.center().x, lay.name_y),
+        &label,
+        FontId::proportional(lay.name_font),
+        pal.text,
+        draw_rect.width() - 16.0,
+    );
+    if let Some(ny) = lay.note_y {
+        paint_line(p, pos2(draw_rect.center().x, ny), t.note, FontId::proportional(11.5), pal.weak, draw_rect.width() - 16.0);
     }
     if resp.has_focus() {
-        kit::focus_ring(ui, pal, rect, r);
+        kit::focus_ring(ui, pal, draw_rect, r);
     }
-    resp
+    (resp, smooth_lvl > 0.0 || t.level >= 0.02)
+}
+
+/// Renders [`stats_overlay`] inside its own foreground `Area` so clicks, double-clicks,
+/// and hover tooltips never bleed through to the video stage or tiles behind it.
+fn stats_overlay_area(ctx: &egui::Context, pal: &Palette, info: &CallInfo, at: Rect) -> bool {
+    egui::Area::new(egui::Id::unique("stats_overlay"))
+        .fixed_pos(at.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| stats_overlay(ui, pal, info, at.height()))
+        .inner
 }
 
 /// Returns true when its close button was clicked.
-fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo) -> bool {
+fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo, max_h: f32) -> bool {
+    let reveal = kit::reveal_t(ui.ctx(), egui::Id::unique("stats_overlay_reveal"), 0.14);
+    ui.multiply_opacity(reveal);
     let s = &info.stats;
     let mut close = false;
     egui::Frame::new()
@@ -1402,14 +1728,14 @@ fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo) -> bool {
             };
             let sections = stats_sections(info);
             // Short windows: scroll instead of spilling past the board.
-            let max_h = (ui.available_height() - 28.0).max(80.0);
+            let scroll_h = (max_h - 56.0).max(80.0);
             egui::ScrollArea::vertical()
-                .max_height(max_h)
+                .max_height(scroll_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for (i, (title, rows)) in sections.into_iter().enumerate() {
                         if let Some(title) = title {
-                            ui.add_space(6.0);
+                            kit::divider(ui, pal);
                             ui.label(RichText::new(title).size(12.0).strong().color(pal.text));
                         }
                         egui::Grid::new(("stats_grid", i))
@@ -1423,8 +1749,13 @@ fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo) -> bool {
                                     ui.end_row();
                                 }
                                 for (k, v) in rows {
-                                    ui.label(RichText::new(k).size(12.0).color(pal.weak));
-                                    ui.label(RichText::new(v).size(12.0).monospace().color(pal.text));
+                                    ui.add_sized(
+                                        vec2(96.0, 16.0),
+                                        egui::Label::new(RichText::new(k).size(12.0).color(pal.weak)).truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(v).size(12.0).monospace().color(pal.text)).truncate(),
+                                    );
                                     ui.end_row();
                                 }
                             });
@@ -1648,6 +1979,195 @@ mod tests {
         let (w, slider) = hover_bar_layout(220.0).unwrap();
         assert!(!slider && w + 20.0 <= 220.0);
         assert_eq!(hover_bar_layout(120.0), None);
+    }
+
+    #[test]
+    fn stream_tag_leaves_room_for_hover_toolbar() {
+        // Default 468 px window (~436 px stage): both toolbar and tag fit cleanly without overlap.
+        let tag_w = stream_tag_max_width(436.0).expect("tag fits at default width");
+        assert!(tag_w + 36.0 + HOVER_BAR_W + 16.0 <= 436.0 + 0.1);
+        // Min 380 px window (~348 px stage): tag fits or yields cleanly, never overlaps toolbar.
+        if let Some(w) = stream_tag_max_width(348.0) {
+            let bar_w = hover_bar_layout(348.0).unwrap().0;
+            assert!(w + 36.0 + bar_w + 16.0 <= 348.0 + 0.1);
+        }
+        // Very narrow stage where toolbar takes almost all space: tag hides.
+        assert_eq!(stream_tag_max_width(240.0), None);
+        // Tiny stage where toolbar itself is hidden: tag uses remaining width.
+        assert!(stream_tag_max_width(140.0).is_some());
+    }
+
+    #[test]
+    fn person_tile_layout_keeps_avatar_name_and_note_inside_rect() {
+        for h in [76.0_f32, 100.0, 110.0, 116.0, 130.0, 200.0] {
+            let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(140.0, h));
+            for has_note in [false, true] {
+                let lay = person_tile_layout(rect, has_note);
+                let avatar_top = lay.avatar_center.y - lay.avatar_d / 2.0;
+                let avatar_bot = lay.avatar_center.y + lay.avatar_d / 2.0;
+                assert!(avatar_top >= rect.top() + 4.0, "h={h} avatar top clipped");
+                assert!(lay.name_y - lay.name_font / 2.0 > avatar_bot, "h={h} name overlaps avatar");
+                assert!(lay.name_y + lay.name_font / 2.0 <= rect.bottom() - 4.0, "h={h} name clipped");
+                if let Some(ny) = lay.note_y {
+                    assert!(ny > lay.name_y, "h={h} note above name");
+                    assert!(ny + 6.0 <= rect.bottom() - 4.0, "h={h} note spills past bottom: ny={ny} bot={}", rect.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incoming_enter_does_not_steal_focus_from_decline_button() {
+        assert!(incoming_enter_accepts(true, true));
+        assert!(!incoming_enter_accepts(false, true));
+        // Focused "Decline" button: bare Enter must NOT fire Accept.
+        assert!(!incoming_enter_accepts(true, false));
+    }
+
+    #[test]
+    fn video_hud_stays_visible_on_tab_into_toolbar_under_reduce_motion() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let stage_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(420.0, 240.0));
+        let hud_ids_key = egui::Id::unique("test_video_hud_ids");
+
+        let run_step = |raw: egui::RawInput| -> (egui::Id, Option<egui::Id>, bool) {
+            let mut stage_id = egui::Id::NULL;
+            let mut mute_id = None;
+            let mut active = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(stage_rect, ui.scope_id().with("stage"), Sense::click());
+                stage_id = resp.id;
+                let focused = ui.ctx().memory(|m| m.focused());
+                let last_ids = ui.data(|d| d.get_temp::<[Option<egui::Id>; 5]>(hud_ids_key).unwrap_or([None; 5]));
+                active = video_hud_active(false, false, resp.has_focus(), focused, &last_ids);
+                let hud_vis = kit::bool_t(ui, ui.scope_id().with("hud"), active, 0.14);
+                if hud_vis > 0.01 {
+                    let r = kit::round(ui, &PAL, Icon::Volume, Tone::Ghost, 30.0, "Mute", 0.0);
+                    mute_id = Some(r.id);
+                    ui.data_mut(|d| d.insert_temp(hud_ids_key, [Some(r.id), None, None, None, None]));
+                }
+            });
+            out.textures_delta.clear();
+            (stage_id, mute_id, active)
+        };
+
+        // Pass 1: focus stage -> HUD renders and records mute button's ID.
+        let (stage_id, _, _) = run_step(egui::RawInput { time: Some(1.0), ..Default::default() });
+        ctx.memory_mut(|m| m.request_focus(stage_id));
+        let (_, mute_id, active) = run_step(egui::RawInput { time: Some(1.1), ..Default::default() });
+        assert!(active);
+        let mute_id = mute_id.expect("HUD should render while stage has focus");
+
+        // Pass 2: Tab moves focus from stage to mute button under reduce_motion (0 s anim).
+        // HUD MUST remain active immediately with zero 1-frame disappearance!
+        ctx.memory_mut(|m| m.request_focus(mute_id));
+        let (_, mute_after, active_after) = run_step(egui::RawInput { time: Some(1.2), ..Default::default() });
+        assert!(active_after, "HUD disappeared on Tab-in under reduce_motion");
+        assert_eq!(mute_after, Some(mute_id));
+    }
+
+    #[test]
+    fn video_hud_stays_active_on_slider_release_outside_stage() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let stage_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(420.0, 240.0));
+        let slider_key = egui::Id::unique("test_stage_vol_id");
+        let mut vol = 1.0_f32;
+
+        let run_pass = |raw: egui::RawInput, vol: &mut f32| -> (Rect, bool, bool) {
+            let mut slider_rect = Rect::NOTHING;
+            let mut active = false;
+            let mut stopped = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let last_id = ui.data(|d| d.get_temp::<egui::Id>(slider_key));
+                let dragging_vol = ui.ctx().dragged_id().is_some_and(|d| Some(d) == last_id)
+                    || ui.ctx().drag_stopped_id().is_some_and(|d| Some(d) == last_id);
+                active = video_hud_active(ui.rect_contains_pointer(stage_rect), dragging_vol, false, None, &[None; 5]);
+                let hud_vis = kit::bool_t(ui, ui.scope_id().with("hud_drag"), active, 0.14);
+                if hud_vis > 0.01 {
+                    let s = ui.put(
+                        Rect::from_min_size(pos2(300.0, 20.0), vec2(80.0, 24.0)),
+                        egui::Slider::new(vol, 0.0..=2.0).show_value(false),
+                    );
+                    slider_rect = s.rect;
+                    stopped = s.drag_stopped();
+                    ui.data_mut(|d| d.insert_temp(slider_key, s.id));
+                }
+            });
+            out.textures_delta.clear();
+            (slider_rect, active, stopped)
+        };
+
+        // Hover stage so HUD appears and we learn slider rect.
+        let (slider_rect, active, _) = run_pass(
+            egui::RawInput {
+                time: Some(1.0),
+                events: vec![egui::Event::PointerMoved(stage_rect.center())],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        assert!(active);
+        let grab = slider_rect.center();
+
+        // Press slider, then drag outside stage_rect.
+        let _ = run_pass(
+            egui::RawInput {
+                time: Some(1.1),
+                events: vec![
+                    egui::Event::PointerMoved(grab),
+                    egui::Event::PointerButton {
+                        pos: grab,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        let outside = pos2(stage_rect.right() + 60.0, stage_rect.top() - 20.0);
+        let (_, active_drag, _) = run_pass(
+            egui::RawInput {
+                time: Some(1.2),
+                events: vec![egui::Event::PointerMoved(outside)],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        assert!(active_drag);
+
+        // Release outside stage_rect under reduce_motion: HUD must stay alive for the release
+        // frame so `s.drag_stopped()` runs and persists the new volume.
+        let (_, active_release, stopped) = run_pass(
+            egui::RawInput {
+                time: Some(1.3),
+                events: vec![egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        assert!(active_release, "HUD vanished on release outside stage under reduce_motion");
+        assert!(stopped, "slider drag_stopped() must fire on release frame to persist volume");
+    }
+
+    #[test]
+    fn people_strip_budget_fits_tile_padding_and_scrollbar() {
+        let strip_no_bar = 6.0 + 2.0 + 2.0 * PEOPLE_STRIP_PAD + PEOPLE_STRIP_TILE_H;
+        assert!(PEOPLE_STRIP_H >= strip_no_bar + 12.0, "PEOPLE_STRIP_H={PEOPLE_STRIP_H} clips strip/scrollbar");
+        // Typical 480 px tall window with header + pill (~340 px avail): stage + full strip fit without clipping.
+        let avail_y = 340.0;
+        let max_h = watched_stage_max_height(avail_y);
+        assert!(max_h + PEOPLE_STRIP_H <= avail_y + 0.1);
+        // Tight height clamps video gracefully at 80 px.
+        assert_eq!(watched_stage_max_height(140.0), 80.0);
     }
 
     #[test]

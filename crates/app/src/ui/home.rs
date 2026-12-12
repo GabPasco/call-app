@@ -1,11 +1,9 @@
 //! Home: a light speed-dial board. Your invite code is the first tile, every
 //! saved friend is a tile you click to call, and the box on top calls any code.
 
-use std::time::Duration;
-
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use super::kit::{self, PAL, Palette, Tone};
@@ -95,7 +93,8 @@ impl App {
                     self.name_label(ui, pal, 24.0, w);
                 });
                 let (c, text, tip) = network_status(pal, state);
-                kit::dot_label(ui, c, text, pal.weak).on_hover_text(tip);
+                let connecting = matches!(state.phase, Phase::Starting);
+                kit::dot_label_pulsing(ui, c, text, pal.weak, connecting).on_hover_text(tip);
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 let tip = format!("Settings ({})", shortcut_text(&ctx, &keys::SETTINGS));
@@ -113,7 +112,9 @@ impl App {
         // The dial box.
         let mut submit = false;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 96.0).max(120.0);
+            let has_input = !self.join_input.is_empty();
+            let clear_w = if has_input { 36.0 } else { 0.0 };
+            let w = (ui.available_width() - 96.0 - clear_w).max(110.0);
             let te = kit::field(ui, pal, &mut self.join_input, "Paste an invite code to call", w, true, "Invite code");
             if std::mem::take(&mut self.focus_query) {
                 te.request_focus();
@@ -121,15 +122,37 @@ impl App {
             if te.changed() {
                 self.join_error = None;
             }
+            if (te.has_focus() || te.lost_focus())
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.join_input.clear();
+                self.join_error = None;
+            }
             submit |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = blocker(&state.phase).is_none()
-                && matches!(check_target(&self.join_input, state), Target::Valid(_));
+            if has_input
+                && kit::round(ui, pal, Icon::Close, Tone::Ghost, 28.0, "Clear (Esc)", 0.0).clicked()
+            {
+                self.join_input.clear();
+                self.join_error = None;
+                te.request_focus();
+            }
+            let target = check_target(&self.join_input, state);
+            let block = blocker(&state.phase);
+            let ready = block.is_none() && matches!(target, Target::Valid(_));
+            let disabled_tip = match (block, &target) {
+                (Some(why), _) => why,
+                (None, Target::Empty) => "Paste an invite code first",
+                (None, Target::Own) => "That's your own code — send it to a friend instead",
+                (None, Target::Invalid(e)) => e,
+                (None, Target::Valid(_)) => "",
+            };
             let go = ui
                 .add_enabled_ui(ready, |ui| {
                     kit::button(ui, pal, Tone::Accent, Some(Icon::Phone), "Call", vec2(88.0, 38.0))
                 })
                 .inner
-                .on_hover_text("Enter");
+                .on_hover_text("Enter")
+                .on_disabled_hover_text(disabled_tip);
             submit |= go.clicked();
         });
         if submit {
@@ -142,10 +165,23 @@ impl App {
             kit::section(ui, pal, "Your people");
             if contacts.len() >= FILTER_MIN || !self.contact_filter.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let te = kit::field(ui, pal, &mut self.contact_filter, "Find", 140.0, false, "Find a friend");
-                    // egui drops focus on Esc before we see it, so check both.
+                    let has_filter = !self.contact_filter.is_empty();
+                    let mut clear_clicked = false;
+                    if has_filter
+                        && kit::round(ui, pal, Icon::Close, Tone::Ghost, 26.0, "Clear filter (Esc)", 0.0).clicked()
+                    {
+                        self.contact_filter.clear();
+                        clear_clicked = true;
+                    }
+                    // Shrink field width when Clear appears so the magnifying glass stays anchored.
+                    let field_w = if has_filter { 102.0 } else { 136.0 };
+                    let te = kit::field(ui, pal, &mut self.contact_filter, "Find a friend", field_w, false, "Find a friend");
+                    if clear_clicked {
+                        te.request_focus();
+                    }
+                    widgets::icon(ui, Icon::Search, 14.0, pal.weak);
+                    // egui drops focus on Esc before we see it, so check both (and consume Esc even when empty).
                     if (te.has_focus() || te.lost_focus())
-                        && !self.contact_filter.is_empty()
                         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
                     {
                         self.contact_filter.clear();
@@ -162,44 +198,53 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Tiles: our code, then friends (or a hint when there are none).
-                let total = shown.len() + 1 + usize::from(contacts.is_empty());
-                let cols = tile_columns(ui.available_width(), total);
-                let side = ((ui.available_width() - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
-                let size = vec2(side, (side * 0.92).max(110.0));
-                let mut i = 0;
-                let mut menu_open = false;
-                while i < total {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = GAP;
-                        for _ in 0..cols {
-                            if i >= total {
-                                break;
-                            }
-                            if i == 0 {
-                                self.code_tile(ui, pal, state, size);
-                            } else if contacts.is_empty() {
-                                hint_tile(ui, pal, size);
-                            } else {
-                                let c = &shown[i - 1];
-                                let resp = contact_tile(ui, pal, c, size, blocked);
-                                if resp.clicked() && blocked.is_none() {
-                                    self.dial(c.id.clone(), c.name.clone());
+                // Keep 5 px inner breathing room so focus rings and hover shadows never clip.
+                egui::Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
+                    // Tiles: our code, then friends (or a hint when there are none).
+                    let total = shown.len() + 1 + usize::from(contacts.is_empty());
+                    let cols = tile_columns(ui.available_width(), total);
+                    let side = ((ui.available_width() - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+                    let size = vec2(side, (side * 0.92).max(110.0));
+                    let mut i = 0;
+                    let mut menu_open = false;
+                    while i < total {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            for _ in 0..cols {
+                                if i >= total {
+                                    break;
                                 }
-                                menu_open |= self.contact_menu(&resp, pal, c);
+                                if i == 0 {
+                                    self.code_tile(ui, pal, state, size);
+                                } else if contacts.is_empty() {
+                                    hint_tile(ui, pal, size);
+                                } else {
+                                    let c = &shown[i - 1];
+                                    let resp = contact_tile(ui, pal, c, size, blocked);
+                                    if resp.clicked() && blocked.is_none() {
+                                        self.dial(c.id.clone(), c.name.clone());
+                                    }
+                                    menu_open |= self.contact_menu(&resp, pal, c);
+                                }
+                                i += 1;
                             }
-                            i += 1;
-                        }
-                    });
-                    ui.add_space(GAP - ui.spacing().item_spacing.y);
-                }
-                if !menu_open {
-                    // A closed menu forgets a half-confirmed Remove.
-                    self.confirm_remove = None;
-                }
-                if shown.is_empty() && !contacts.is_empty() {
-                    ui.label(kit::weak(pal, "Nobody matches that search."));
-                }
+                        });
+                        ui.add_space(GAP - ui.spacing().item_spacing.y);
+                    }
+                    if !menu_open {
+                        // A closed menu forgets a half-confirmed Remove.
+                        self.confirm_remove = None;
+                    }
+                    if shown.is_empty() && !contacts.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(kit::weak(pal, "Nobody matches that search."));
+                            if kit::button(ui, pal, Tone::Ghost, None, "Clear search", vec2(0.0, 26.0)).clicked() {
+                                self.contact_filter.clear();
+                            }
+                        });
+                    }
+                });
             });
     }
 
@@ -213,6 +258,8 @@ impl App {
                     .char_limit(NAME_MAX)
                     .margin(Margin::symmetric(8, 2)),
             );
+            let value = self.name_edit.clone();
+            te.widget_info(|| egui::WidgetInfo::text_edit(true, &value, &value, "Display name"));
             if std::mem::take(&mut self.focus_name) {
                 te.request_focus();
             }
@@ -229,19 +276,66 @@ impl App {
         }
         let name = self.shared.config().display_name.clone();
         let saved = self.flash.active(ui.ctx(), "name");
-        let resp = ui
-            .add(
-                egui::Label::new(RichText::new(&name).size(size).strong().color(pal.text))
-                    .truncate()
-                    .show_tooltip_when_elided(false)
-                    .sense(Sense::click()),
-            )
-            .on_hover_text("Your name, as friends see it. Click to change it.");
+        let id = ui.scope_id().with("name_btn");
+        let saved_t = kit::bool_t(ui, id.with("saved"), saved, 0.16);
+        let badge_galley = (saved_t > 0.02).then(|| {
+            ui.painter()
+                .layout_no_wrap("Saved".into(), FontId::proportional(11.5), pal.go_text)
+        });
+        // Keep the badge slot fixed while visible (fade opacity only) so long names
+        // never re-truncate and jitter frame-by-frame during fade-in/out.
+        let badge_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 26.0);
+        let badge_reserve = if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 };
+        let avail_w = (width - badge_reserve).max(60.0);
+        let pad_x = 5.0;
+        let galley = ui.painter().layout_job(kit::one_line(
+            &name,
+            FontId::proportional(size),
+            pal.text,
+            (avail_w - 26.0 - 2.0 * pad_x).max(34.0),
+        ));
+        let btn_w = (galley.size().x + 26.0 + 2.0 * pad_x).min(avail_w);
+        let btn_h = (galley.size().y + 4.0).max(30.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, btn_h), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Display name: {name}")));
+        let hov = kit::hover_t(ui, id, resp.hovered() || resp.has_focus());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
-        if saved {
-            ui.label(RichText::new("Saved").size(12.0).color(pal.go_text));
+        let p = ui.painter();
+        let r = CornerRadius::same(8);
+        if hov > 0.01 {
+            p.rect_filled(rect, r, pal.raised.gamma_multiply(hov));
+        }
+        let text_pos = pos2(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0);
+        let text_w = galley.size().x;
+        p.galley(text_pos, galley, pal.text);
+        if hov > 0.04 {
+            let icon_r = Rect::from_center_size(
+                pos2(rect.left() + pad_x + text_w + 13.0, rect.center().y),
+                Vec2::splat(13.0),
+            );
+            widgets::paint_icon(p, icon_r, Icon::Edit, pal.weak.gamma_multiply(hov));
+        }
+        if resp.has_focus() {
+            kit::focus_ring_inset(ui, pal, rect, r);
+        }
+        let resp = resp.on_hover_text("Your name, as friends see it. Click to change it.");
+        if let Some(g) = badge_galley {
+            let (b_rect, _) = ui.allocate_exact_size(vec2(badge_w, g.size().y + 8.0), Sense::hover());
+            let bp = ui.painter().with_clip_rect(b_rect);
+            bp.rect_filled(
+                b_rect,
+                CornerRadius::same(10),
+                pal.go_text.gamma_multiply(0.14 * saved_t),
+            );
+            let check_r = Rect::from_center_size(pos2(b_rect.left() + 11.0, b_rect.center().y), Vec2::splat(11.0));
+            widgets::paint_icon(&bp, check_r, Icon::Check, pal.go_text.gamma_multiply(saved_t));
+            bp.galley(
+                pos2(b_rect.left() + 20.0, b_rect.center().y - g.size().y / 2.0),
+                g,
+                pal.go_text.gamma_multiply(saved_t),
+            );
         }
         if resp.clicked() {
             self.name_edit = name;
@@ -311,8 +405,32 @@ impl App {
         };
         // The line is always reserved, so a hint showing up doesn't push the grid down.
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), JOIN_HINT_H), Sense::hover());
-        if let Some((color, icon, text)) = hint {
+        let id = ui.scope_id().with("join_hint");
+        let vis = kit::bool_t(ui, id.with("vis"), hint.is_some(), 0.14);
+        let cache_id = id.with("last");
+        let shown = match hint {
+            Some(cur) => {
+                let changed = ui.data(|d| {
+                    d.get_temp::<(Color32, Icon, String)>(cache_id).as_ref() != Some(&cur)
+                });
+                if changed {
+                    ui.data_mut(|d| d.insert_temp(cache_id, cur.clone()));
+                }
+                Some(cur)
+            }
+            None if vis > 0.01 => ui.data(|d| d.get_temp::<(Color32, Icon, String)>(cache_id)),
+            None => {
+                if ui.data(|d| d.get_temp::<(Color32, Icon, String)>(cache_id).is_some()) {
+                    ui.data_mut(|d| d.remove::<(Color32, Icon, String)>(cache_id));
+                }
+                None
+            }
+        };
+        if let Some((color, icon, text)) = shown
+            && vis > 0.01
+        {
             let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+            line.multiply_opacity(vis);
             line.spacing_mut().item_spacing.x = 6.0;
             widgets::icon(&mut line, icon, 14.0, color);
             // One line: a long error is cut, with the full text on hover.
@@ -336,43 +454,91 @@ impl App {
     fn code_tile(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, size: Vec2) {
         let ctx = ui.ctx().clone();
         let ready = state.ticket.is_some();
-        let copied = self.flash.active(&ctx, "ticket");
+        let flash_prog = self.flash.progress(&ctx, "ticket");
+        let copied = flash_prog.is_some();
         let (rect, resp) = ui.allocate_exact_size(size, if ready { Sense::click() } else { Sense::hover() });
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, "Copy my invite code"));
-        let p = ui.painter();
-        let r = CornerRadius::same(pal.radius);
-        let fill = match (copied, resp.hovered() && ready) {
-            (true, _) => pal.go,
-            (false, true) => kit::mix(pal.accent, Color32::BLACK, 0.08),
-            (false, false) => pal.accent,
-        };
-        let fg = if copied { pal.on_go } else { pal.on_accent };
-        p.rect_filled(rect, r, fill);
-        let icon_r = Rect::from_min_size(rect.min + vec2(16.0, 16.0), Vec2::splat(26.0));
         if ready {
-            widgets::paint_icon(p, icon_r, if copied { Icon::Check } else { Icon::Copy }, fg);
-        } else {
-            let c = icon_r.center();
-            // Offline (Failed) shows Retry instead; no point spinning there.
-            let still = self.reduce_motion() || matches!(state.phase, Phase::Failed { .. });
-            let t = if still { 0.0 } else { ui.input(|i| i.time) as f32 };
-            p.circle_stroke(c, 10.0, Stroke::new(2.5, fg.gamma_multiply(0.3)));
-            let a = t * 4.0;
-            p.circle_filled(c + vec2(a.cos(), a.sin()) * 10.0, 3.0, fg);
-            if t > 0.0 {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            }
+            kit::cursor_hand(ui, &resp);
         }
-        let (title, sub) = match (ready, copied, &state.ticket_error) {
-            (false, _, Some(_)) => ("Your code", "Still trying…"),
-            (false, _, None) => ("Your code", "Getting ready…"),
-            (true, true, _) => ("Copied!", "Send it to a friend"),
-            (true, false, _) => ("Your code", "Click to copy"),
-        };
-        p.text(rect.left_bottom() + vec2(16.0, -38.0), Align2::LEFT_BOTTOM, title, FontId::proportional(18.0), fg);
-        p.text(rect.left_bottom() + vec2(16.0, -16.0), Align2::LEFT_BOTTOM, sub, FontId::proportional(12.5), fg.gamma_multiply(0.85));
-        if resp.has_focus() {
-            kit::focus_ring(ui, pal, rect, r);
+        if ui.is_rect_visible(rect) {
+            let hov = kit::hover_t(ui, resp.id, (resp.hovered() || resp.has_focus()) && ready);
+            let press = kit::press_t(ui, resp.id, resp.is_pointer_button_down_on() && ready);
+            let copied_t = kit::bool_t(ui, resp.id.with("copied"), copied, 0.18);
+
+            let shift = if kit::motion_on(ui) { press * 1.2 - hov * 0.8 } else { 0.0 };
+            let draw_rect = rect.translate(vec2(0.0, shift));
+            let p = ui.painter().clone();
+            let r = CornerRadius::same(pal.radius);
+            let shadow_alpha = (22.0 + 18.0 * hov - 16.0 * press).max(0.0) as u8;
+            kit::paint_shadow(&p, draw_rect, r, 4, 16, shadow_alpha);
+
+            let accent_shaded = kit::mix(pal.accent, Color32::BLACK, 0.08 * hov + 0.08 * press);
+            let go_shaded = kit::mix(pal.go, Color32::BLACK, 0.06 * hov + 0.08 * press);
+            let fill = kit::mix(accent_shaded, go_shaded, copied_t);
+            let fg = kit::mix(pal.on_accent, pal.on_go, copied_t);
+            p.rect_filled(draw_rect, r, fill);
+
+            // Subtle decorative corner arc clipped inside the card for depth.
+            let clipped = p.with_clip_rect(draw_rect);
+            let deco_c = pos2(draw_rect.right() - 8.0, draw_rect.top() + 8.0);
+            clipped.circle_stroke(
+                deco_c,
+                draw_rect.width() * 0.34,
+                Stroke::new(1.5, Color32::from_white_alpha((22.0 + 14.0 * hov) as u8)),
+            );
+            clipped.circle_stroke(
+                deco_c,
+                draw_rect.width() * 0.50,
+                Stroke::new(1.0, Color32::from_white_alpha((12.0 + 8.0 * hov) as u8)),
+            );
+
+            let icon_r = Rect::from_min_size(draw_rect.min + vec2(16.0, 16.0), Vec2::splat(26.0));
+            // Switch immediately to Check when copied starts (so the ripple rings Check),
+            // and switch back to Copy halfway through the green -> coral fade-out.
+            let show_copied = copied || copied_t >= 0.5;
+            let offline = matches!(state.phase, Phase::Failed { .. });
+            if ready {
+                // Brief ~320 ms VSync-aligned ripple ring right after clicking Copy.
+                if let Some(prog) = flash_prog
+                    && kit::motion_on(ui)
+                    && prog < 0.18
+                {
+                    let rp = kit::ease_out_cubic(prog / 0.18);
+                    clipped.circle_stroke(
+                        icon_r.center(),
+                        13.0 + 11.0 * rp,
+                        Stroke::new(2.0, fg.gamma_multiply((1.0 - rp) * 0.55)),
+                    );
+                    ctx.request_repaint();
+                }
+                widgets::paint_icon(&p, icon_r, if show_copied { Icon::Check } else { Icon::Copy }, fg);
+            } else if offline {
+                widgets::paint_icon(&p, icon_r, Icon::Warning, fg.gamma_multiply(0.85));
+            } else {
+                widgets::spinner(
+                    &mut ui.new_child(egui::UiBuilder::new().max_rect(icon_r)),
+                    24.0,
+                    fg,
+                );
+            }
+            let (title, sub) = match (ready, show_copied, offline, &state.ticket_error) {
+                (false, _, true, _) => ("Your code", "Offline"),
+                (false, _, false, Some(_)) => ("Your code", "Still trying…"),
+                (false, _, false, None) => ("Your code", "Getting ready…"),
+                (true, true, _, _) => ("Copied!", "Send it to a friend"),
+                (true, false, _, _) => ("Your code", "Click to copy"),
+            };
+            let text_w = (draw_rect.width() - 32.0).max(20.0);
+            let paint_truncated = |y_bottom: f32, text: &str, size: f32, color: Color32| {
+                let g = p.layout_job(kit::one_line(text, FontId::proportional(size), color, text_w));
+                p.galley(pos2(draw_rect.left() + 16.0, y_bottom - g.size().y), g, color);
+            };
+            paint_truncated(draw_rect.bottom() - 36.0, title, 18.0, fg);
+            paint_truncated(draw_rect.bottom() - 16.0, sub, 12.5, fg.gamma_multiply(0.88));
+            if resp.has_focus() {
+                kit::focus_ring(ui, pal, draw_rect, r);
+            }
         }
         let tip = match &state.ticket_error {
             Some(e) if !ready => format!("Still preparing your invite code: {e}"),
@@ -388,6 +554,7 @@ impl App {
     fn contact_menu(&mut self, resp: &Response, pal: &Palette, c: &Contact) -> bool {
         kit::context_menu(resp, pal)
             .width(220.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(210.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -441,7 +608,7 @@ impl App {
                 ui.add_space(6.0);
             }
             Phase::Starting => {
-                kit::strip(ui, pal, pal.weak, Icon::Refresh, "Connecting to the network…", |_| {});
+                kit::strip_loading(ui, pal, pal.weak, "Connecting to the network…", |_| {});
                 ui.add_space(6.0);
             }
             _ => {}
@@ -462,7 +629,7 @@ impl App {
         let ctx = ui.ctx().clone();
         match status {
             UpdateStatus::Downloading { progress, .. } => {
-                kit::strip(ui, pal, pal.accent_text, Icon::Refresh, &format!("Downloading {version}… {:.0}%", progress * 100.0), |_| {});
+                kit::strip_loading(ui, pal, pal.accent_text, &format!("Downloading {version}… {:.0}%", progress * 100.0), |_| {});
             }
             UpdateStatus::Installed(_) => {
                 kit::strip(ui, pal, pal.go_text, Icon::Check, &format!("Version {version} is ready"), |ui| {
@@ -501,48 +668,108 @@ fn network_status(pal: &Palette, state: &UiState) -> (Color32, &'static str, &'s
 /// A friend's tile: tinted with their color; click to call.
 fn contact_tile(ui: &mut Ui, pal: &Palette, c: &Contact, size: Vec2, blocked: Option<&str>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, blocked.is_none(), format!("Call {}", c.name)));
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    let r = CornerRadius::same(pal.radius);
-    let tint = widgets::avatar_color(&c.id);
-    let fill = kit::mix(pal.surface, tint, if hovered { 0.24 } else { 0.14 });
-    let stroke = if hovered {
-        Stroke::new(1.5, kit::mix(tint, pal.text, 0.2))
-    } else {
-        Stroke::new(1.0, pal.border)
-    };
-    p.rect(rect, r, fill, stroke, StrokeKind::Inside);
-    let d = (size.x * 0.36).clamp(36.0, 54.0);
-    kit::paint_avatar(p, rect.min + vec2(14.0 + d / 2.0, 14.0 + d / 2.0), d, &c.name, &c.id, 0.0, pal.go_text);
-    if hovered && blocked.is_none() {
-        let pc = pos2(rect.right() - 26.0, rect.top() + 26.0);
-        p.circle_filled(pc, 16.0, pal.go);
-        widgets::paint_icon(p, Rect::from_center_size(pc, Vec2::splat(15.0)), Icon::Phone, pal.on_go);
+    let callable = blocked.is_none();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, callable, format!("Call {}", c.name)));
+    if callable {
+        kit::cursor_hand(ui, &resp);
     }
-    let text_w = rect.width() - 28.0;
-    let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), FontId::proportional(15.5), pal.text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-    let g = p.layout_job(job);
-    p.galley(pos2(rect.left() + 14.0, rect.bottom() - 46.0), g, pal.text);
-    let sub = if hovered && blocked.is_none() { "Click to call".to_string() } else { short_id(&c.id) };
-    p.text(rect.left_bottom() + vec2(14.0, -14.0), Align2::LEFT_BOTTOM, sub, FontId::proportional(11.5), pal.weak);
-    if resp.has_focus() {
-        kit::focus_ring(ui, pal, rect, r);
+    if ui.is_rect_visible(rect) {
+        let hov = kit::hover_t(ui, resp.id, (resp.hovered() || resp.has_focus()) && callable);
+        let press = kit::press_t(ui, resp.id, resp.is_pointer_button_down_on() && callable);
+        let shift = if kit::motion_on(ui) { press * 1.2 - hov * 0.8 } else { 0.0 };
+        let draw_rect = rect.translate(vec2(0.0, shift));
+
+        let p = ui.painter();
+        let r = CornerRadius::same(pal.radius);
+        let tint = widgets::avatar_color(&c.id);
+        if hov > 0.01 {
+            let shadow_alpha = (22.0 * hov * (1.0 - 0.6 * press)).max(0.0) as u8;
+            kit::paint_shadow(p, draw_rect, r, 4, 14, shadow_alpha);
+        }
+        let fill = kit::mix(pal.surface, tint, 0.12 + 0.11 * hov + 0.04 * press);
+        let border_c = kit::mix(pal.border, kit::mix(tint, pal.text, 0.2), hov);
+        let stroke = Stroke::new(1.0 + 0.5 * hov, border_c);
+        p.rect(draw_rect, r, fill, stroke, StrokeKind::Inside);
+
+        let d = (size.x * 0.36).clamp(36.0, 54.0);
+        kit::paint_avatar(p, draw_rect.min + vec2(14.0 + d / 2.0, 14.0 + d / 2.0), d, &c.name, &c.id, 0.0, pal.go_text);
+
+        if hov > 0.02 && callable {
+            let pc = pos2(draw_rect.right() - 26.0, draw_rect.top() + 26.0);
+            let scale = 0.72 + 0.28 * hov;
+            let rad = 16.0 * scale;
+            kit::paint_shadow(
+                p,
+                Rect::from_center_size(pc, Vec2::splat(rad * 2.0)),
+                CornerRadius::same(rad as u8),
+                2,
+                8,
+                (28.0 * hov) as u8,
+            );
+            p.circle_filled(pc, rad, pal.go.gamma_multiply(hov));
+            widgets::paint_icon(
+                p,
+                Rect::from_center_size(pc, Vec2::splat(15.0 * scale)),
+                Icon::Phone,
+                pal.on_go.gamma_multiply(hov),
+            );
+        }
+
+        let text_w = draw_rect.width() - 28.0;
+        let sub_font = FontId::proportional(11.5);
+        let sub_g = p.layout_job(kit::one_line(&short_id(&c.id), sub_font.clone(), pal.weak, text_w));
+        let sub_h = sub_g.size().y;
+        let name_g = p.layout_job(kit::one_line(&c.name, FontId::proportional(15.5), pal.text, text_w));
+        let sub_y = draw_rect.bottom() - 12.0 - sub_h;
+        // Explicit 4 px gap keeps descenders (g, y, p) cleanly above the subtitle.
+        let name_y = sub_y - 4.0 - name_g.size().y;
+        p.galley(pos2(draw_rect.left() + 14.0, name_y), name_g, pal.text);
+
+        let sub_pos = pos2(draw_rect.left() + 14.0, sub_y);
+        if callable && hov > 0.02 {
+            let a_id = (1.0 - hov * 1.5).clamp(0.0, 1.0);
+            let a_call = ((hov - 0.25) / 0.75).clamp(0.0, 1.0);
+            if a_id > 0.02 {
+                p.galley(sub_pos, sub_g, pal.weak.gamma_multiply(a_id));
+            }
+            if a_call > 0.02 {
+                let call_g = p.layout_job(kit::one_line("Click to call", sub_font, pal.go_text, text_w));
+                p.galley(sub_pos, call_g, pal.go_text.gamma_multiply(a_call));
+            }
+        } else {
+            p.galley(sub_pos, sub_g, pal.weak);
+        }
+
+        if resp.has_focus() {
+            kit::focus_ring(ui, pal, draw_rect, r);
+        }
     }
     match blocked {
         Some(why) => resp.on_hover_text(why),
-        None => resp.on_hover_text(format!("Call {} · right-click for more", c.name)),
+        None => resp.on_hover_text(format!("Call {} · right-click or Shift+F10 for more", c.name)),
     }
 }
 
 /// Shown in the grid before there are any friends.
 fn hint_tile(ui: &mut Ui, pal: &Palette, size: Vec2) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
     let p = ui.painter();
     let r = CornerRadius::same(pal.radius);
-    p.rect(rect.shrink(1.0), r, Color32::TRANSPARENT, Stroke::new(1.5, pal.border), StrokeKind::Inside);
-    widgets::paint_icon(p, Rect::from_min_size(rect.min + vec2(16.0, 16.0), Vec2::splat(24.0)), Icon::UserPlus, pal.weak);
+    p.rect_filled(rect.shrink(1.0), r, pal.surface.gamma_multiply(0.45));
+    kit::paint_dashed_rect(
+        p,
+        rect.shrink(1.5),
+        pal.radius as f32,
+        7.0,
+        5.0,
+        Stroke::new(1.5, pal.border),
+    );
+    let icon_bg = Rect::from_min_size(rect.min + vec2(14.0, 14.0), Vec2::splat(36.0));
+    p.circle_filled(icon_bg.center(), 18.0, pal.raised);
+    widgets::paint_icon(p, Rect::from_center_size(icon_bg.center(), Vec2::splat(18.0)), Icon::UserPlus, pal.weak);
     let g = p.layout(
         "Save friends during a call to call them here in one click.".into(),
         FontId::proportional(12.5),

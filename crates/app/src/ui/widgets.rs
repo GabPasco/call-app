@@ -283,35 +283,101 @@ pub fn paint_ripples(p: &Painter, center: Pos2, radius: f32, t: Option<f32>, col
         return;
     };
     for k in 0..3 {
-        let phase = (t / 2.4 + k as f32 / 3.0).fract();
-        let r = radius * (1.0 + 0.7 * phase);
-        let alpha = (1.0 - phase).powi(2) * 0.5;
-        p.circle_stroke(center, r, Stroke::new(2.0, color.gamma_multiply(alpha)));
+        let phase = (t / 2.6 + k as f32 / 3.0).fract();
+        // Ease-out radius so ripples glide gently outward and decelerate.
+        let eased = 1.0 - (1.0 - phase).powi(2);
+        let r = radius * (1.0 + 0.78 * eased);
+        // Smooth fade-in from the avatar edge, then soft decay.
+        let fade_in = (phase * 6.0).min(1.0);
+        let alpha = fade_in * (1.0 - phase).powi(2) * 0.48;
+        let width = 2.4 - 0.8 * phase;
+        p.circle_stroke(center, r, Stroke::new(width, color.gamma_multiply(alpha)));
     }
 }
 
-/// A spinner drawn as a rotating arc, matching the icon stroke style.
+/// A calm breathing halo for "Connecting…" before ringing begins.
+pub fn paint_pulse_halo(p: &Painter, center: Pos2, radius: f32, t: Option<f32>, color: Color32) {
+    let wave = match t {
+        Some(t) => 0.5 - 0.5 * (t * 2.6).cos(),
+        None => 0.5,
+    };
+    let r = radius * (1.12 + 0.14 * wave);
+    let alpha = 0.22 + 0.26 * wave;
+    p.circle_stroke(center, r, Stroke::new(2.5, color.gamma_multiply(alpha)));
+}
+
+/// A spinner drawn as a rotating arc on a faint track, matching the icon stroke style.
 pub fn spinner(ui: &mut Ui, size: f32, color: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let stroke = Stroke::new((size * 0.11).max(1.5), color);
+    let track = Stroke::new(stroke.width, color.gamma_multiply(0.20));
+    let r = size * 0.4;
+    ui.painter().circle_stroke(rect.center(), r, track);
     // Reduced motion (animations off): a still, partly filled ring.
     if ui.style().animation_time == 0.0 {
-        ui.painter().circle_stroke(
-            rect.center(),
-            size * 0.4,
-            Stroke::new(stroke.width, color.gamma_multiply(0.3)),
-        );
         ui.painter()
-            .line(arc(rect.center(), size * 0.4, -90.0, 90.0, 16), stroke);
+            .line(arc(rect.center(), r, -90.0, 90.0, 16), stroke);
         return resp;
     }
     let t = ui.input(|i| i.time) as f32;
-    let start = (t * 300.0) % 360.0;
+    // `arc` uses counter-clockwise angles (y up), so decreasing angles spin clockwise.
+    let start = -(t * 320.0) % 360.0;
+    // Gentle arc breathing gives a crisp modern spinner without extra cost.
+    let sweep = 215.0 + 55.0 * (t * 2.2).sin();
     ui.painter().line(
-        arc(rect.center(), size * 0.4, start, start + 270.0, 24),
+        arc(rect.center(), r, start, start - sweep, 24),
         stroke,
     );
     // ~30 fps is plenty for a spinner and halves the cost on high-refresh screens.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lum(c: Color32) -> f32 {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+
+    #[test]
+    fn avatar_colors_keep_white_initial_readable() {
+        let white_l = 1.0_f32;
+        for id in ["a", "b", "c", "d", "e", "f", "alice", "bob", "carol", "dave", "eve", "frank"] {
+            let c = avatar_color(id);
+            let ratio = (white_l + 0.05) / (lum(c) + 0.05);
+            assert!(ratio >= 3.0, "avatar_color({id:?}) = {c:?} has contrast {ratio:.2} < 3.0");
+        }
+    }
+
+    #[test]
+    fn clipped_offscreen_spinner_requests_no_repaint() {
+        let ctx = eframe::egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 1.0 / 12.0);
+        // Warm up initial context layout passes.
+        for t in [0.1, 0.2] {
+            let mut out = ctx.run_ui(eframe::egui::RawInput { time: Some(t), ..Default::default() }, |_| {});
+            out.textures_delta.clear();
+        }
+        let mut out = ctx.run_ui(eframe::egui::RawInput { time: Some(1.0), ..Default::default() }, |ui| {
+            // Clip rect excludes the spinner completely.
+            ui.set_clip_rect(Rect::from_min_size(Pos2::new(500.0, 500.0), vec2(50.0, 50.0)));
+            spinner(ui, 16.0, Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.viewport_output
+                .values()
+                .all(|v| v.repaint_delay == std::time::Duration::MAX),
+            "offscreen clipped spinner must not schedule 30 fps repaints"
+        );
+    }
 }

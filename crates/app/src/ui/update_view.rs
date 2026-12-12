@@ -38,17 +38,22 @@ impl App {
                 "Includes pre-releases so you can test new changes before they go to stable."
             }
         };
-        kit::row(ui, pal, "Update channel", 112.0, |ui| {
+        super::settings::responsive_row(ui, pal, "Update channel", 112.0, 148.0, |ui| {
             let labels: Vec<String> = UpdateChannel::ALL.iter().map(|c| c.label().to_string()).collect();
             let on = UpdateChannel::ALL.iter().position(|&c| c == channel);
             ui.add_enabled_ui(can_switch, |ui| {
-                if let Some(i) = kit::segmented(ui, pal, "Update channel", &labels, on) {
+                if let Some(i) = kit::segmented_tip(
+                    ui,
+                    pal,
+                    "Update channel",
+                    &labels,
+                    on,
+                    channel_hint,
+                    Some("Can't switch while an update downloads."),
+                ) {
                     channel = UpdateChannel::ALL[i];
                 }
-            })
-            .response
-            .on_hover_text(channel_hint)
-            .on_disabled_hover_text("Can't switch while an update downloads.");
+            });
         });
         if channel != prev_channel {
             self.shared.edit_config(|c| c.update_channel = channel);
@@ -91,6 +96,7 @@ impl App {
                     widgets::spinner(ui, 14.0, pal.accent_text);
                     ui.label(kit::weak(pal, format!("Downloading {version}… {:.0}%", progress * 100.0)));
                 });
+                kit::progress_bar(ui, pal, "update_dl", *progress);
             }
             Status::Installed(version) => {
                 kit::status(ui, pal.go_text, Icon::Check, &format!("Version {version} is installed."));
