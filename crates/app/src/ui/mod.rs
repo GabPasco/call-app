@@ -304,6 +304,8 @@ pub struct App {
     motion_applied: Option<bool>,
     /// The tooltip wrap width currently applied to the style.
     tooltip_w_applied: f32,
+    /// Window content size seen by the previous pass, to notice resizes.
+    last_content_size: Option<egui::Vec2>,
     /// Present while `close_to_tray` is on (and the OS has a tray).
     tray: Option<tray::Tray>,
     /// Creating the tray failed; don't retry every frame.
@@ -391,6 +393,7 @@ impl App {
             key_activity: Instant::now(),
             motion_applied: None,
             tooltip_w_applied: 0.0,
+            last_content_size: None,
             tray: None,
             tray_failed: false,
             hiding: false,
@@ -790,6 +793,13 @@ impl eframe::App for App {
             ctx.all_styles_mut(|s| s.animation_time = if reduce { 0.0 } else { 1.0 / 12.0 });
             self.motion_applied = Some(reduce);
         }
+        // eframe paints once per resize event and then waits for the next event.
+        // On Windows the frame presented for the final size of a drag is
+        // occasionally not the one the compositor shows, leaving the window at
+        // its old size with a black band along the edge until something else
+        // repaints. One extra pass after the size stops changing fixes that; it
+        // costs a single frame per resize and never repaints an idle window.
+        settle_after_resize(&ctx, &mut self.last_content_size);
         let tip_w = kit::tooltip_width(ctx.content_rect().width());
         if (tip_w - self.tooltip_w_applied).abs() > 1.0 {
             ctx.all_styles_mut(|s| s.spacing.tooltip_width = tip_w);
@@ -906,6 +916,23 @@ impl eframe::App for App {
     }
 }
 
+/// How long after the last resize to paint once more (see `App::ui`).
+const RESIZE_SETTLE_REPAINT: Duration = Duration::from_millis(100);
+
+/// True when the window content changed size since the previous pass.
+fn resized_since(prev: Option<egui::Vec2>, now: egui::Vec2) -> bool {
+    prev.is_some_and(|p| (p - now).abs().max_elem() >= 0.5)
+}
+
+/// Schedule one repaint [`RESIZE_SETTLE_REPAINT`] after the window size changes.
+fn settle_after_resize(ctx: &egui::Context, last: &mut Option<egui::Vec2>) {
+    let size = ctx.content_rect().size();
+    if resized_since(*last, size) {
+        ctx.request_repaint_after(RESIZE_SETTLE_REPAINT);
+    }
+    *last = Some(size);
+}
+
 fn toast_lift(in_call: bool, video_fullscreen: bool, fs_controls_visible: bool) -> f32 {
     if in_call && (!video_fullscreen || fs_controls_visible) {
         -92.0
@@ -917,6 +944,48 @@ fn toast_lift(in_call: bool, video_fullscreen: bool, fs_controls_visible: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_settle_repaint_only_follows_a_size_change() {
+        let a = egui::vec2(468.0, 640.0);
+        // First pass has nothing to compare against.
+        assert!(!resized_since(None, a));
+        // Idle passes at the same size schedule nothing (no repaint loop).
+        assert!(!resized_since(Some(a), a));
+        assert!(!resized_since(Some(a), a + egui::vec2(0.2, 0.0)));
+        // Any real change, vertical or horizontal, schedules one settle pass.
+        assert!(resized_since(Some(a), egui::vec2(468.0, 700.0)));
+        assert!(resized_since(Some(a), egui::vec2(380.0, 640.0)));
+    }
+
+    #[test]
+    fn resize_settle_repaint_is_requested_once_per_resize() {
+        let ctx = egui::Context::default();
+        let mut last = None;
+        // Returns the repaint delay the pass asked for (`None`: sleep until input).
+        let mut pass = |size: egui::Vec2| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| settle_after_resize(ui.ctx(), &mut last));
+            out.textures_delta.clear();
+            out.viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .min()
+                .filter(|d| *d < Duration::from_secs(60))
+        };
+        let a = egui::vec2(468.0, 640.0);
+        let b = egui::vec2(468.0, 760.0);
+        // The first passes of a fresh context settle egui itself; skip them.
+        pass(a);
+        pass(a);
+        assert_eq!(pass(a), None, "idle at a steady size: no repaint scheduled");
+        assert_eq!(pass(b), Some(RESIZE_SETTLE_REPAINT), "a resize schedules a settle pass");
+        assert_eq!(pass(b), None, "the settle pass itself schedules nothing more");
+        assert_eq!(pass(b), None);
+    }
 
     #[test]
     fn flash_progress_tracks_key_and_expiry() {
