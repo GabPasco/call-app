@@ -26,13 +26,13 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 
 ## Using it
 
-1. Start `call-app.exe` and set your name.
-2. **Invite**: click **Copy invite code** and send the code to your friend (Discord, WhatsApp…).
-3. Your friend pastes it under **Join** and clicks **Call**. You get an Accept / Decline prompt.
-4. In the call: mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **+ Add** (invite contacts or paste a code to grow into a group call up to 8 people), **Share** (pick a monitor/window and configure resolution, FPS, bitrate, codec, and audio — or switch/reconfigure live), per-peer volume sliders, **Settings** (`Ctrl+,`), pin window on top, stats overlay, hang up.
-5. Click **Save contact** to call each other later without a new code.
+1. Start `call-app.exe` and click your name to set it.
+2. **Invite**: click the **Your code** tile to copy your invite code and send it to your friend (Discord, WhatsApp…).
+3. Your friend pastes it in the box at the top and clicks **Call** (or presses Enter). You get an Answer / Decline screen (Enter / Esc).
+4. In the call, the floating bar has mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **Share** (`Ctrl+Shift+E`: pick a monitor or window and set resolution, FPS, bitrate, codec and sound, or switch what you share live), **Add people** (invite contacts or paste a code to grow into a group call of up to 8 people) and **Leave** (`Ctrl+Shift+H`). Right-click someone's tile for their volume, to watch their screen, or to save them as a contact; right-click the mic or headphones button to switch microphone or speaker. The header has pin-on-top (also next to Settings on the home screen), connection details (`Ctrl+I`) and **Settings** (`Ctrl+,`). Hovering a shared screen shows its sound volume, refresh, stop watching and full screen (also `F11` or a double-click).
+5. Save someone as a contact to call them later from their tile on the home screen, without a new code. Right-click a contact's tile to rename them, copy their ID or remove them.
 
-Incoming calls ring, and short sounds mark a call connecting or ending, peers joining or leaving, screen shares starting or stopping, mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Sounds**.
+Incoming calls ring, and short sounds mark a call connecting or ending, peers joining or leaving, screen shares starting or stopping, mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Audio → Sounds**.
 
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
 
