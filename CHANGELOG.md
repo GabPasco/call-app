@@ -2,6 +2,26 @@
 
 All notable changes to `call-app` are documented in this file.
 
+## [v0.4.0-beta.4] - 2026-12-17
+
+Calls work with `v0.4.0-beta.3`: the wire protocol didn't change.
+
+### Added
+- **Light and dark themes:** the app follows your system by default. Pick **Light** or **Dark** under **Settings → General → Theme**. (#20)
+- **New app icon:** the taskbar and tray icons follow the app's theme. The `.exe` file itself always shows the dark version. (#20)
+
+### Changed
+- **Redesigned app:** a compact window with a tile for each contact on the home screen, a tile for each person in a call, and new settings, sharing and invite panels. Keyboard shortcuts are the same. (#20)
+- **New title bar (Windows):** the app draws its own, in the colors of the theme. Dragging, snapping and resizing still work as in other windows. (#20)
+- On Windows the window is now drawn with DirectX 12 when available, then Vulkan or OpenGL. (#20)
+
+### Fixed
+- **Window frozen on an old picture after a resize:** this could happen on NVIDIA cards while sharing the screen the app was on. (#20)
+- The offer to allow call-app in Windows Firewall no longer counts relay time left over from an earlier call. (#20)
+- Installing an update from Settings after clicking **Later** shows the restart notice on the home screen again. (#20)
+
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.4.0-beta.3...v0.4.0-beta.4
+
 ## [v0.4.0-beta.3] - 2026-12-10
 
 ### Breaking / Protocol
