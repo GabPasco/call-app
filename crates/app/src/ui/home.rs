@@ -116,32 +116,26 @@ impl App {
         // The dial box.
         let mut submit = false;
         ui.horizontal(|ui| {
-            let has_input = !self.join_input.is_empty();
-            let clear_w = if has_input { 36.0 } else { 0.0 };
-            let w = (ui.available_width() - 96.0 - clear_w).max(110.0);
-            let te = kit::field(ui, pal, &mut self.join_input, "Paste an invite code to call", w, true, "Invite code");
+            let w = (ui.available_width() - 96.0).max(110.0);
+            let dial = kit::clearable_field(
+                ui,
+                pal,
+                &mut self.join_input,
+                "Paste an invite code to call",
+                w,
+                true,
+                "Invite code",
+                true,
+            );
             // A sheet over Home keeps the keyboard; take it once the sheet closes.
-            let covered = self.settings_open || self.rename_contact.is_some();
+            let covered = self.active_sheet.is_open();
             if !covered && std::mem::take(&mut self.focus_query) {
-                te.request_focus();
+                dial.response.request_focus();
             }
-            if te.changed() {
+            if dial.changed() {
                 self.join_error = None;
             }
-            if (te.has_focus() || te.lost_focus())
-                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-            {
-                self.join_input.clear();
-                self.join_error = None;
-            }
-            submit |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if has_input
-                && kit::round(ui, pal, Icon::Close, Tone::Ghost, 28.0, "Clear (Esc)", 0.0).clicked()
-            {
-                self.join_input.clear();
-                self.join_error = None;
-                te.request_focus();
-            }
+            submit |= dial.submitted;
             let target = check_target(&self.join_input, state);
             let block = blocker(&state.phase);
             let ready = block.is_none() && matches!(target, Target::Valid(_));
@@ -171,27 +165,16 @@ impl App {
             kit::section(ui, pal, "Your people");
             if contacts.len() >= FILTER_MIN || !self.contact_filter.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let has_filter = !self.contact_filter.is_empty();
-                    let mut clear_clicked = false;
-                    if has_filter
-                        && kit::round(ui, pal, Icon::Close, Tone::Ghost, 26.0, "Clear filter (Esc)", 0.0).clicked()
-                    {
-                        self.contact_filter.clear();
-                        clear_clicked = true;
-                    }
-                    // Shrink field width when Clear appears so the magnifying glass stays anchored.
-                    let field_w = if has_filter { 102.0 } else { 136.0 };
-                    let te = kit::field(ui, pal, &mut self.contact_filter, "Find a friend", field_w, false, "Find a friend");
-                    if clear_clicked {
-                        te.request_focus();
-                    }
-                    widgets::icon(ui, Icon::Search, 14.0, pal.weak);
-                    // egui drops focus on Esc before we see it, so check both (and consume Esc even when empty).
-                    if (te.has_focus() || te.lost_focus())
-                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                    {
-                        self.contact_filter.clear();
-                    }
+                    let w = ui.available_width().min(160.0);
+                    kit::search_field(
+                        ui,
+                        pal,
+                        &mut self.contact_filter,
+                        "Find a friend",
+                        w,
+                        "Find a friend",
+                        true,
+                    );
                 });
             }
         });
@@ -558,40 +541,34 @@ impl App {
     /// Right-click menu on a saved contact: rename, copy their ID, remove.
     /// Returns true while it is open.
     fn contact_menu(&mut self, resp: &Response, pal: &Palette, c: &Contact) -> bool {
-        kit::context_menu(resp, pal)
-            .width(220.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(210.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                kit::menu_person(ui, pal, &c.name, &c.id, &short_id(&c.id));
-                kit::menu_separator(ui, pal);
-                if kit::menu_item(ui, pal, Some(Icon::Edit), "Rename", pal.text).clicked() {
-                    self.rename_contact = Some((c.id.clone(), c.name.clone()));
-                    self.rename_focus = true;
+        kit::show_context_menu(resp, pal, 220.0, |ui| {
+            kit::menu_person(ui, pal, &c.name, &c.id, &short_id(&c.id));
+            kit::menu_separator(ui, pal);
+            if kit::menu_item(ui, pal, Some(Icon::Edit), "Rename", pal.text).clicked() {
+                self.open_rename_contact(c.id.clone(), c.name.clone());
+                ui.close();
+            }
+            if kit::menu_item(ui, pal, Some(Icon::Copy), "Copy ID", pal.text).clicked() {
+                ui.ctx().copy_text(c.id.clone());
+                self.shared.notify(crate::call::NoticeKind::Info, format!("Copied {}'s ID", c.name));
+                ui.close();
+            }
+            let confirming = self.confirm_remove.as_deref() == Some(c.id.as_str());
+            let label = if confirming { "Click again to remove" } else { "Remove" };
+            let remove = kit::menu_item(ui, pal, Some(Icon::Close), label, pal.stop_text)
+                .on_hover_text("You'll need a new invite code to call them.");
+            if remove.clicked() {
+                if confirming {
+                    let id = c.id.clone();
+                    self.shared.edit_config(|cfg| cfg.remove_contact(&id));
+                    self.confirm_remove = None;
                     ui.close();
+                } else {
+                    self.confirm_remove = Some(c.id.clone());
                 }
-                if kit::menu_item(ui, pal, Some(Icon::Copy), "Copy ID", pal.text).clicked() {
-                    ui.ctx().copy_text(c.id.clone());
-                    self.shared.notify(crate::call::NoticeKind::Info, format!("Copied {}'s ID", c.name));
-                    ui.close();
-                }
-                let confirming = self.confirm_remove.as_deref() == Some(c.id.as_str());
-                let label = if confirming { "Click again to remove" } else { "Remove" };
-                let remove = kit::menu_item(ui, pal, Some(Icon::Close), label, pal.stop_text)
-                    .on_hover_text("You'll need a new invite code to call them.");
-                if remove.clicked() {
-                    if confirming {
-                        let id = c.id.clone();
-                        self.shared.edit_config(|cfg| cfg.remove_contact(&id));
-                        self.confirm_remove = None;
-                        ui.close();
-                    } else {
-                        self.confirm_remove = Some(c.id.clone());
-                    }
-                }
-            })
-            .is_some()
+            }
+        })
+        .is_some()
     }
 
     /// The node failed or is still starting: one strip, with Retry when offline.
@@ -861,5 +838,125 @@ mod tests {
         assert_eq!(tile_columns(200.0, 1), 2);
         assert_eq!(tile_columns(430.0, 10), 3);
         assert_eq!(tile_columns(2000.0, 10), 4);
+    }
+
+    #[test]
+    fn dial_box_and_filter_stay_aligned_inside_min_window_and_handle_esc() {
+        use std::sync::Arc;
+        use crate::call::{ControllerHandle, Shared};
+        use crate::call_log::CallLogConfig;
+        use crate::config::{Config, ConfigStore};
+        use crate::update::Updater;
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let dir = std::env::temp_dir().join("call-app-home-tests");
+        let mut config = Config {
+            display_name: "Tester".into(),
+            close_to_tray: false,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        for i in 0..FILTER_MIN {
+            config.contacts.push(Contact {
+                name: format!("Friend {i}"),
+                id: format!("peer-{i}"),
+            });
+        }
+        let log = CallLogConfig {
+            dir: dir.clone(),
+            profile: None,
+            force_disabled: true,
+        };
+        let shared = Shared::new(config, ConfigStore::at(dir.join("config.toml")), log, Arc::new(|| {}));
+        {
+            let mut s = shared.state();
+            s.phase = Phase::Idle;
+            s.my_id = Some("a".repeat(52));
+            s.ticket = Some("t".repeat(80));
+        }
+        let ctx = egui::Context::default();
+        kit::apply(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let updater = Updater::new(rt.handle(), shared.clone());
+        let mut app = App::new(ControllerHandle::detached(shared), updater, &ctx, "call-app".into(), None);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, kit::WINDOW_MIN);
+        let mut t = 0.0;
+        let mut run = |app: &mut App, events: Vec<egui::Event>| -> (Vec<(String, Rect)>, bool) {
+            t += 0.1;
+            let state = app.shared.snapshot();
+            let mut esc_left = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(Margin::same(16)))
+                        .show(ui, |ui| app.home(ui, &state));
+                    esc_left = ui.input(|i| i.key_pressed(Key::Escape));
+                },
+            );
+            out.textures_delta.clear();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                        out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+                    }
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                walk(&s.shape, &mut texts);
+            }
+            (texts, esc_left)
+        };
+
+        // Warm up layout.
+        let (texts_empty, _) = run(&mut app, Vec::new());
+        let call_empty = texts_empty.iter().find(|(s, _)| s == "Call").expect("Call button").1;
+        let filter_hint_empty = texts_empty.iter().find(|(s, _)| s == "Find a friend").expect("filter hint").1;
+        assert!(call_empty.right() <= screen.right(), "Call button overflows at WINDOW_MIN: {call_empty:?}");
+        assert!(filter_hint_empty.right() <= screen.right(), "Filter overflows at WINDOW_MIN: {filter_hint_empty:?}");
+
+        // Typing into join_input and contact_filter must not jump the Call button or overflow.
+        app.join_input = "some-invite-code".into();
+        app.join_error = Some("Old error".into());
+        app.contact_filter = "Friend".into();
+        let (texts_filled, _) = run(&mut app, Vec::new());
+        let call_filled = texts_filled.iter().find(|(s, _)| s == "Call").expect("Call button").1;
+        assert!(
+            (call_empty.left() - call_filled.left()).abs() <= 0.5,
+            "Call button jumped horizontally: empty={call_empty:?} filled={call_filled:?}"
+        );
+        assert!(call_filled.right() <= screen.right(), "Call button overflows when filled: {call_filled:?}");
+
+        // Focus dial box via focus_query, then press Esc: clears input and join_error, and consumes Esc.
+        app.focus_query = true;
+        run(&mut app, Vec::new());
+        let esc_event = || {
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let (_, esc_left) = run(&mut app, esc_event());
+        assert!(app.join_input.is_empty(), "Esc should clear dial box");
+        assert!(app.join_error.is_none(), "Esc clear should reset join_error");
+        assert!(!esc_left, "Esc in dial box must be consumed");
+
+        // Esc in empty dial box is also consumed (doesn't leak to toast).
+        app.focus_query = true;
+        run(&mut app, Vec::new());
+        let (_, esc_left_empty) = run(&mut app, esc_event());
+        assert!(!esc_left_empty, "Esc in empty dial box must still be consumed");
     }
 }

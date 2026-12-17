@@ -737,17 +737,8 @@ impl App {
         child.multiply_opacity(hud_vis);
         let ctx = ui.ctx().clone();
         let mut hud_ids = [None; 5];
-        egui::Frame::new()
-            .fill(pal.surface.gamma_multiply(0.95))
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(20))
+        kit::floating_pill(pal, 20)
             .inner_margin(Margin::symmetric(6, 4))
-            .shadow(egui::Shadow {
-                offset: [0, 3],
-                blur: 12,
-                spread: 0,
-                color: Color32::from_black_alpha(32),
-            })
             .show(&mut child, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -843,10 +834,7 @@ impl App {
             || (keyboard_last && focused)
             || !info.incoming_joins.is_empty()
             || egui::Popup::is_any_open(&ctx)
-            || self.settings_open
-            || self.picker_open
-            || self.invite_open
-            || self.rename_contact.is_some();
+            || self.active_sheet.is_open();
         let vis = kit::bool_t(ui, egui::Id::unique("fs_controls_vis"), show, 0.18);
         if !show && vis <= 0.01 {
             self.fs_controls_rect = None;
@@ -876,17 +864,8 @@ impl App {
             .interactable(show)
             .show(&ctx, |ui| {
                 ui.multiply_opacity(vis);
-                egui::Frame::new()
-                    .fill(pal.surface.gamma_multiply(0.95))
-                    .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(30))
+                kit::floating_pill(pal, 30)
                     .inner_margin(Margin::symmetric(10, 8))
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 20,
-                        spread: 0,
-                        color: Color32::from_black_alpha(52),
-                    })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -939,17 +918,8 @@ impl App {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.multiply_opacity(reveal);
-                egui::Frame::new()
-                    .fill(pal.surface.gamma_multiply(0.95))
-                    .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(20))
+                kit::floating_pill(pal, 20)
                     .inner_margin(Margin::symmetric(14, 6))
-                    .shadow(egui::Shadow {
-                        offset: [0, 4],
-                        blur: 16,
-                        spread: 0,
-                        color: Color32::from_black_alpha(48),
-                    })
                     .show(ui, |ui| {
                         ui.set_max_width((ctx.content_rect().width() - 64.0).max(240.0));
                         ui.horizontal_wrapped(|ui| {
@@ -1124,95 +1094,77 @@ impl App {
     /// Click or right-click menu on a participant: volume, watch their screen, contact actions.
     fn peer_popup(&mut self, resp: &Response, pal: &Palette, peer: &PeerInfo) {
         let contact = self.shared.config().contact(&peer.id).cloned();
-        kit::tile_menu(resp, pal)
-            .width(250.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(240.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let status = peer_status_label(peer.status)
-                    .unwrap_or_else(|| kit::quality(pal, peer.stats.ping_ms, peer.stats.loss_pct).1);
-                kit::menu_person(ui, pal, &peer.name, &peer.id, &format!("{status} · {}", short_id(&peer.id)))
-                    .on_hover_text(&peer.id);
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let silent = peer.volume <= 0.001;
-                    let (icon, tip) = if silent {
-                        (Icon::VolumeOff, format!("Unmute {} for you", peer.name))
-                    } else {
-                        (Icon::Volume, format!("Mute {} for you", peer.name))
-                    };
-                    let tone = if silent { Tone::Stop } else { Tone::Ghost };
-                    if kit::round(ui, pal, icon, tone, 30.0, &tip, 0.0).clicked() {
-                        self.toggle_peer_mute(peer);
-                    }
-                    let mut v = peer.volume;
-                    ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
-                    let s = ui
-                        .add(egui::Slider::new(&mut v, 0.0..=2.0).show_value(false).trailing_fill(true))
-                        .on_hover_text(format!("Volume for {} (only for you)", peer.name));
-                    s.widget_info(|| {
-                        egui::WidgetInfo::slider(
-                            ui.is_enabled(),
-                            (v * 100.0).round() as f64,
-                            format!("{} volume", peer.name),
-                        )
+        kit::show_tile_menu(resp, pal, 250.0, |ui| {
+            let status = peer_status_label(peer.status)
+                .unwrap_or_else(|| kit::quality(pal, peer.stats.ping_ms, peer.stats.loss_pct).1);
+            kit::menu_person(ui, pal, &peer.name, &peer.id, &format!("{status} · {}", short_id(&peer.id)))
+                .on_hover_text(&peer.id);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let mut v = peer.volume;
+                let vc = kit::volume_control(
+                    ui,
+                    pal,
+                    &mut v,
+                    &format!("{} volume", peer.name),
+                    &format!("Mute {} for you", peer.name),
+                    &format!("Unmute {} for you", peer.name),
+                    kit::VolumeStyle::Compact,
+                );
+                if vc.mute_clicked {
+                    self.toggle_peer_mute(peer);
+                }
+                let slider = vc
+                    .slider
+                    .on_hover_text(format!("Volume for {} (only for you)", peer.name));
+                if slider.changed() {
+                    self.send(Command::SetPeerVolume {
+                        peer_id: peer.id.clone(),
+                        volume: v,
                     });
-                    if s.changed() {
-                        self.send(Command::SetPeerVolume {
-                            peer_id: peer.id.clone(),
-                            volume: v,
-                        });
-                    }
-                    ui.label(
-                        RichText::new(format!("{:>3.0}%", v * 100.0))
-                            .monospace()
-                            .size(12.0)
-                            .color(pal.weak),
-                    );
-                });
-                kit::menu_separator(ui, pal);
-                if peer.remote_share.is_some() {
-                    let watching = self.remote_video_peer.as_deref() == Some(peer.id.as_str());
-                    let (label, cmd) = if watching {
-                        ("Stop watching", Command::WatchShare(None))
-                    } else {
-                        ("Watch their screen", Command::WatchShare(Some(peer.id.clone())))
-                    };
-                    if kit::menu_item(ui, pal, Some(Icon::Screen), label, pal.text).clicked() {
-                        self.send(cmd);
+                }
+            });
+            kit::menu_separator(ui, pal);
+            if peer.remote_share.is_some() {
+                let watching = self.remote_video_peer.as_deref() == Some(peer.id.as_str());
+                let (label, cmd) = if watching {
+                    ("Stop watching", Command::WatchShare(None))
+                } else {
+                    ("Watch their screen", Command::WatchShare(Some(peer.id.clone())))
+                };
+                if kit::menu_item(ui, pal, Some(Icon::Screen), label, pal.text).clicked() {
+                    self.send(cmd);
+                    ui.close();
+                }
+            }
+            match &contact {
+                Some(c) => {
+                    if kit::menu_item(ui, pal, Some(Icon::Edit), "Rename contact", pal.text).clicked() {
+                        self.open_rename_contact(c.id.clone(), c.name.clone());
                         ui.close();
                     }
                 }
-                match &contact {
-                    Some(c) => {
-                        if kit::menu_item(ui, pal, Some(Icon::Edit), "Rename contact", pal.text).clicked() {
-                            self.rename_contact = Some((c.id.clone(), c.name.clone()));
-                            self.rename_focus = true;
-                            ui.close();
-                        }
-                    }
-                    None => {
-                        if kit::menu_item(ui, pal, Some(Icon::UserPlus), "Save contact", pal.text)
-                            .on_hover_text("Call them later without an invite code")
-                            .clicked()
-                        {
-                            let (name, id) = (peer.name.clone(), peer.id.clone());
-                            self.shared.edit_config(|c| {
-                                c.upsert_contact(&name, &id);
-                            });
-                            self.shared.notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
-                            ui.close();
-                        }
+                None => {
+                    if kit::menu_item(ui, pal, Some(Icon::UserPlus), "Save contact", pal.text)
+                        .on_hover_text("Call them later without an invite code")
+                        .clicked()
+                    {
+                        let (name, id) = (peer.name.clone(), peer.id.clone());
+                        self.shared.edit_config(|c| {
+                            c.upsert_contact(&name, &id);
+                        });
+                        self.shared.notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                        ui.close();
                     }
                 }
-                if kit::menu_item(ui, pal, Some(Icon::Copy), "Copy ID", pal.text).clicked() {
-                    ui.ctx().copy_text(peer.id.clone());
-                    self.shared.notify(NoticeKind::Info, format!("Copied {}'s ID", peer.name));
-                    ui.close();
-                }
-            });
+            }
+            if kit::menu_item(ui, pal, Some(Icon::Copy), "Copy ID", pal.text).clicked() {
+                ui.ctx().copy_text(peer.id.clone());
+                self.shared.notify(NoticeKind::Info, format!("Copied {}'s ID", peer.name));
+                ui.close();
+            }
+        });
     }
 
     fn mute_button(&mut self, ui: &mut Ui, pal: &Palette, info: &CallInfo, d: f32) -> Response {
@@ -1235,52 +1187,47 @@ impl App {
     /// Right-click menu on the mic (`input`) or headphones button: pick the device.
     fn device_menu(&mut self, resp: &Response, pal: &Palette, input: bool) {
         let devices = self.devices.clone();
-        kit::context_menu(resp, pal)
-            .width(280.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(270.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                kit::menu_title(ui, pal, if input { "Microphone" } else { "Speaker" });
-                let current = {
-                    let c = self.shared.config();
-                    if input { c.input_device.clone() } else { c.output_device.clone() }
-                };
-                let (list, default) = if input {
-                    (&devices.inputs, devices.default_input.as_deref())
-                } else {
-                    (&devices.outputs, devices.default_output.as_deref())
-                };
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (value, label) in device_entries(list, default, current.as_ref()) {
-                            let on = value == current;
-                            let icon = on.then_some(Icon::Check);
-                            let color = if on { pal.accent_text } else { pal.text };
-                            if kit::menu_item(ui, pal, icon, &label, color).clicked() {
-                                if !on {
-                                    self.shared.edit_config(|c| {
-                                        if input {
-                                            c.input_device = value;
-                                        } else {
-                                            c.output_device = value;
-                                        }
-                                    });
-                                    self.send(Command::RestartAudio);
-                                }
-                                ui.close();
+        kit::show_context_menu(resp, pal, 280.0, |ui| {
+            kit::menu_title(ui, pal, if input { "Microphone" } else { "Speaker" });
+            let current = {
+                let c = self.shared.config();
+                if input { c.input_device.clone() } else { c.output_device.clone() }
+            };
+            let (list, default) = if input {
+                (&devices.inputs, devices.default_input.as_deref())
+            } else {
+                (&devices.outputs, devices.default_output.as_deref())
+            };
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (value, label) in device_entries(list, default, current.as_ref()) {
+                        let on = value == current;
+                        let icon = on.then_some(Icon::Check);
+                        let color = if on { pal.accent_text } else { pal.text };
+                        if kit::menu_item(ui, pal, icon, &label, color).clicked() {
+                            if !on {
+                                self.shared.edit_config(|c| {
+                                    if input {
+                                        c.input_device = value;
+                                    } else {
+                                        c.output_device = value;
+                                    }
+                                });
+                                self.send(Command::RestartAudio);
                             }
+                            ui.close();
                         }
-                    });
-                kit::menu_separator(ui, pal);
-                if kit::menu_item(ui, pal, Some(Icon::Sliders), "Sound settings", pal.text).clicked() {
-                    self.open_settings(super::settings::SettingsTab::Audio);
-                    ui.close();
-                }
-            });
+                    }
+                });
+            kit::menu_separator(ui, pal);
+            if kit::menu_item(ui, pal, Some(Icon::Sliders), "Sound settings", pal.text).clicked() {
+                self.open_settings(super::settings::SettingsTab::Audio);
+                ui.close();
+            }
+        });
     }
 
     fn deafen_button(&mut self, ui: &mut Ui, pal: &Palette, info: &CallInfo, d: f32) -> Response {
@@ -1360,17 +1307,9 @@ impl App {
         let mut mic_active = false;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-            egui::Frame::new()
+            kit::floating_pill(pal, ((d + 2.0 * pad) / 2.0) as u8)
                 .fill(pal.surface)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(((d + 2.0 * pad) / 2.0) as u8))
                 .inner_margin(Margin::same(pad as i8))
-                .shadow(egui::Shadow {
-                    offset: [0, 5],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(32),
-                })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -1740,13 +1679,7 @@ fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo, max_h: f32) -> boo
     ui.multiply_opacity(reveal);
     let s = &info.stats;
     let mut close = false;
-    egui::Frame::new()
-        .fill(pal.surface.gamma_multiply(0.97))
-        .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(12))
-        .shadow(ui.visuals().popup_shadow)
-        .show(ui, |ui| {
+    kit::floating_card(pal, 14).show(ui, |ui| {
             ui.set_width(240.0);
             ui.horizontal(|ui| {
                 widgets::icon(ui, Icon::Stats, 16.0, pal.accent_text);
@@ -1785,9 +1718,15 @@ fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo, max_h: f32) -> boo
                                     ui.end_row();
                                 }
                                 for (k, v) in rows {
-                                    ui.add_sized(
+                                    ui.allocate_ui_with_layout(
                                         vec2(96.0, 16.0),
-                                        egui::Label::new(RichText::new(k).size(12.0).color(pal.weak)).truncate(),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(RichText::new(k).size(12.0).color(pal.weak))
+                                                    .truncate(),
+                                            );
+                                        },
                                     );
                                     ui.add(
                                         egui::Label::new(RichText::new(v).size(12.0).monospace().color(pal.text)).truncate(),
@@ -2383,5 +2322,96 @@ mod tests {
         assert_eq!(cfg.share_fps, 60);
         assert_eq!(cfg.share_max_resolution, ShareResolution::P1440);
         assert_eq!(cfg.share_audio, draft.audio);
+    }
+
+    #[test]
+    fn peer_popup_renders_compact_volume_control_and_menu_actions() {
+        use std::sync::Arc;
+        use crate::call::{ControllerHandle, Shared};
+        use crate::call_log::CallLogConfig;
+        use crate::config::{Config, ConfigStore};
+        use crate::update::Updater;
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let dir = std::env::temp_dir().join("call-app-call-view-tests");
+        let config = Config {
+            display_name: "Tester".into(),
+            close_to_tray: false,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        let log = CallLogConfig {
+            dir: dir.clone(),
+            profile: None,
+            force_disabled: true,
+        };
+        let shared = Shared::new(config, ConfigStore::at(dir.join("config.toml")), log, Arc::new(|| {}));
+        let peer = PeerInfo::new("peer-bob".into(), "Bob".into(), PeerStatus::Connected);
+        let ctx = egui::Context::default();
+        kit::apply(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let updater = Updater::new(rt.handle(), shared.clone());
+        let mut app = App::new(ControllerHandle::detached(shared), updater, &ctx, "call-app".into(), None);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, kit::WINDOW_SIZE);
+        let tile_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(140.0, 120.0));
+        let mut t = 0.0;
+        let mut run = |app: &mut App, events: Vec<egui::Event>| -> Vec<(String, Rect)> {
+            t += 0.1;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let pal = kit::palette(ui.ctx());
+                    let resp = ui.put(tile_rect, |ui: &mut Ui| {
+                        ui.allocate_exact_size(tile_rect.size(), Sense::click()).1
+                    });
+                    app.peer_popup(&resp, pal, &peer);
+                },
+            );
+            out.textures_delta.clear();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                        out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+                    }
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                walk(&s.shape, &mut texts);
+            }
+            texts
+        };
+
+        // Initial closed pass, then left-click tile to open tile_menu.
+        run(&mut app, Vec::new());
+        for pressed in [true, false] {
+            run(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(tile_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: tile_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let texts = run(&mut app, Vec::new());
+        assert!(texts.iter().any(|(s, _)| s == "100%"), "compact volume readout missing: {texts:?}");
+        assert!(texts.iter().any(|(s, _)| s == "Save contact"), "Save contact item missing: {texts:?}");
+        assert!(texts.iter().any(|(s, _)| s == "Copy ID"), "Copy ID item missing: {texts:?}");
+        for (label, r) in &texts {
+            assert!(r.right() <= screen.right(), "{label:?} overflowed screen: {r:?}");
+        }
     }
 }
