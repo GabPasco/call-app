@@ -15,6 +15,7 @@ A PR exists to make human review **fast, focused, and high-signal**. Keep titles
 3. **Thoroughly test all changes before opening the PR:**
    - All changes must be properly verified *before* opening a PR—never open a PR with untested code or defer verification until after review starts. This repo has no automated PR CI workflow (only `.github/workflows/release.yml` runs on `v*` tags and tests only `call-app`), so local pre-PR verification is the primary gate.
    - **Code, `Cargo.toml`, or workflow changes:** Run `cargo test --workspace` (and relevant `--release` tests or harnesses when touching audio, video, pacing, rate control, or transport). Perform targeted end-to-end or manual testing whenever behavior cannot be fully exercised by automated tests (e.g., UI flows, audio devices, hardware encode/decode, live calls via `--profile a` / `--profile b` or CLI `host`/`join`). Distinguish `#[ignore]` tests (like `crates/net/tests/online.rs`) from runtime hardware skips—never hide skips or fabricate passes.
+   - **UI changes (mandatory visual testing):** Every PR that changes the UI *must* be visually tested before opening the PR. Inspect rendered screenshots or live views across all affected screens, modals/sheets, themes, and viewport sizes to catch alignment, sizing, clipping, overlap, and visual regressions—headless unit or layout tests alone are not enough. Capture screenshots of what changed so they can be included in the PR description (Section 4).
    - **Docs-only (`docs:`) changes:** Review the full diff and verify referenced file paths, symbol names, links, and commands against the repo. Note Rust tests as `not run (docs-only)`.
 4. **Audit your diff.** Check for leftover debug logs, dead code, missing `// SAFETY:` comments on `unsafe` blocks, test coverage gaps, and docs (`docs/`, `README.md`, `AGENTS.md`) that need updating.
 5. **Measure actual committed diff size** after committing your final changes, against the PR's actual base branch (refreshing the remote base ref first if stale, e.g. `git fetch origin`):
@@ -131,7 +132,14 @@ Guide the reviewer's time explicitly, ordered from **highest risk to lowest risk
 - **Safe to Skim** *(optional)*:
   - Call out mechanical renames, boilerplate, or repetitive test fixtures so the reviewer can skim them quickly. Do not mark `Cargo.lock` as automatically safe to skim if dependencies were added, removed, or bumped in security-sensitive crates.
 
-### 4. `## Invariants & Risk Checklist`
+### 4. `## Screenshots` *(required for UI changes; omit for non-UI PRs)*
+
+Mandatory for every PR that changes the UI (`crates/app/src/ui/` or any user-visible layout, rendering, theming, modal/sheet, or windowing change):
+
+- Include screenshots showing what changed—before/after comparisons where helpful, or each affected view, modal/sheet, theme, and viewport size/state—so reviewers can judge visual readiness directly in the PR without building and running locally.
+- For non-UI PRs, omit this section (or write `N/A — no UI changes`).
+
+### 5. `## Invariants & Risk Checklist`
 
 Check **only** what you actually verified. Mark untouched items as `N/A` (for docs-only PRs, collapse the section to a single `N/A — docs-only (no runtime invariants or code tests touched)` line; small code PRs still keep the checklist so `Test harness & pre-PR testing` is explicitly checked):
 
@@ -141,16 +149,17 @@ Check **only** what you actually verified. Mark untouched items as `N/A` (for do
 - `[x]` / `[ ]` / `N/A` **`unsafe` hygiene:** every new/modified `unsafe` block has a clear `// SAFETY:` comment
 - `[x]` / `[ ]` / `N/A` **Wire & API contracts:** incompatible `call-proto` changes bumped `PROTOCOL_VERSION` and updated `docs/PROTOCOL.md`; `CONTRACT:` boundaries respected
 - `[x]` / `[ ]` / `N/A` **Test harness & pre-PR testing:** test harness updated for any new/changed behavior (or justified in `## Verification` if no behavior changed), and all changes properly tested before opening the PR
+- `[x]` / `[ ]` / `N/A` **UI visual testing & screenshots:** visually verified across affected screens/modals, themes, and viewport sizes before opening the PR, and screenshots of what changed are attached in `## Screenshots` *(mark `N/A` for non-UI PRs)*
 - `[x]` / `[ ]` / `N/A` **Docs updated:** `docs/`, `README.md`, or `AGENTS.md` updated if architecture, protocol, performance rules, or shipped scope changed
 
-### 5. `## Verification`
+### 6. `## Verification`
 
 - List the tests or harness updates added for this change (or explain why none were needed, e.g., docs-only).
 - List the exact commands executed *before* opening the PR and their real outcomes (pass/fail/ignored/skipped). For `docs:` PRs, list the doc checks performed and note `Rust tests not run (docs-only)`.
-- For UI, audio, or screen-share changes, list manual test steps performed (e.g., two local profiles `--profile a` / `--profile b`, `CALL_VIDEO_SOFTWARE=1`, or live hardware encode/decode).
+- For UI, audio, or screen-share changes, list manual and visual test steps performed (e.g., screens/modals, themes, and viewport sizes visually inspected for UI PRs; two local profiles `--profile a` / `--profile b`, `CALL_VIDEO_SOFTWARE=1`, or live hardware encode/decode).
 - Explicitly state **what was not tested** (e.g., *"Not tested on AMD/Intel GPUs; `crates/net/tests/online.rs` (`#[ignore]`) not run"*).
 
-### 6. `## Follow-ups / Out of Scope` *(optional)*
+### 7. `## Follow-ups / Out of Scope` *(optional)*
 
 List intentionally deferred work or known limitations so reviewers do not spend time asking why something adjacent wasn't changed here.
 
@@ -158,7 +167,7 @@ List intentionally deferred work or known limitations so reviewers do not spend 
 
 ## 5. Keeping the PR Up to Date
 
-If review feedback or follow-up pushes change the PR's scope, behavior, breaking status, size tier, or risk profile, **update tests/harness if behavior changed, re-run verification, and update the PR title, GitHub labels (removing old `size/*` / risk labels), metadata table, `Review Focus`, and `## Verification` sections** to stay accurate.
+If review feedback or follow-up pushes change the PR's scope, behavior, visuals, breaking status, size tier, or risk profile, **update tests/harness if behavior changed, re-run verification (including visual UI checks), refresh `## Screenshots` whenever UI appearance changes, and update the PR title, GitHub labels (removing old `size/*` / risk labels), metadata table, `Review Focus`, and `## Verification` sections** to stay accurate.
 
 ---
 
@@ -199,6 +208,7 @@ If review feedback or follow-up pushes change the PR's scope, behavior, breaking
 - [x] **`unsafe` hygiene:** updated `// SAFETY:` comment explains mapped subresource lifetime and total byte-length bounds
 - `N/A` **Wire & API contracts:** no `call-proto` or `CONTRACT:` changes
 - [x] **Test harness & pre-PR testing:** added unit test `tests::copy_planes_padded_height`; ran workspace tests and manual loopback check before opening the PR
+- `N/A` **UI visual testing & screenshots:** no UI changes
 - `N/A` **Docs updated:** no architecture/protocol/performance contract changes
 
 ## Verification
