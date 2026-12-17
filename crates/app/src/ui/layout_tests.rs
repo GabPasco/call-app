@@ -1,0 +1,262 @@
+//! Draws the real in-call screen and its sheets without a window, at the window
+//! sizes people use, and checks that nothing runs off the sides.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui::{self, Pos2, Rect, Shape, Vec2, vec2};
+
+use super::{App, chrome, chrome_extra, kit};
+use crate::call::{CallInfo, ControllerHandle, Notice, NoticeKind, PeerInfo, PeerStatus, Phase, Shared};
+use crate::call_log::CallLogConfig;
+use crate::config::{Config, ConfigStore};
+use crate::update::Updater;
+
+/// A sheet or page to draw on top of the call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sheet {
+    None,
+    Share,
+    Invite,
+    Settings,
+}
+
+struct Rig {
+    ctx: egui::Context,
+    app: App,
+    time: f64,
+    _rt: tokio::runtime::Runtime,
+}
+
+/// What one settled pass painted.
+struct Painted {
+    screen: Rect,
+    /// Every line of text: `(text, where it was painted, its clip rect)`.
+    texts: Vec<(String, Rect, Rect)>,
+    /// The notice card, if one is up.
+    toast: Option<Rect>,
+    /// Centers of the filled circles of radius 12 (the toast's icon badge).
+    badges: Vec<Pos2>,
+}
+
+impl Painted {
+    fn find(&self, text: &str) -> Rect {
+        self.texts
+            .iter()
+            .find(|(t, ..)| t == text)
+            .unwrap_or_else(|| panic!("{text:?} not painted; got {:?}", self.texts))
+            .1
+    }
+
+    /// Text cut off by the window's sides or by whatever it is drawn in.
+    fn cut_off_sideways(&self) -> Vec<&(String, Rect, Rect)> {
+        self.texts
+            .iter()
+            .filter(|(_, r, clip)| {
+                let seen = clip.intersect(self.screen);
+                // Scrolled out of view vertically: not visible at all.
+                r.bottom() > seen.top()
+                    && r.top() < seen.bottom()
+                    && (r.left() < seen.left() - 0.5 || r.right() > seen.right() + 0.5)
+            })
+            .collect()
+    }
+}
+
+fn collect_texts(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+    match shape {
+        Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, clip, out)),
+        Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+            // The line box, not the ink, so lines of different letters compare.
+            let at = t.galley.rect.translate(t.pos.to_vec2());
+            out.push((t.galley.text().to_string(), at, clip));
+        }
+        _ => {}
+    }
+}
+
+impl Rig {
+    fn new(info: CallInfo) -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let dir = std::env::temp_dir().join("call-app-layout-tests");
+        let config = Config {
+            display_name: "Probe".into(),
+            // No tray icon, no animations: every pass is the settled look.
+            close_to_tray: false,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        let log = CallLogConfig {
+            dir: dir.clone(),
+            profile: None,
+            force_disabled: true,
+        };
+        let shared = Shared::new(config, ConfigStore::at(dir.join("config.toml")), log, Arc::new(|| {}));
+        {
+            let mut s = shared.state();
+            s.phase = Phase::InCall;
+            s.my_id = Some("me".into());
+            s.call = Some(info);
+        }
+        let ctx = egui::Context::default();
+        kit::apply(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let updater = Updater::new(rt.handle(), shared.clone());
+        let app = App::new(ControllerHandle::detached(shared), updater, &ctx, "call-app".into(), None);
+        Self { ctx, app, time: 0.0, _rt: rt }
+    }
+
+    /// Draw the call with `sheet` over it in a window with room for `content`.
+    fn paint(&mut self, content: Vec2, sheet: Sheet) -> Painted {
+        let screen = Rect::from_min_size(Pos2::ZERO, content + chrome_extra());
+        let (mut texts, mut badges) = (Vec::new(), Vec::new());
+        self.app.picker_open = sheet == Sheet::Share;
+        self.app.invite_open = sheet == Sheet::Invite;
+        // A few passes, so areas and scroll views know their size.
+        for _ in 0..4 {
+            self.time += 1.0;
+            let input = egui::RawInput {
+                time: Some(self.time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                let state = app.shared.snapshot();
+                if chrome::CUSTOM_TITLE_BAR {
+                    chrome::title_bar(ui, kit::palette(&ctx), "In call — call-app");
+                }
+                app.in_call(ui, &state, false);
+                let info = state.call.as_ref().unwrap();
+                match sheet {
+                    Sheet::None => {}
+                    Sheet::Share => app.share_picker(&ctx, info),
+                    Sheet::Invite => app.invite_sheet(&ctx, &state, info),
+                    Sheet::Settings => app.settings_sheet(&ctx, &state),
+                }
+                app.toast(&ctx, &state, -92.0, true);
+            });
+            out.textures_delta.clear();
+            texts.clear();
+            badges.clear();
+            for s in &out.shapes {
+                if let Shape::Circle(c) = &s.shape
+                    && c.radius == 12.0
+                {
+                    badges.push(c.center);
+                }
+                collect_texts(&s.shape, s.clip_rect, &mut texts);
+            }
+        }
+        let toast = self.ctx.memory(|m| m.area_rect(egui::Id::unique("toast")));
+        Painted { screen, texts, toast, badges }
+    }
+}
+
+fn one_to_one() -> CallInfo {
+    CallInfo::new("aNi".into(), "peer-a".into(), false)
+}
+
+/// A group call with someone still being invited.
+fn inviting() -> CallInfo {
+    let mut c = one_to_one();
+    c.peers.push(PeerInfo::new("peer-b".into(), "Ardeshir".into(), PeerStatus::Inviting));
+    c
+}
+
+/// Everything at once: long names, a live share and an unhappy link.
+fn crowded() -> CallInfo {
+    let mut c = inviting();
+    c.peers[0].name = "Maximiliana Wolfeschlegelsteinhausen".into();
+    c.sharing = Some("Monitor 1 — 3840×2160 (primary)".into());
+    c.sharing_resolution = Some((3840, 2160));
+    c.sharing_fps = 60;
+    c.sharing_audio = true;
+    c.audio_error = Some("device lost".into());
+    c.stats.ping_ms = Some(1444);
+    c.stats.path = call_net::PathKind::Relay;
+    c
+}
+
+fn sources() -> Vec<call_video::CaptureSource> {
+    let source = |id, name: &str, kind| call_video::CaptureSource { id, name: name.into(), kind };
+    let mut v = vec![source(1, "Monitor 1 — 3840×2160 (primary)", call_video::SourceKind::Monitor)];
+    for i in 2..9 {
+        v.push(source(i, "A window with quite a long title — Some Application Name", call_video::SourceKind::Window));
+    }
+    v
+}
+
+#[test]
+fn nothing_in_a_call_runs_off_the_sides() {
+    let widths = [kit::WINDOW_MIN.x, 400.0, 433.0, kit::WINDOW_SIZE.x, 520.0, 560.0, 700.0];
+    for (what, info) in [("1:1", one_to_one()), ("inviting", inviting()), ("crowded", crowded())] {
+        let mut rig = Rig::new(info);
+        rig.app.sources.value = Some(Ok(sources()));
+        for w in widths {
+            for h in [kit::WINDOW_MIN.y, kit::WINDOW_SIZE.y] {
+                for sheet in [Sheet::None, Sheet::Share, Sheet::Invite, Sheet::Settings] {
+                    let p = rig.paint(vec2(w, h), sheet);
+                    let cut = p.cut_off_sideways();
+                    assert!(cut.is_empty(), "{what}, {sheet:?} at {w}x{h}: cut off {cut:#?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_status_note_does_not_move_the_tile_it_is_on() {
+    let size = vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y);
+    let mut call = inviting();
+    call.peers.push(PeerInfo::new("peer-c".into(), "Bo".into(), PeerStatus::Connected));
+    let mut rig = Rig::new(call);
+    let pending = rig.paint(size, Sheet::None);
+    pending.find("Inviting…");
+    // Same row: the person being invited lines up with the one already here.
+    assert_eq!(pending.find("Ardeshir").center().y, pending.find("Bo").center().y);
+    let before = pending.find("Ardeshir");
+
+    rig.app.shared.state().call.as_mut().unwrap().peers[1].status = PeerStatus::Connected;
+    let connected = rig.paint(size, Sheet::None);
+    assert!(!connected.texts.iter().any(|(t, ..)| t == "Inviting…"));
+    assert_eq!(connected.find("Ardeshir"), before, "the tile jumped when they joined");
+}
+
+#[test]
+fn toast_text_and_icon_are_centered_in_the_card() {
+    let long = "Couldn't reach Ardeshir. They may be offline or have the app closed.";
+    let detail = "timed out\nafter 30 s";
+    for (text, detail, open) in [
+        ("Link copied", None, false),
+        (long, None, false),
+        ("Call failed", Some(detail), false),
+        (long, Some(detail), false),
+        (long, Some(detail), true),
+    ] {
+        for w in [kit::WINDOW_MIN.x, kit::WINDOW_SIZE.x, 700.0] {
+            let mut rig = Rig::new(one_to_one());
+            let at = Instant::now();
+            rig.app.shared.state().notice = Some(Notice {
+                text: text.into(),
+                detail: detail.map(Into::into),
+                kind: NoticeKind::Error,
+                at,
+            });
+            rig.app.details_open = open.then_some(at);
+            let p = rig.paint(vec2(w, 620.0), Sheet::None);
+            let what = format!("{text:?}, detail {detail:?}, open {open}, at {w}");
+            let card = p.toast.expect("toast shown");
+            let mut block = p.find(text);
+            if let Some(d) = detail {
+                block |= p.find(if open { d } else { "Show details" });
+            }
+            let mid = card.center().y;
+            assert!((block.center().y - mid).abs() <= 1.0, "{what}: text {block:?} in {card:?}");
+            assert!(p.badges.iter().any(|b| (b.y - mid).abs() <= 1.0), "{what}: badge {:?} in {card:?}", p.badges);
+            assert!(card.left() >= 0.0 && card.right() <= w, "{what}: card {card:?}");
+            assert!(p.cut_off_sideways().is_empty(), "{what}");
+        }
+    }
+}

@@ -3,9 +3,12 @@
 //! (device and capture-source lists) on background threads.
 
 mod call_view;
+mod chrome;
 mod home;
 mod icon;
 mod kit;
+#[cfg(test)]
+mod layout_tests;
 mod self_capture;
 mod settings;
 mod sheets;
@@ -69,10 +72,14 @@ pub fn run(
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_app_id("call-app")
-            .with_inner_size(kit::WINDOW_SIZE)
-            .with_min_inner_size(kit::WINDOW_MIN)
+            // The custom title bar sits inside the window, so grow it by the
+            // bar to keep the same room for content as under an OS title bar.
+            .with_decorations(!chrome::CUSTOM_TITLE_BAR)
+            .with_inner_size(kit::WINDOW_SIZE + chrome_extra())
+            .with_min_inner_size(kit::WINDOW_MIN + chrome_extra())
             .with_active(!start_hidden)
             .with_icon(icon::icon_data()),
+        wgpu_options: desktop::gpu::wgpu_options(),
         ..Default::default()
     };
     let base_title = title.to_string();
@@ -81,7 +88,7 @@ pub fn run(
         options,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            kit::apply(&cc.egui_ctx, &kit::PAL);
+            kit::apply(&cc.egui_ctx);
             let mut app = App::new(
                 ctl,
                 updater,
@@ -92,6 +99,9 @@ pub fn run(
             // Start in the tray only if there is one to come back from. Cloak
             // on Windows so eframe's first-frame `ShowWindow` doesn't flash a
             // blank window before `Visible(false)` hides it.
+            if chrome::CUSTOM_TITLE_BAR {
+                desktop::window::style_frameless(cc);
+            }
             if desktop::window::init(&cc.egui_ctx, start_hidden && app.tray.is_some()) {
                 desktop::window::set_cloaked(cc, true);
                 app.cloaked = true;
@@ -302,6 +312,8 @@ pub struct App {
     key_activity: Instant,
     /// The reduce-motion setting currently applied to the style.
     motion_applied: Option<bool>,
+    /// The theme preference currently handed to egui.
+    theme_applied: Option<crate::config::ThemeMode>,
     /// The tooltip wrap width currently applied to the style.
     tooltip_w_applied: f32,
     /// Window content size seen by the previous pass, to notice resizes.
@@ -392,6 +404,7 @@ impl App {
             details_open: None,
             key_activity: Instant::now(),
             motion_applied: None,
+            theme_applied: None,
             tooltip_w_applied: 0.0,
             last_content_size: None,
             tray: None,
@@ -793,6 +806,15 @@ impl eframe::App for App {
             ctx.all_styles_mut(|s| s.animation_time = if reduce { 0.0 } else { 1.0 / 12.0 });
             self.motion_applied = Some(reduce);
         }
+        // Both styles are built once at startup; this only flips egui's
+        // preference when the setting changes. Under "System", egui follows the
+        // OS theme itself (winit reports changes), so nothing runs per frame.
+        let theme = self.shared.config().theme;
+        if kit::sync_theme(&ctx, theme, &mut self.theme_applied) {
+            // This pass's root Ui was made with the previous style: restyle it so
+            // the switch frame isn't half old theme, half new.
+            ui.set_style(ctx.global_style());
+        }
         // eframe paints once per resize event and then waits for the next event.
         // On Windows the frame presented for the final size of a drag is
         // occasionally not the one the compositor shows, leaving the window at
@@ -855,8 +877,14 @@ impl eframe::App for App {
         }
 
         let focused_before = ctx.memory(|m| m.focused());
+        let video_fullscreen = fullscreen
+            && state.call.as_ref().is_some_and(|c| c.watched().is_some())
+            && self.remote_video.texture().is_some();
+        if chrome::CUSTOM_TITLE_BAR && !fullscreen {
+            chrome::title_bar(ui, kit::palette(&ctx), &self.last_title);
+        }
         let page = egui::Frame::new()
-            .fill(kit::PAL.bg)
+            .fill(kit::palette(&ctx).bg)
             .inner_margin(Margin::symmetric(18, 14));
         match &state.phase {
             Phase::InCall | Phase::Reconnecting { .. } => self.in_call(ui, &state, fullscreen),
@@ -904,16 +932,22 @@ impl eframe::App for App {
         if self.settings_open {
             self.settings_sheet(&ctx, &state);
         }
-        let video_fullscreen = fullscreen
-            && state.call.as_ref().is_some_and(|c| c.watched().is_some())
-            && self.remote_video.texture().is_some();
         let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
         self.toast(&ctx, &state, lift, focused_before.is_none());
+        if chrome::CUSTOM_TITLE_BAR {
+            chrome::resize_edges(&ctx);
+        }
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        kit::PAL.bg.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // eframe passes the visuals of the theme in effect.
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
+}
+
+/// Extra window height taken by the custom title bar, if any.
+fn chrome_extra() -> egui::Vec2 {
+    egui::vec2(0.0, if chrome::CUSTOM_TITLE_BAR { chrome::BAR_H } else { 0.0 })
 }
 
 /// How long after the last resize to paint once more (see `App::ui`).

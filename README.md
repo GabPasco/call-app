@@ -32,6 +32,8 @@ The app is `target\release\call-app.exe`. It's a single file you can send to you
 4. In the call, the floating bar has mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`), **Share** (`Ctrl+Shift+E`: pick a monitor or window and set resolution, FPS, bitrate, codec and sound, or switch what you share live), **Add people** (invite contacts or paste a code to grow into a group call of up to 8 people) and **Leave** (`Ctrl+Shift+H`). Click or right-click someone's tile for their volume, to watch their screen, or to save them as a contact; right-click the mic or headphones button to switch microphone or speaker. The header has pin-on-top (also next to Settings on the home screen), connection details (`Ctrl+I`) and **Settings** (`Ctrl+,`). Hovering a shared screen shows its sound volume, refresh, stop watching and full screen (also `F11` or a double-click).
 5. Save someone as a contact to call them later from their tile on the home screen, without a new code. Right-click a contact's tile to rename them, copy their ID or remove them.
 
+The interface follows your system's light or dark mode; pick **Light** or **Dark** instead under **Settings → General → Theme**.
+
 Incoming calls ring, and short sounds mark a call connecting or ending, peers joining or leaving, screen shares starting or stopping, mute and deafen. They play on your speaker at the call volume; turn the ringtone or the sound effects off under **Settings → Audio → Sounds**.
 
 **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.

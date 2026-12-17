@@ -162,6 +162,42 @@ impl UpdateChannel {
     }
 }
 
+/// Light or dark interface, or whichever the OS uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Follow the OS (and its changes while the app runs).
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+/// Lenient: an unknown value (hand-edited, or from a newer version) falls back
+/// to `System` instead of throwing the whole config away as corrupt.
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -188,6 +224,8 @@ pub struct Config {
     pub share_volume: f32,
     /// Use still visuals instead of ripples and transitions.
     pub reduce_motion: bool,
+    /// Light, dark, or follow the OS.
+    pub theme: ThemeMode,
     /// Keep the app window floating above other windows.
     pub always_on_top: bool,
     /// Show the connection stats overlay during calls.
@@ -230,6 +268,7 @@ impl Default for Config {
             share_audio: true,
             share_volume: 1.0,
             reduce_motion: false,
+            theme: ThemeMode::default(),
             always_on_top: false,
             show_stats: false,
             auto_update: true,
@@ -457,6 +496,7 @@ mod tests {
         assert!(cfg.output_volume == 1.0 && cfg.share_fps == 30 && cfg.denoise);
         assert_eq!(cfg.update_channel, UpdateChannel::Stable);
         assert!(cfg.ringtone_enabled && cfg.sounds_enabled);
+        assert_eq!(cfg.theme, ThemeMode::System);
     }
 
     #[test]
@@ -477,6 +517,7 @@ mod tests {
             ringtone_enabled: false,
             sounds_enabled: false,
             hide_self_from_share: false,
+            theme: ThemeMode::Dark,
             ..Default::default()
         };
         cfg.set_secret_key(&[7u8; 32]);
@@ -484,6 +525,7 @@ mod tests {
         store.save(&cfg).unwrap();
         let raw = fs::read_to_string(store.path()).unwrap();
         assert!(raw.contains("update_channel = \"beta\""));
+        assert!(raw.contains("theme = \"dark\""));
         let loaded = store.load();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.secret_key_bytes(), Some([7u8; 32]));
@@ -520,7 +562,27 @@ mod tests {
         // Configs saved before sound settings existed turn sounds on.
         assert!(cfg.ringtone_enabled && cfg.sounds_enabled);
         assert!(cfg.hide_self_from_share);
+        // Configs saved before themes existed follow the OS.
+        assert_eq!(cfg.theme, ThemeMode::System);
         let _ = fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn theme_mode_parses_lowercase_and_tolerates_unknown_values() {
+        let parse = |s: &str| toml::from_str::<Config>(s).unwrap().theme;
+        assert_eq!(parse("theme = \"system\""), ThemeMode::System);
+        assert_eq!(parse("theme = \"light\""), ThemeMode::Light);
+        assert_eq!(parse("theme = \"dark\""), ThemeMode::Dark);
+        assert_eq!(parse("theme = \"Dark\""), ThemeMode::Dark);
+        assert_eq!(parse(""), ThemeMode::System);
+        // An unknown value keeps the rest of the file instead of discarding it.
+        let cfg = toml::from_str::<Config>("theme = \"sepia\"\nshare_fps = 15\n").unwrap();
+        assert_eq!((cfg.theme, cfg.share_fps), (ThemeMode::System, 15));
+        for mode in ThemeMode::ALL {
+            let raw = toml::to_string(&Config { theme: mode, ..Default::default() }).unwrap();
+            assert!(raw.contains(&format!("theme = \"{}\"", mode.label().to_lowercase())));
+            assert_eq!(toml::from_str::<Config>(&raw).unwrap().theme, mode);
+        }
     }
 
     #[test]

@@ -620,6 +620,17 @@ impl ControllerHandle {
         }
     }
 
+    /// A handle with no controller behind it, so UI tests can draw any state.
+    /// Commands go nowhere.
+    #[cfg(test)]
+    pub fn detached(shared: Shared) -> Self {
+        Self {
+            tx: mpsc::unbounded_channel().0,
+            shared,
+            done: Arc::default(),
+        }
+    }
+
     pub fn send(&self, cmd: Command) {
         if self.tx.send(cmd).is_err() {
             tracing::warn!("controller is not running");

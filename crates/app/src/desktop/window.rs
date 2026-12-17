@@ -233,6 +233,53 @@ pub fn set_cloaked(window: &impl raw_window_handle::HasWindowHandle, cloaked: bo
 #[cfg(not(windows))]
 pub fn set_cloaked<T>(_window: &T, _cloaked: bool) {}
 
+/// Give a window without OS decorations the look of a normal Windows 11 one:
+/// rounded corners and the DWM drop shadow (which DWM only draws when part of
+/// the frame is extended into the client area; one pixel at the top is enough
+/// and stays hidden under the app's own paint).
+#[cfg(windows)]
+pub fn style_frameless(window: &impl raw_window_handle::HasWindowHandle) {
+    use raw_window_handle::RawWindowHandle;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    let corner = DWMWCP_ROUND;
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
+    };
+    // SAFETY: `hwnd` is borrowed from a live window handle on the main thread;
+    // `corner` is the 4-byte `DWM_WINDOW_CORNER_PREFERENCE` the attribute takes
+    // (Windows 10 rejects the attribute, which is harmless), and `margins` lives
+    // for the duration of the call.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+/// No-op where the OS draws the window frame.
+#[cfg(not(windows))]
+pub fn style_frameless<T>(_window: &T) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

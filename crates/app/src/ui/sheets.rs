@@ -12,7 +12,7 @@ use eframe::egui::{
 
 use super::call_view::{source_matches_filter, visible_picker_selection};
 use super::home::NAME_MAX;
-use super::kit::{self, PAL, Palette, Tone};
+use super::kit::{self, Palette, Tone};
 use super::settings::{SHARE_AUDIO_HINT, bitrate_choices, codec_choice_label};
 use super::widgets::{self, Icon};
 use super::{App, ERROR_TTL, NOTICE_TTL};
@@ -26,14 +26,14 @@ const PICKER_FILTER_MIN: usize = 6;
 impl App {
     /// Pick what to share (or switch it) and the quality to share it at.
     pub(super) fn share_picker(&mut self, ctx: &egui::Context, info: &CallInfo) {
-        let pal = &PAL;
+        let pal = kit::palette(ctx);
         let switching = info.sharing.is_some();
-        let screen = ctx.content_rect();
+        let screen = kit::sheet_bounds(ctx);
         let width = kit::sheet_width(ctx, 460.0);
         // Keep the body scrollable on short windows (WINDOW_MIN = 380x480) so the
         // bottom action row (Refresh / Cancel / Share) is always visible.
-        let body_max_h = (screen.height() - 160.0).clamp(160.0, 460.0);
-        let list_h = (screen.height() - 360.0).clamp(80.0, 260.0);
+        let body_max_h = (screen.height() - 160.0).clamp(160.0, 520.0);
+        let list_h = (screen.height() - 418.0).clamp(80.0, 260.0);
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         // Sample focus before widgets run: a single-line field gives up focus on
         // Enter, so checking afterwards would mistake Enter-in-filter for "nothing focused".
@@ -276,33 +276,29 @@ impl App {
         }
     }
 
-    /// Resolution and frame rate as chips; bitrate and codec as menus. Edits the
+    /// Resolution and frame rate, each a full-width row (side by side they are
+    /// wider than the sheet, even at its widest); bitrate and codec as menus. Edits the
     /// draft, which only reaches the settings when Share/Switch is pressed.
     fn picker_quality(&mut self, ui: &mut Ui, pal: &Palette, info: &CallInfo) {
         kit::section(ui, pal, "Quality");
         let draft = &mut self.picker_draft;
-        // Resolution and frame rate as two separate pills, side by side (they
-        // wrap onto two lines only in a very narrow window).
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(14.0, 8.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(kit::weak(pal, "Resolution"));
-                let labels: Vec<String> = ShareResolution::ALL.iter().map(|r| r.label().to_string()).collect();
-                let on = ShareResolution::ALL.iter().position(|&r| r == draft.resolution);
-                if let Some(i) = kit::segmented(ui, pal, "Resolution", &labels, on) {
-                    draft.resolution = ShareResolution::ALL[i];
-                }
-            });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(kit::weak(pal, "Frame rate"));
-                let labels: Vec<String> = SHARE_FPS_CHOICES.iter().map(|f| format!("{f} fps")).collect();
-                let on = SHARE_FPS_CHOICES.iter().position(|&f| f == draft.fps);
-                if let Some(i) = kit::segmented(ui, pal, "Frame rate", &labels, on) {
-                    draft.fps = SHARE_FPS_CHOICES[i];
-                }
-            });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(kit::weak(pal, "Resolution"));
+            let labels: Vec<String> = ShareResolution::ALL.iter().map(|r| r.label().to_string()).collect();
+            let on = ShareResolution::ALL.iter().position(|&r| r == draft.resolution);
+            if let Some(i) = kit::segmented(ui, pal, "Resolution", &labels, on) {
+                draft.resolution = ShareResolution::ALL[i];
+            }
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(kit::weak(pal, "Frame rate"));
+            let labels: Vec<String> = SHARE_FPS_CHOICES.iter().map(|f| format!("{f} fps")).collect();
+            let on = SHARE_FPS_CHOICES.iter().position(|&f| f == draft.fps);
+            if let Some(i) = kit::segmented(ui, pal, "Frame rate", &labels, on) {
+                draft.fps = SHARE_FPS_CHOICES[i];
+            }
         });
         ui.add_space(2.0);
         let encodable = call_video::encodable_codecs();
@@ -347,8 +343,8 @@ impl App {
 
     /// Invite someone into the call by code, ID or from the contacts.
     pub(super) fn invite_sheet(&mut self, ctx: &egui::Context, state: &UiState, info: &CallInfo) {
-        let pal = &PAL;
-        let screen = ctx.content_rect();
+        let pal = kit::palette(ctx);
+        let screen = kit::sheet_bounds(ctx);
         let width = kit::sheet_width(ctx, 420.0);
         let mut close = false;
         let count = format!("{} / {MAX_ROOM_SIZE}", info.size());
@@ -490,7 +486,7 @@ impl App {
 
     /// Rename a saved contact. Enter saves, Esc cancels.
     pub(super) fn rename_sheet(&mut self, ctx: &egui::Context) {
-        let pal = &PAL;
+        let pal = kit::palette(ctx);
         let Some((id, mut name)) = self.rename_contact.clone() else {
             return;
         };
@@ -549,7 +545,7 @@ impl App {
 
     /// The latest notice as a small card near the bottom. Hover or focus keeps it open.
     pub(super) fn toast(&mut self, ctx: &egui::Context, state: &UiState, lift: f32, nothing_focused_before: bool) {
-        let pal = &PAL;
+        let pal = kit::palette(ctx);
         let Some(n) = &state.notice else { return };
         let busy = state.phase.is_in_call() || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
         let sticky = n.kind == NoticeKind::Error && !busy;
@@ -617,11 +613,31 @@ impl App {
                     .fill(pal.surface)
                     .stroke(Stroke::new(1.0, kit::mix(pal.border, color, 0.25)))
                     .corner_radius(CornerRadius::same(pal.radius.min(14)))
-                    .inner_margin(Margin { left: 10, right: 6, top: 7, bottom: 7 })
+                    .inner_margin(Margin { left: 10, right: 6, top: 9, bottom: 9 })
                     .shadow(ui.visuals().popup_shadow)
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
+                        // Lay the text out first: a centered row can only center
+                        // blocks whose height it knows when it starts.
+                        let text_w = toast_text_width(max_w, redial.is_some());
+                        let open = details_expanded;
+                        let line = |ui: &Ui, text: &str, font: FontId, color: Color32| {
+                            ui.painter().layout(text.to_owned(), font, color, text_w)
+                        };
+                        let message = line(ui, &n.text, FontId::proportional(13.0), pal.text);
+                        let detail = n.detail.as_deref().filter(|_| open);
+                        let detail_g = detail.map(|d| line(ui, d, FontId::monospace(11.5), pal.weak));
+                        let mut text_h = message.size().y;
+                        if n.detail.is_some() {
+                            let link = line(ui, "Show details", FontId::proportional(12.0), pal.accent_text);
+                            text_h += TOAST_LINE_GAP + link.size().y;
+                        }
+                        if let Some(g) = &detail_g {
+                            text_h += TOAST_LINE_GAP + g.size().y.min(TOAST_DETAIL_MAX_H);
+                        }
+                        let inner_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, text_h.max(28.0));
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = inner_h;
                             let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                             ui.painter().circle_filled(badge_r.center(), 12.0, color.gamma_multiply(0.14));
                             widgets::paint_icon(
@@ -630,61 +646,41 @@ impl App {
                                 icon,
                                 color,
                             );
-                            let text_w = toast_text_width(max_w, redial.is_some());
-                            let message = |ui: &mut Ui| {
-                                // A pre-laid-out galley is one widget of known size, so the
-                                // row centers it next to the icon and the close button.
-                                let g = ui.painter().layout(n.text.clone(), FontId::proportional(13.0), pal.text, text_w);
-                                let label = ui.add(egui::Label::new(g));
+                            let text_size = vec2(if n.detail.is_some() { text_w } else { message.size().x }, text_h);
+                            ui.allocate_ui_with_layout(text_size, Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = TOAST_LINE_GAP;
+                                let label = ui.add(egui::Label::new(message));
                                 label.widget_info(|| {
                                     egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Notification: {}", n.text))
                                 });
-                            };
-                            if n.detail.is_none() {
-                                message(ui);
-                            } else {
-                                ui.vertical(|ui| {
-                                    ui.set_max_width(text_w);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    message(ui);
-                                    if let Some(detail) = &n.detail {
-                                        let open = self.details_open == Some(n.at);
-                                        ui.horizontal(|ui| {
-                                            let toggle = ui.link(
-                                                RichText::new(if open { "Hide details" } else { "Show details" })
-                                                    .size(12.0)
-                                                    .color(pal.accent_text),
-                                            );
-                                            focus_inside |= toggle.has_focus();
-                                            if toggle.clicked() {
-                                                self.details_open = if open { None } else { Some(n.at) };
-                                            }
-                                            if open {
-                                                let copied = self.flash.active(ui.ctx(), "notice-detail");
-                                                let copy = ui.link(
-                                                    RichText::new(if copied { "Copied" } else { "Copy" })
-                                                        .size(12.0)
-                                                        .color(pal.accent_text),
-                                                );
-                                                focus_inside |= copy.has_focus();
-                                                if copy.clicked() {
-                                                    ui.ctx().copy_text(detail.clone());
-                                                    self.flash.set("notice-detail");
-                                                }
-                                            }
-                                        });
-                                        if open {
-                                            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(RichText::new(detail.as_str()).monospace().size(11.5).color(pal.weak))
-                                                        .wrap()
-                                                        .selectable(true),
-                                                );
-                                            });
+                                let Some(detail) = &n.detail else { return };
+                                // The links' row is as tall as its text, not as a button.
+                                ui.spacing_mut().interact_size.y = 0.0;
+                                ui.horizontal(|ui| {
+                                    let link = |ui: &mut Ui, text: &str| {
+                                        ui.link(RichText::new(text).size(12.0).color(pal.accent_text))
+                                    };
+                                    let toggle = link(ui, if open { "Hide details" } else { "Show details" });
+                                    focus_inside |= toggle.has_focus();
+                                    if toggle.clicked() {
+                                        self.details_open = if open { None } else { Some(n.at) };
+                                    }
+                                    if open {
+                                        let copied = self.flash.active(ui.ctx(), "notice-detail");
+                                        let copy = link(ui, if copied { "Copied" } else { "Copy" });
+                                        focus_inside |= copy.has_focus();
+                                        if copy.clicked() {
+                                            ui.ctx().copy_text(detail.clone());
+                                            self.flash.set("notice-detail");
                                         }
                                     }
                                 });
-                            }
+                                if let Some(g) = detail_g {
+                                    egui::ScrollArea::vertical().max_height(TOAST_DETAIL_MAX_H).show(ui, |ui| {
+                                        ui.add(egui::Label::new(g).selectable(true));
+                                    });
+                                }
+                            });
                             if let Some((target, label)) = &redial {
                                 let again = kit::button(ui, pal, Tone::Go, Some(Icon::Phone), "Again", vec2(0.0, 28.0))
                                     .on_hover_text(format!("Call {label} again"));
@@ -852,6 +848,10 @@ fn toast_enter_opacity(elapsed_secs: f32, enter_secs: f32, reduce: bool) -> f32 
 /// button, frame margins, item gaps, and optional redial button.
 const TOAST_CHROME_W: f32 = 86.0;
 const TOAST_REDIAL_W: f32 = 96.0;
+/// Between a toast's message, its details link and the details.
+const TOAST_LINE_GAP: f32 = 3.0;
+/// Expanded details scroll past this height.
+const TOAST_DETAIL_MAX_H: f32 = 120.0;
 
 fn toast_text_width(max_w: f32, has_redial: bool) -> f32 {
     let reserve = TOAST_CHROME_W + if has_redial { TOAST_REDIAL_W } else { 0.0 };
@@ -1006,7 +1006,7 @@ mod tests {
             let mut field_id = egui::Id::NULL;
             let mut out = ctx.run_ui(raw, |ui| {
                 ui.horizontal(|ui| {
-                    let f = kit::field(ui, &PAL, query, "Filter screens and windows", 200.0, false, "Filter");
+                    let f = kit::field(ui, &kit::LIGHT, query, "Filter screens and windows", 200.0, false, "Filter");
                     field_id = f.id;
                     if f.has_focus() {
                         ui.memory_mut(|m| {
@@ -1020,7 +1020,7 @@ mod tests {
                             );
                         });
                     }
-                    let _ = kit::round(ui, &PAL, Icon::Close, Tone::Ghost, 28.0, "Clear filter", 0.0);
+                    let _ = kit::round(ui, &kit::LIGHT, Icon::Close, Tone::Ghost, 28.0, "Clear filter", 0.0);
                 });
             });
             out.textures_delta.clear();

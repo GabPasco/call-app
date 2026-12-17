@@ -5,14 +5,14 @@
 use eframe::egui::{self, RichText, Ui, vec2};
 
 use super::home::NAME_MAX;
-use super::kit::{self, PAL, Palette, Tone};
+use super::kit::{self, Palette, Tone};
 use super::widgets::{self, Icon};
 use super::{App, keys, shortcut_text};
 use crate::call::logic::short_id;
 use crate::call::{CallInfo, Command, UiState};
 use crate::config::{
-    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_hint,
-    share_bitrate_label,
+    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, ThemeMode,
+    share_bitrate_hint, share_bitrate_label,
 };
 
 /// Width of the labels left of a dropdown or slider.
@@ -60,9 +60,9 @@ impl App {
     }
 
     pub(super) fn settings_sheet(&mut self, ctx: &egui::Context, state: &UiState) {
-        let pal = &PAL;
+        let pal = kit::palette(ctx);
         let width = kit::sheet_width(ctx, 460.0);
-        let max_h = (ctx.content_rect().height() - 150.0).max(160.0);
+        let max_h = (kit::sheet_bounds(ctx).height() - 150.0).max(160.0);
         let call = state.call.clone().filter(|_| state.phase.is_in_call());
         let mut close = false;
         let resp = kit::sheet(ctx, pal, "settings", width, |ui| {
@@ -108,6 +108,9 @@ impl App {
                         match self.settings_tab {
                             SettingsTab::General => {
                                 self.you_section(ui, pal, state);
+                                gap(ui, pal);
+                                kit::section(ui, pal, "Appearance");
+                                self.appearance_settings(ui, pal);
                                 gap(ui, pal);
                                 kit::section(ui, pal, "Calls & window");
                                 self.window_settings(ui, pal);
@@ -466,6 +469,30 @@ impl App {
             self.shared.edit_config(|c| c.reduce_motion = reduce);
             ctx.request_repaint();
         }
+    }
+
+    /// Light, dark, or the OS's choice.
+    fn appearance_settings(&mut self, ui: &mut Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
+        responsive_row(ui, pal, "Theme", LABEL_W, 176.0, |ui| {
+            let theme = self.shared.config().theme;
+            let labels: Vec<String> = ThemeMode::ALL.iter().map(|t| t.label().to_string()).collect();
+            let on = ThemeMode::ALL.iter().position(|&t| t == theme);
+            if let Some(i) = kit::segmented_tip(
+                ui,
+                pal,
+                "Theme",
+                &labels,
+                on,
+                "System follows your computer's light or dark mode, also when it changes.",
+                None,
+            ) && ThemeMode::ALL[i] != theme
+            {
+                // `App::ui` hands the new preference to egui on the next pass.
+                self.shared.edit_config(|c| c.theme = ThemeMode::ALL[i]);
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Launch at sign-in and close to tray.

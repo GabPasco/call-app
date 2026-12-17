@@ -6,7 +6,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use super::kit::{self, PAL, Palette, Tone};
+use super::kit::{self, Palette, Tone};
 use super::widgets::{self, Icon};
 use super::{App, keys, shortcut_text};
 use crate::call::logic::{normalize_target, short_id};
@@ -81,7 +81,7 @@ pub fn tile_columns(avail_w: f32, count: usize) -> usize {
 
 impl App {
     pub(super) fn home(&mut self, ui: &mut Ui, state: &UiState) {
-        let pal = &PAL;
+        let pal = kit::palette(ui.ctx());
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {

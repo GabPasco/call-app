@@ -12,8 +12,8 @@ use eframe::egui::{
     Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use super::home::{GAP, tile_columns};
-use super::kit::{self, PAL, Palette, Tone};
+use super::home::GAP;
+use super::kit::{self, Palette, Tone};
 use super::settings::device_entries;
 use super::widgets::{self, Icon};
 use super::{App, keys, shortcut_text};
@@ -28,6 +28,10 @@ const ACCEPT_KEY_DELAY: Duration = Duration::from_millis(700);
 const FS_IDLE_HIDE: f32 = 2.5;
 /// Width of the hover toolbar on the shared screen, volume slider included.
 const HOVER_BAR_W: f32 = 228.0;
+/// The shared-screen stage while the first frame decodes. Video overlays (this,
+/// the stream tag, the full-screen backdrop) stay dark in both themes: they sit
+/// on or stand in for the picture, not the board.
+const STAGE_WAIT_FILL: Color32 = Color32::from_rgb(0x20, 0x1b, 0x18);
 /// Height of each compact tile in the people strip under a watched screen.
 const PEOPLE_STRIP_TILE_H: f32 = 76.0;
 /// Inner padding around the people strip so tile focus rings never clip.
@@ -147,7 +151,7 @@ impl App {
         ringing: bool,
         since: Instant,
     ) {
-        let pal = &PAL;
+        let pal = kit::palette(ui.ctx());
         let t = self.anim_t(ui, since, true);
         let tile = BigTile {
             name: label,
@@ -172,7 +176,7 @@ impl App {
     }
 
     pub(super) fn incoming(&mut self, ui: &mut Ui, name: &str, peer_id: &str, room: &[String]) {
-        let pal = &PAL;
+        let pal = kit::palette(ui.ctx());
         let since = self.incoming_since.unwrap_or_else(Instant::now);
         let t = self.anim_t(ui, since, false);
         let is_contact = self.shared.config().is_contact(peer_id);
@@ -220,7 +224,7 @@ impl App {
     }
 
     pub(super) fn in_call(&mut self, ui: &mut Ui, state: &UiState, fullscreen: bool) {
-        let pal = &PAL;
+        let pal = kit::palette(ui.ctx());
         let ctx = ui.ctx().clone();
         let Some(info) = state.call.clone() else {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -659,7 +663,12 @@ impl App {
                 if !fullscreen {
                     kit::paint_shadow(&p, area, radius, 6, 22, 30);
                 }
-                p.rect_filled(area, radius, kit::mix(pal.text, Color32::BLACK, 0.25));
+                // Stays dark in both themes: it stands in for the (dark-framed) picture.
+                p.rect_filled(area, radius, STAGE_WAIT_FILL);
+                if pal.dark {
+                    // Separate it from the charcoal board it would otherwise melt into.
+                    p.rect_stroke(area, radius, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                }
                 p.text(
                     area.center() + vec2(0.0, 18.0),
                     Align2::CENTER_CENTER,
@@ -1018,24 +1027,16 @@ impl App {
     /// Returns true while any tile's live audio ring is non-zero.
     fn people_board(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) -> bool {
         let count = info.peers.len() + 1;
-        let (avail_w, avail_h) = (ui.available_width(), ui.available_height());
-        // Two people share the board: stacked in a tall window, side by side in a wide one.
-        let cols = match count {
-            2 if avail_h > avail_w => 1,
-            2 => 2,
-            _ => tile_columns(avail_w, count),
-        };
-        let w = ((avail_w - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
-        let h = match count {
-            2 => ((avail_h - GAP) / (2 / cols) as f32 - 2.0).clamp(110.0, w),
-            _ => w * 0.86,
-        };
+        let avail = ui.available_size();
+        let (cols, tile) = board_grid(avail, count);
+        let rows = count.div_ceil(cols) as f32;
+        let used = rows * (tile.y + GAP) - GAP;
         // Each tile goes in its own cell, so a tall, narrow window can't push the
-        // second person off to the right.
-        let origin = ui.available_rect_before_wrap().min;
-        let active = self.people(ui, pal, state, info, vec2(w, h), Some((origin, cols)));
-        let rows = count.div_ceil(cols);
-        ui.allocate_exact_size(vec2(avail_w, rows as f32 * (h + GAP) - GAP), Sense::hover());
+        // second person off to the right. The grid sits in the middle of the board.
+        let top = ((avail.y - used) / 2.0).max(0.0).floor();
+        let origin = ui.available_rect_before_wrap().min + vec2(0.0, top);
+        let active = self.people(ui, pal, state, info, tile, Some((origin, cols)));
+        ui.allocate_exact_size(vec2(avail.x, top + used), Sense::hover());
         active
     }
 
@@ -1402,7 +1403,7 @@ impl App {
 fn connection_summary(pal: &Palette, state: &UiState, info: &CallInfo) -> (Color32, String, String) {
     let s = &info.stats;
     let size = if info.is_group() {
-        format!(" · {} / {MAX_ROOM_SIZE} people", info.size())
+        format!(" · {} / {MAX_ROOM_SIZE}", info.size())
     } else {
         String::new()
     };
@@ -1413,6 +1414,11 @@ fn connection_summary(pal: &Palette, state: &UiState, info: &CallInfo) -> (Color
             "The connection dropped. Trying to restore it.".into(),
         );
     }
+    let people = if info.is_group() {
+        format!("\n{} of {MAX_ROOM_SIZE} people in this call", info.size())
+    } else {
+        String::new()
+    };
     let ping = s.ping_ms.or((s.rtt_ms > 0).then_some(s.rtt_ms));
     let (color, q) = kit::quality(pal, ping, s.loss_pct);
     let (path, why) = match s.path {
@@ -1427,13 +1433,40 @@ fn connection_summary(pal: &Palette, state: &UiState, info: &CallInfo) -> (Color
     (
         color,
         format!("{q}{path}{size}"),
-        format!("{why}\nPacket loss: {:.1} %", s.loss_pct),
+        format!("{why}\nPacket loss: {:.1} %{people}", s.loss_pct),
     )
 }
 
 /// "12:03" since the call started.
 pub fn call_timer(info: &CallInfo) -> String {
     format_duration(info.started.elapsed())
+}
+
+/// Smallest tile on the people board: the name and a status note still fit.
+const BOARD_TILE_MIN: Vec2 = vec2(118.0, 110.0);
+
+/// Columns and tile size that fill a board of `avail` with `count` people. One
+/// rule for every call size, so someone joining or leaving resizes the tiles a
+/// little instead of swapping to a different look. When they can't all fit, the
+/// tiles keep their smallest height and the board scrolls.
+fn board_grid(avail: Vec2, count: usize) -> (usize, Vec2) {
+    // A tile wider than this for its height only adds empty sides, so it
+    // doesn't count as better filled.
+    const MAX_ASPECT: f32 = 2.4;
+    let tile = |cols: usize| {
+        let rows = count.div_ceil(cols) as f32;
+        let w = ((avail.x - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+        // 2 px spare, so rounding can't bring up a scrollbar.
+        let h = ((avail.y - 2.0 - GAP * (rows - 1.0)) / rows).floor();
+        vec2(w, h.min(w))
+    };
+    let widest = (1..=count.clamp(1, 4)).rev().find(|&c| tile(c).x >= BOARD_TILE_MIN.x).unwrap_or(1);
+    let area = |t: Vec2| t.x.min(t.y * MAX_ASPECT) * t.y;
+    (1..=widest)
+        .map(|c| (c, tile(c)))
+        .filter(|(_, t)| t.y >= BOARD_TILE_MIN.y)
+        .max_by(|a, b| area(a.1).total_cmp(&area(b.1)))
+        .unwrap_or_else(|| (widest, vec2(tile(widest).x, BOARD_TILE_MIN.y)))
 }
 
 /// Cell `i` of a grid of `size` tiles, `cols` wide, starting at `origin`.
@@ -1574,7 +1607,10 @@ struct PersonTile<'a> {
 }
 
 /// Vertical geometry of a [`person_tile`]: avatar center & diameter, name center Y,
-/// and optional note center Y — all guaranteed to stay strictly inside `rect`.
+/// and note center Y (`None`: no room for one) — all strictly inside `rect`.
+/// It never depends on whether there is a note: the note hangs below the
+/// centered avatar and name, so a tile doesn't jump when a status such as
+/// "Inviting…" comes or goes, and tiles side by side line up.
 #[derive(Debug, Clone, Copy)]
 struct PersonTileLayout {
     avatar_center: Pos2,
@@ -1585,22 +1621,20 @@ struct PersonTileLayout {
     small: bool,
 }
 
-fn person_tile_layout(rect: Rect, has_note: bool) -> PersonTileLayout {
+fn person_tile_layout(rect: Rect) -> PersonTileLayout {
     let h = rect.height();
     let small = h < 100.0;
-    let show_note = has_note && !small;
     let name_font = if small { 11.5 } else if h < 126.0 { 13.5 } else { 14.5 };
     let note_gap = if h < 126.0 { 15.0 } else { 19.0 };
     let name_gap = if small { 10.0 } else if h < 126.0 { 12.0 } else { 17.0 };
     let pad_y = if small { 8.0 } else { 10.0 };
-    let text_block = name_font + if show_note { note_gap + 12.0 } else { 0.0 };
-    let max_d = (h - 2.0 * pad_y - name_gap - text_block).max(24.0);
+    let max_d = (h - 2.0 * pad_y - name_gap - name_font).max(24.0);
     let avatar_d = (h * if small { 0.42 } else { 0.38 }).clamp(26.0, 108.0).min(max_d);
-    let total_h = avatar_d + name_gap + text_block;
+    let total_h = avatar_d + name_gap + name_font;
     let top = rect.center().y - total_h / 2.0;
     let avatar_center = pos2(rect.center().x, top + avatar_d / 2.0);
     let name_y = top + avatar_d + name_gap + name_font / 2.0;
-    let note_y = show_note.then_some(name_y + note_gap);
+    let note_y = (!small).then_some(name_y + note_gap);
     PersonTileLayout {
         avatar_center,
         avatar_d,
@@ -1656,7 +1690,7 @@ fn person_tile(ui: &mut Ui, pal: &Palette, size: Vec2, t: &PersonTile) -> (Respo
     let stroke_w = 1.0 + 0.5 * hov + 2.0 * speak_amt;
     p.rect(draw_rect, r, fill, Stroke::new(stroke_w, border_c), StrokeKind::Inside);
 
-    let lay = person_tile_layout(draw_rect, !t.note.is_empty());
+    let lay = person_tile_layout(draw_rect);
     let (c, d) = (lay.avatar_center, lay.avatar_d);
     if t.pending {
         let anim = kit::motion_on(ui).then(|| ui.input(|i| i.time) as f32);
@@ -1679,7 +1713,7 @@ fn person_tile(ui: &mut Ui, pal: &Palette, size: Vec2, t: &PersonTile) -> (Respo
         pal.text,
         draw_rect.width() - 16.0,
     );
-    if let Some(ny) = lay.note_y {
+    if let Some(ny) = lay.note_y.filter(|_| !t.note.is_empty()) {
         paint_line(p, pos2(draw_rect.center().x, ny), t.note, FontId::proportional(11.5), pal.weak, draw_rect.width() - 16.0);
     }
     if resp.has_focus() {
@@ -2001,17 +2035,16 @@ mod tests {
     fn person_tile_layout_keeps_avatar_name_and_note_inside_rect() {
         for h in [76.0_f32, 100.0, 110.0, 116.0, 130.0, 200.0] {
             let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(140.0, h));
-            for has_note in [false, true] {
-                let lay = person_tile_layout(rect, has_note);
-                let avatar_top = lay.avatar_center.y - lay.avatar_d / 2.0;
-                let avatar_bot = lay.avatar_center.y + lay.avatar_d / 2.0;
-                assert!(avatar_top >= rect.top() + 4.0, "h={h} avatar top clipped");
-                assert!(lay.name_y - lay.name_font / 2.0 > avatar_bot, "h={h} name overlaps avatar");
-                assert!(lay.name_y + lay.name_font / 2.0 <= rect.bottom() - 4.0, "h={h} name clipped");
-                if let Some(ny) = lay.note_y {
-                    assert!(ny > lay.name_y, "h={h} note above name");
-                    assert!(ny + 6.0 <= rect.bottom() - 4.0, "h={h} note spills past bottom: ny={ny} bot={}", rect.bottom());
-                }
+            let lay = person_tile_layout(rect);
+            let avatar_top = lay.avatar_center.y - lay.avatar_d / 2.0;
+            let avatar_bot = lay.avatar_center.y + lay.avatar_d / 2.0;
+            assert!(avatar_top >= rect.top() + 4.0, "h={h} avatar top clipped");
+            assert!(lay.name_y - lay.name_font / 2.0 > avatar_bot, "h={h} name overlaps avatar");
+            assert!(lay.name_y + lay.name_font / 2.0 <= rect.bottom() - 4.0, "h={h} name clipped");
+            assert_eq!(lay.note_y.is_some(), h >= 100.0, "h={h}");
+            if let Some(ny) = lay.note_y {
+                assert!(ny > lay.name_y, "h={h} note above name");
+                assert!(ny + 6.0 <= rect.bottom() - 4.0, "h={h} note spills past bottom: ny={ny} bot={}", rect.bottom());
             }
         }
     }
@@ -2043,7 +2076,7 @@ mod tests {
                 active = video_hud_active(false, false, resp.has_focus(), focused, &last_ids);
                 let hud_vis = kit::bool_t(ui, ui.scope_id().with("hud"), active, 0.14);
                 if hud_vis > 0.01 {
-                    let r = kit::round(ui, &PAL, Icon::Volume, Tone::Ghost, 30.0, "Mute", 0.0);
+                    let r = kit::round(ui, &kit::LIGHT, Icon::Volume, Tone::Ghost, 30.0, "Mute", 0.0);
                     mute_id = Some(r.id);
                     ui.data_mut(|d| d.insert_temp(hud_ids_key, [Some(r.id), None, None, None, None]));
                 }
@@ -2171,6 +2204,30 @@ mod tests {
     }
 
     #[test]
+    fn board_fills_the_window_for_any_number_of_people() {
+        // The board in a default window, a tall one, a wide one and the smallest.
+        for avail in [vec2(426.0, 440.0), vec2(391.0, 720.0), vec2(1200.0, 600.0), vec2(338.0, 300.0)] {
+            for count in 2..=MAX_ROOM_SIZE {
+                let (cols, t) = board_grid(avail, count);
+                let rows = count.div_ceil(cols) as f32;
+                assert!(t.x >= BOARD_TILE_MIN.x && t.y >= BOARD_TILE_MIN.y, "{count} at {avail:?}: {t:?}");
+                assert!(cols as f32 * (t.x + GAP) - GAP <= avail.x, "{count} at {avail:?}: too wide");
+                let used = rows * (t.y + GAP) - GAP;
+                assert!(used <= avail.y || t.y == BOARD_TILE_MIN.y, "{count} at {avail:?}: scrolls for no reason");
+            }
+        }
+        // Two people: stacked in a tall window, side by side in a wide one.
+        let default = vec2(426.0, 440.0);
+        assert_eq!(board_grid(default, 2).0, 1);
+        assert_eq!(board_grid(vec2(1200.0, 600.0), 2).0, 2);
+        // Inviting a third keeps the column and the board full, not tiny tiles on top.
+        let (cols, t) = board_grid(default, 3);
+        assert_eq!(cols, 1);
+        assert!(3.0 * t.y + 2.0 * GAP > default.y - 8.0, "{t:?}");
+        assert_eq!(board_grid(default, 4).0, 2);
+    }
+
+    #[test]
     fn grid_cells_wrap_into_rows() {
         let size = vec2(100.0, 80.0);
         let o = pos2(10.0, 20.0);
@@ -2209,7 +2266,7 @@ mod tests {
 
     #[test]
     fn connection_line_names_path_and_group_size() {
-        let pal = &PAL;
+        let pal = &kit::LIGHT;
         let in_call = UiState { phase: Phase::InCall, ..Default::default() };
         let mut info = CallInfo::new("Bob".into(), "peer".into(), false);
         info.stats.ping_ms = Some(40);
@@ -2218,8 +2275,9 @@ mod tests {
         assert_eq!(text, "Good · 40 ms · Relay");
         assert!(tip.contains("relay server"));
         info.peers.push(PeerInfo::new("carol".into(), "Carol".into(), PeerStatus::Ringing));
-        let (_, text, _) = connection_summary(pal, &in_call, &info);
-        assert!(text.ends_with(&format!("3 / {MAX_ROOM_SIZE} people")), "{text}");
+        let (_, text, tip) = connection_summary(pal, &in_call, &info);
+        assert!(text.ends_with(&format!("· 3 / {MAX_ROOM_SIZE}")), "{text}");
+        assert!(tip.contains(&format!("3 of {MAX_ROOM_SIZE} people")), "{tip}");
         let reconnecting = UiState {
             phase: Phase::Reconnecting { deadline: Instant::now() },
             ..Default::default()
