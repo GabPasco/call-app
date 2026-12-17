@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 340" width="960" height="340" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="title">The Voice Sun, drawn in pure Rust</title>
+  <desc id="desc">The call-app icon: a coral voice core with rays in the six avatar colors. Dark and light versions, a 12-ray drawing above 32 px and a simpler 8-ray drawing at 32 px and below, and the color of each ray.</desc>
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26221f"/>
+      <stop offset="1" stop-color="#1c1916"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+  </defs>
+  <rect x="1" y="1" width="958" height="338" rx="20" fill="url(#card)"/>
+  <rect x="1" y="1" width="958" height="338" rx="20" fill="none" stroke="#4a423b" stroke-width="1.5"/>
+  <text x="32" y="42" font-size="20" font-weight="700" fill="#f3ece3">The Voice Sun — Drawn in Pure Rust</text>
+  <text x="32" y="63" font-size="13" font-weight="400" fill="#b3a89c">One SDF drawing in <tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12">ui/icon.rs</tspan> · compiled into <tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12">build.rs</tspan> &amp; rendered live for every size and theme</text>
+  <path d="M32 82.5H928M328.5 101V316M632.5 101V316" stroke="#4a423b" fill="none"/>
+  <text x="32" y="113" font-size="13.5" font-weight="700" fill="#f3ece3">Dual theme</text>
+  <rect x="32.5" y="128.5" width="133" height="155" rx="16" fill="#26221f" stroke="#4a423b"/>
+  <g transform="translate(43 150) scale(0.4375)">
+    <rect x="8" y="15" width="240" height="240" rx="56" fill="#000000" opacity="0.35" filter="url(#soft)"/>
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="#1c1916"/>
+    <rect x="10" y="10" width="236" height="236" rx="54" fill="none" stroke="#4a423b" stroke-width="4"/>
+    <circle cx="128" cy="128" r="30" fill="#e05a43"/>
+    <g stroke-width="13" stroke-linecap="round">
+      <line x1="128.00" y1="78.00" x2="128.00" y2="44.00" stroke="#3b6ee6"/>
+      <line x1="153.00" y1="84.70" x2="164.00" y2="65.65" stroke="#7a58dc"/>
+      <line x1="171.30" y1="103.00" x2="205.94" y2="83.00" stroke="#1a854f"/>
+      <line x1="178.00" y1="128.00" x2="206.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="171.30" y1="153.00" x2="186.89" y2="162.00" stroke="#bd3f7a"/>
+      <line x1="153.00" y1="171.30" x2="171.00" y2="202.48" stroke="#b85e1c"/>
+      <line x1="128.00" y1="178.00" x2="128.00" y2="204.00" stroke="#3b6ee6"/>
+      <line x1="103.00" y1="171.30" x2="82.00" y2="207.67" stroke="#7a58dc"/>
+      <line x1="84.70" y1="153.00" x2="67.38" y2="163.00" stroke="#1a854f"/>
+      <line x1="78.00" y1="128.00" x2="46.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="84.70" y1="103.00" x2="63.91" y2="91.00" stroke="#bd3f7a"/>
+      <line x1="103.00" y1="84.70" x2="84.00" y2="51.79" stroke="#b85e1c"/>
+    </g>
+  </g>
+  <text x="99" y="306" font-size="11.5" font-weight="500" fill="#f3ece3" text-anchor="middle">Dark · .exe &amp; dark UI</text>
+  <rect x="174.5" y="128.5" width="133" height="155" rx="16" fill="#fffdf9" stroke="#dfd4c4"/>
+  <g transform="translate(185 150) scale(0.4375)">
+    <rect x="8" y="15" width="240" height="240" rx="56" fill="#5a3a22" opacity="0.18" filter="url(#soft)"/>
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="#f5f0e8"/>
+    <rect x="10" y="10" width="236" height="236" rx="54" fill="none" stroke="#dfd4c4" stroke-width="4"/>
+    <circle cx="128" cy="128" r="31" fill="#d94f38"/>
+    <g stroke-width="15" stroke-linecap="round">
+      <line x1="128.00" y1="77.00" x2="128.00" y2="43.00" stroke="#3b6ee6"/>
+      <line x1="153.50" y1="83.83" x2="164.50" y2="64.78" stroke="#7a58dc"/>
+      <line x1="172.17" y1="102.50" x2="206.81" y2="82.50" stroke="#1a854f"/>
+      <line x1="179.00" y1="128.00" x2="207.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="172.17" y1="153.50" x2="187.76" y2="162.50" stroke="#bd3f7a"/>
+      <line x1="153.50" y1="172.17" x2="171.50" y2="203.34" stroke="#b85e1c"/>
+      <line x1="128.00" y1="179.00" x2="128.00" y2="205.00" stroke="#3b6ee6"/>
+      <line x1="102.50" y1="172.17" x2="81.50" y2="208.54" stroke="#7a58dc"/>
+      <line x1="83.83" y1="153.50" x2="66.51" y2="163.50" stroke="#1a854f"/>
+      <line x1="77.00" y1="128.00" x2="45.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="83.83" y1="102.50" x2="63.05" y2="90.50" stroke="#bd3f7a"/>
+      <line x1="102.50" y1="83.83" x2="83.50" y2="50.92" stroke="#b85e1c"/>
+    </g>
+  </g>
+  <text x="241" y="306" font-size="11.5" font-weight="500" fill="#f3ece3" text-anchor="middle">Light · warm paper UI</text>
+  <text x="348" y="113" font-size="13.5" font-weight="700" fill="#f3ece3">Optical size switch</text>
+  <g transform="translate(345.75 126) scale(0.28125)">
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="#1c1916"/>
+    <rect x="9.78" y="9.78" width="236.44" height="236.44" rx="54.22" fill="none" stroke="#4a423b" stroke-width="3.56"/>
+    <circle cx="128" cy="128" r="30" fill="#e05a43"/>
+    <g stroke-width="13" stroke-linecap="round">
+      <line x1="128.00" y1="78.00" x2="128.00" y2="44.00" stroke="#3b6ee6"/>
+      <line x1="153.00" y1="84.70" x2="164.00" y2="65.65" stroke="#7a58dc"/>
+      <line x1="171.30" y1="103.00" x2="205.94" y2="83.00" stroke="#1a854f"/>
+      <line x1="178.00" y1="128.00" x2="206.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="171.30" y1="153.00" x2="186.89" y2="162.00" stroke="#bd3f7a"/>
+      <line x1="153.00" y1="171.30" x2="171.00" y2="202.48" stroke="#b85e1c"/>
+      <line x1="128.00" y1="178.00" x2="128.00" y2="204.00" stroke="#3b6ee6"/>
+      <line x1="103.00" y1="171.30" x2="82.00" y2="207.67" stroke="#7a58dc"/>
+      <line x1="84.70" y1="153.00" x2="67.38" y2="163.00" stroke="#1a854f"/>
+      <line x1="78.00" y1="128.00" x2="46.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="84.70" y1="103.00" x2="63.91" y2="91.00" stroke="#bd3f7a"/>
+      <line x1="103.00" y1="84.70" x2="84.00" y2="51.79" stroke="#b85e1c"/>
+    </g>
+  </g>
+  <g transform="translate(540 126) scale(0.28125)">
+    <rect x="0" y="0" width="256" height="256" rx="60" fill="#1c1916"/>
+    <rect x="1.78" y="1.78" width="252.44" height="252.44" rx="58.22" fill="none" stroke="#4a423b" stroke-width="3.56"/>
+    <circle cx="128" cy="128" r="36" fill="#e05a43"/>
+    <g stroke-width="25" stroke-linecap="round">
+      <line x1="128.00" y1="62.00" x2="128.00" y2="35.00" stroke="#3b6ee6"/>
+      <line x1="174.67" y1="81.33" x2="188.10" y2="67.90" stroke="#7a58dc"/>
+      <line x1="194.00" y1="128.00" x2="221.00" y2="128.00" stroke="#1a854f"/>
+      <line x1="174.67" y1="174.67" x2="188.10" y2="188.10" stroke="#1b8395"/>
+      <line x1="128.00" y1="194.00" x2="128.00" y2="221.00" stroke="#bd3f7a"/>
+      <line x1="81.33" y1="174.67" x2="67.90" y2="188.10" stroke="#b85e1c"/>
+      <line x1="62.00" y1="128.00" x2="35.00" y2="128.00" stroke="#7a58dc"/>
+      <line x1="81.33" y1="81.33" x2="67.90" y2="67.90" stroke="#1a854f"/>
+    </g>
+  </g>
+  <path d="M436.75 162H518.75m-7 -6l7 6l-7 6" fill="none" stroke="#ff8f78" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="348" y="215" font-size="11.5" font-weight="600" fill="#f3ece3">&gt; 32 px · 12 rays</text>
+  <text x="612" y="215" font-size="11.5" font-weight="600" fill="#f3ece3" text-anchor="end">≤ 32 px · 8 rays</text>
+  <text x="477.75" y="150" font-size="10.5" font-weight="400" fill="#b3a89c" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">stroke 13 → 25</text>
+  <text x="477.75" y="182" font-size="10.5" font-weight="400" fill="#b3a89c" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">gap 13.5 → 17.5</text>
+  <g transform="translate(346 237) scale(0.25)">
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="#1c1916"/>
+    <rect x="10" y="10" width="236" height="236" rx="54" fill="none" stroke="#4a423b" stroke-width="4"/>
+    <circle cx="128" cy="128" r="30" fill="#e05a43"/>
+    <g stroke-width="13" stroke-linecap="round">
+      <line x1="128.00" y1="78.00" x2="128.00" y2="44.00" stroke="#3b6ee6"/>
+      <line x1="153.00" y1="84.70" x2="164.00" y2="65.65" stroke="#7a58dc"/>
+      <line x1="171.30" y1="103.00" x2="205.94" y2="83.00" stroke="#1a854f"/>
+      <line x1="178.00" y1="128.00" x2="206.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="171.30" y1="153.00" x2="186.89" y2="162.00" stroke="#bd3f7a"/>
+      <line x1="153.00" y1="171.30" x2="171.00" y2="202.48" stroke="#b85e1c"/>
+      <line x1="128.00" y1="178.00" x2="128.00" y2="204.00" stroke="#3b6ee6"/>
+      <line x1="103.00" y1="171.30" x2="82.00" y2="207.67" stroke="#7a58dc"/>
+      <line x1="84.70" y1="153.00" x2="67.38" y2="163.00" stroke="#1a854f"/>
+      <line x1="78.00" y1="128.00" x2="46.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="84.70" y1="103.00" x2="63.91" y2="91.00" stroke="#bd3f7a"/>
+      <line x1="103.00" y1="84.70" x2="84.00" y2="51.79" stroke="#b85e1c"/>
+    </g>
+  </g>
+  <text x="378" y="316" font-size="11" font-weight="500" fill="#b3a89c" text-anchor="middle">64 px</text>
+  <g transform="translate(435 267) scale(0.125)">
+    <rect x="0" y="0" width="256" height="256" rx="60" fill="#1c1916"/>
+    <rect x="4" y="4" width="248" height="248" rx="56" fill="none" stroke="#4a423b" stroke-width="8"/>
+    <circle cx="128" cy="128" r="36" fill="#e05a43"/>
+    <g stroke-width="25" stroke-linecap="round">
+      <line x1="128.00" y1="62.00" x2="128.00" y2="35.00" stroke="#3b6ee6"/>
+      <line x1="174.67" y1="81.33" x2="188.10" y2="67.90" stroke="#7a58dc"/>
+      <line x1="194.00" y1="128.00" x2="221.00" y2="128.00" stroke="#1a854f"/>
+      <line x1="174.67" y1="174.67" x2="188.10" y2="188.10" stroke="#1b8395"/>
+      <line x1="128.00" y1="194.00" x2="128.00" y2="221.00" stroke="#bd3f7a"/>
+      <line x1="81.33" y1="174.67" x2="67.90" y2="188.10" stroke="#b85e1c"/>
+      <line x1="62.00" y1="128.00" x2="35.00" y2="128.00" stroke="#7a58dc"/>
+      <line x1="81.33" y1="81.33" x2="67.90" y2="67.90" stroke="#1a854f"/>
+    </g>
+  </g>
+  <text x="451" y="316" font-size="11" font-weight="500" fill="#b3a89c" text-anchor="middle">32 px</text>
+  <g transform="translate(491 275) scale(0.09375)">
+    <rect x="0" y="0" width="256" height="256" rx="60" fill="#1c1916"/>
+    <rect x="5.33" y="5.33" width="245.33" height="245.33" rx="54.67" fill="none" stroke="#4a423b" stroke-width="10.67"/>
+    <circle cx="128" cy="128" r="36" fill="#e05a43"/>
+    <g stroke-width="31" stroke-linecap="round">
+      <line x1="128.00" y1="61.00" x2="128.00" y2="34.00" stroke="#3b6ee6"/>
+      <line x1="175.38" y1="80.62" x2="188.81" y2="67.19" stroke="#7a58dc"/>
+      <line x1="195.00" y1="128.00" x2="222.00" y2="128.00" stroke="#1a854f"/>
+      <line x1="175.38" y1="175.38" x2="188.81" y2="188.81" stroke="#1b8395"/>
+      <line x1="128.00" y1="195.00" x2="128.00" y2="222.00" stroke="#bd3f7a"/>
+      <line x1="80.62" y1="175.38" x2="67.19" y2="188.81" stroke="#b85e1c"/>
+      <line x1="61.00" y1="128.00" x2="34.00" y2="128.00" stroke="#7a58dc"/>
+      <line x1="80.62" y1="80.62" x2="67.19" y2="67.19" stroke="#1a854f"/>
+    </g>
+  </g>
+  <text x="503" y="316" font-size="11" font-weight="500" fill="#b3a89c" text-anchor="middle">24 px</text>
+  <g transform="translate(539 283) scale(0.0625)">
+    <rect x="0" y="0" width="256" height="256" rx="60" fill="#1c1916"/>
+    <rect x="8" y="8" width="240" height="240" rx="52" fill="none" stroke="#4a423b" stroke-width="16"/>
+    <circle cx="128" cy="128" r="36" fill="#e05a43"/>
+    <g stroke-width="31" stroke-linecap="round">
+      <line x1="128.00" y1="61.00" x2="128.00" y2="34.00" stroke="#3b6ee6"/>
+      <line x1="175.38" y1="80.62" x2="188.81" y2="67.19" stroke="#7a58dc"/>
+      <line x1="195.00" y1="128.00" x2="222.00" y2="128.00" stroke="#1a854f"/>
+      <line x1="175.38" y1="175.38" x2="188.81" y2="188.81" stroke="#1b8395"/>
+      <line x1="128.00" y1="195.00" x2="128.00" y2="222.00" stroke="#bd3f7a"/>
+      <line x1="80.62" y1="175.38" x2="67.19" y2="188.81" stroke="#b85e1c"/>
+      <line x1="61.00" y1="128.00" x2="34.00" y2="128.00" stroke="#7a58dc"/>
+      <line x1="80.62" y1="80.62" x2="67.19" y2="67.19" stroke="#1a854f"/>
+    </g>
+  </g>
+  <text x="547" y="316" font-size="11" font-weight="500" fill="#b3a89c" text-anchor="middle">16 px</text>
+  <path d="M421.5 236V316" stroke="#ff8f78" stroke-width="1.25" stroke-dasharray="3 3" fill="none"/>
+  <text x="435" y="245" font-size="11" font-weight="600" fill="#ff8f78" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">SIMPLE_MAX = 32</text>
+  <text x="435" y="260" font-size="11" font-weight="400" fill="#b3a89c">stroke 31 at 24 px and below</text>
+  <text x="652" y="113" font-size="13.5" font-weight="700" fill="#f3ece3">Avatar color rays</text>
+  <g transform="translate(636.32 106.32) scale(0.56)">
+    <circle cx="128" cy="128" r="30" fill="#e05a43"/>
+    <g stroke-width="13" stroke-linecap="round">
+      <line x1="128.00" y1="78.00" x2="128.00" y2="44.00" stroke="#3b6ee6"/>
+      <line x1="153.00" y1="84.70" x2="164.00" y2="65.65" stroke="#7a58dc"/>
+      <line x1="171.30" y1="103.00" x2="205.94" y2="83.00" stroke="#1a854f"/>
+      <line x1="178.00" y1="128.00" x2="206.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="171.30" y1="153.00" x2="186.89" y2="162.00" stroke="#bd3f7a"/>
+      <line x1="153.00" y1="171.30" x2="171.00" y2="202.48" stroke="#b85e1c"/>
+      <line x1="128.00" y1="178.00" x2="128.00" y2="204.00" stroke="#3b6ee6"/>
+      <line x1="103.00" y1="171.30" x2="82.00" y2="207.67" stroke="#7a58dc"/>
+      <line x1="84.70" y1="153.00" x2="67.38" y2="163.00" stroke="#1a854f"/>
+      <line x1="78.00" y1="128.00" x2="46.00" y2="128.00" stroke="#1b8395"/>
+      <line x1="84.70" y1="103.00" x2="63.91" y2="91.00" stroke="#bd3f7a"/>
+      <line x1="103.00" y1="84.70" x2="84.00" y2="51.79" stroke="#b85e1c"/>
+    </g>
+  </g>
+  <circle cx="790" cy="130" r="6.5" fill="#3b6ee6"/>
+  <text x="804" y="134" font-size="11.5" font-weight="500" fill="#f3ece3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">#3b6ee6</text>
+  <text x="928" y="134" font-size="11" font-weight="400" fill="#b3a89c" text-anchor="end">rays 0, 6</text>
+  <circle cx="790" cy="150" r="6.5" fill="#7a58dc"/>
+  <text x="804" y="154" font-size="11.5" font-weight="500" fill="#f3ece3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">#7a58dc</text>
+  <text x="928" y="154" font-size="11" font-weight="400" fill="#b3a89c" text-anchor="end">rays 1, 7</text>
+  <circle cx="790" cy="170" r="6.5" fill="#1a854f"/>
+  <text x="804" y="174" font-size="11.5" font-weight="500" fill="#f3ece3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">#1a854f</text>
+  <text x="928" y="174" font-size="11" font-weight="400" fill="#b3a89c" text-anchor="end">rays 2, 8</text>
+  <circle cx="790" cy="190" r="6.5" fill="#1b8395"/>
+  <text x="804" y="194" font-size="11.5" font-weight="500" fill="#f3ece3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">#1b8395</text>
+  <text x="928" y="194" font-size="11" font-weight="400" fill="#b3a89c" text-anchor="end">rays 3, 9</text>
+  <circle cx="790" cy="210" r="6.5" fill="#bd3f7a"/>
+  <text x="804" y="214" font-size="11.5" font-weight="500" fill="#f3ece3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">#bd3f7a</text>
+  <text x="928" y="214" font-size="11" font-weight="400" fill="#b3a89c" text-anchor="end">rays 4, 10</text>
+  <circle cx="790" cy="230" r="6.5" fill="#b85e1c"/>
+  <text x="804" y="234" font-size="11.5" font-weight="500" fill="#f3ece3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">#b85e1c</text>
+  <text x="928" y="234" font-size="11" font-weight="400" fill="#b3a89c" text-anchor="end">rays 5, 11</text>
+  <circle cx="658.5" cy="262" r="6.5" fill="#e05a43"/>
+  <text x="672" y="266" font-size="11.5" font-weight="400" fill="#b3a89c"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#f3ece3" font-weight="500">#e05a43</tspan>  voice core, ringed by friends</text>
+  <rect x="652" y="279" width="276" height="38" rx="10" fill="#312c28"/>
+  <text x="790" y="294.5" font-size="10.5" font-weight="500" fill="#f3ece3" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">0 external assets · Rust stdlib only</text>
+  <text x="790" y="309.5" font-size="10.5" font-weight="500" fill="#f3ece3" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace">exact pixel SDF · shared with build.rs</text>
+</svg>
