@@ -693,11 +693,13 @@ pub fn round(
 
 /// A small selectable pill, e.g. "1080p".
 pub fn chip(ui: &mut Ui, pal: &Palette, text: &str, selected: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.to_owned(),
+    let max_text = (ui.max_rect().width() - 22.0).max(40.0);
+    let galley = ui.painter().layout_job(one_line(
+        text,
         FontId::proportional(13.0),
         Color32::PLACEHOLDER,
-    );
+        max_text,
+    ));
     let size = vec2(galley.size().x + 22.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();

@@ -260,3 +260,57 @@ fn toast_text_and_icon_are_centered_in_the_card() {
         }
     }
 }
+
+#[test]
+fn watched_share_all_settings_tabs_and_stats_stay_inside_window() {
+    use super::settings::SettingsTab;
+    use crate::config::{Contact, ShareCodec};
+
+    let widths = [kit::WINDOW_MIN.x, kit::WINDOW_SIZE.x];
+
+    // Watched share waiting stage + multi-sharer chips with 48-char wide names.
+    let mut watched = crowded();
+    watched.peers[0].name = "W".repeat(48);
+    watched.peers[0].remote_share = Some((1920, 1080));
+    watched.peers[1].name = "M".repeat(48);
+    watched.peers[1].remote_share = Some((2560, 1440));
+    watched.watched_share = Some(watched.peers[0].id.clone());
+    let mut rig = Rig::new(watched);
+    for w in widths {
+        let p = rig.paint(vec2(w, kit::WINDOW_MIN.y), Sheet::None);
+        let cut = p.cut_off_sideways();
+        assert!(cut.is_empty(), "watched share + sharer chips at {w}: {cut:#?}");
+    }
+
+    // All four Settings tabs, stats overlay, and Invite with long names/devices.
+    let mut rig = Rig::new(crowded());
+    rig.app.show_stats = true;
+    rig.app.shared.edit_config(|c| {
+        c.share_codec = ShareCodec::Hevc;
+        c.input_device = Some("Unplugged USB Studio Condenser Microphone".into());
+        c.output_device = Some("Realtek High Definition Audio Speakers".into());
+        c.contacts.push(Contact {
+            name: "Maximiliana Wolfeschlegelsteinhausen-Bergedorf".into(),
+            id: "peer-z".into(),
+        });
+    });
+    rig.app.devices = Arc::new(call_audio::AudioDevices {
+        inputs: vec!["Microphone (USB Condenser Mic Pro)".into()],
+        outputs: vec!["Realtek High Definition Audio Speakers".into()],
+        default_input: Some("Microphone (USB Condenser Mic Pro)".into()),
+        default_output: Some("Realtek High Definition Audio Speakers".into()),
+    });
+    rig.app.devices_gen = 1;
+    rig.app.shared.state().call.as_mut().unwrap().peers[0].decoders = vec![call_video::VideoCodec::H264];
+    for w in widths {
+        let p = rig.paint(vec2(w, kit::WINDOW_MIN.y), Sheet::None);
+        assert!(p.cut_off_sideways().is_empty(), "stats overlay at {w}: {:#?}", p.cut_off_sideways());
+        let p = rig.paint(vec2(w, kit::WINDOW_MIN.y), Sheet::Invite);
+        assert!(p.cut_off_sideways().is_empty(), "invite with long contact at {w}: {:#?}", p.cut_off_sideways());
+        for tab in SettingsTab::ALL {
+            rig.app.settings_tab = tab;
+            let p = rig.paint(vec2(w, kit::WINDOW_MIN.y), Sheet::Settings);
+            assert!(p.cut_off_sideways().is_empty(), "Settings::{tab:?} at {w}: {:#?}", p.cut_off_sideways());
+        }
+    }
+}

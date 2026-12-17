@@ -669,12 +669,13 @@ impl App {
                     // Separate it from the charcoal board it would otherwise melt into.
                     p.rect_stroke(area, radius, Stroke::new(1.0, pal.border), StrokeKind::Inside);
                 }
-                p.text(
+                paint_line(
+                    &p,
                     area.center() + vec2(0.0, 18.0),
-                    Align2::CENTER_CENTER,
-                    format!("Waiting for {}'s screen…", peer.name),
+                    &format!("Waiting for {}'s screen…", peer.name),
                     FontId::proportional(13.0),
                     Color32::from_gray(200),
+                    area.width() - 24.0,
                 );
                 let spin = Rect::from_center_size(area.center() - vec2(0.0, 12.0), Vec2::splat(22.0));
                 // A child Ui, not `ui.put`: put would move the layout cursor up to the
