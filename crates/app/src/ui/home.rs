@@ -120,7 +120,9 @@ impl App {
             let clear_w = if has_input { 36.0 } else { 0.0 };
             let w = (ui.available_width() - 96.0 - clear_w).max(110.0);
             let te = kit::field(ui, pal, &mut self.join_input, "Paste an invite code to call", w, true, "Invite code");
-            if std::mem::take(&mut self.focus_query) {
+            // A sheet over Home keeps the keyboard; take it once the sheet closes.
+            let covered = self.settings_open || self.rename_contact.is_some();
+            if !covered && std::mem::take(&mut self.focus_query) {
                 te.request_focus();
             }
             if te.changed() {

@@ -568,6 +568,19 @@ impl Updater {
         self.inner.shared.repaint();
     }
 
+    /// Pretend a check found `version`, for UI tests.
+    #[cfg(test)]
+    pub fn offer(&self, version: Version) {
+        self.set(Status::Available(Release {
+            version,
+            prerelease: false,
+            page_url: String::new(),
+            asset_url: String::new(),
+            asset_size: 0,
+            checksum_url: String::new(),
+        }));
+    }
+
     fn auto_enabled(&self) -> bool {
         self.inner.shared.config().auto_update
     }

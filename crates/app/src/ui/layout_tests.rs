@@ -341,10 +341,9 @@ fn esc_closing_contact_menu_keeps_sticky_error_toast() {
             egui::RawInput { time: Some(rig.time), screen_rect: Some(screen), events, ..Default::default() },
             |ui| {
                 let ctx = ui.ctx().clone();
-                let focused_before = ctx.memory(|m| m.focused());
-                let popup_open_before = egui::Popup::is_any_open(&ctx);
+                let esc_free = super::esc_is_free(&ctx);
                 egui::CentralPanel::default().show(ui, |ui| rig.app.home(ui, &state));
-                rig.app.toast(&ctx, &state, -18.0, focused_before.is_none() && !popup_open_before);
+                rig.app.toast(&ctx, &state, -18.0, esc_free);
             },
         );
         out.textures_delta.clear();
@@ -457,6 +456,82 @@ fn sheet_transitions_close_rename_commit_name_and_guard_incoming_enter() {
     );
     out.textures_delta.clear();
     assert!(!enter_consumed, "Enter accepted incoming call before incoming_since was set");
+}
+
+#[test]
+fn dial_box_focus_waits_for_the_sheet_over_home() {
+    let mut rig = Rig::new(one_to_one());
+    rig.app.shared.state().phase = Phase::Idle;
+    rig.app.shared.state().call = None;
+    rig.app.focus_query = true;
+    rig.app.settings_open = true;
+    let size = vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y);
+    let home_takes_focus = |rig: &mut Rig| {
+        rig.time += 0.1;
+        let state = rig.app.shared.snapshot();
+        let mut out = rig.ctx.run_ui(
+            egui::RawInput {
+                time: Some(rig.time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| rig.app.home(ui, &state));
+            },
+        );
+        out.textures_delta.clear();
+        rig.ctx.memory(|m| m.focused()).is_some()
+    };
+    assert!(!home_takes_focus(&mut rig), "dial box took focus from Settings");
+    rig.app.settings_open = false;
+    rig.app.rename_contact = Some(("peer-a".into(), "Alice".into()));
+    assert!(!home_takes_focus(&mut rig), "dial box took focus from the rename sheet");
+    rig.app.rename_contact = None;
+    assert!(home_takes_focus(&mut rig), "dial box never got focus after the sheets closed");
+}
+
+#[test]
+fn installing_from_settings_undoes_later_on_the_home_strip() {
+    let mut rig = Rig::new(one_to_one());
+    let version = semver::Version::new(99, 0, 0);
+    rig.app.updater.offer(version.clone());
+    rig.app.update_dismissed = Some(version);
+    let mut pass = |events: Vec<egui::Event>| {
+        rig.time += 0.1;
+        let mut out = rig.ctx.run_ui(
+            egui::RawInput {
+                time: Some(rig.time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let pal = kit::palette(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| rig.app.update_settings(ui, pal));
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            collect_texts(&s.shape, s.clip_rect, &mut texts);
+        }
+        texts
+    };
+    pass(Vec::new());
+    let pos = pass(Vec::new()).iter().find(|(t, ..)| t == "Install update").unwrap().1.center();
+    // The runtime isn't driven, so the click starts no download.
+    for pressed in [true, false] {
+        pass(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(rig.app.update_dismissed, None);
 }
 
 #[test]

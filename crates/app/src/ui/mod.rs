@@ -506,7 +506,7 @@ impl App {
     /// Keep the window's icon (taskbar, Alt+Tab) matching the app's theme and the
     /// monitor's scale. Cheap when nothing changed.
     fn sync_window_icon(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let scale = window_icon_scale(ctx.input(|i| i.viewport().native_pixels_per_point));
+        let scale = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
         let want = (self.light_icon(ctx), scale);
         if self.window_icon_applied != Some(want) {
             taskbar::set_window_icon(frame, scale, |size| icon::rgba(size, want.0));
@@ -719,9 +719,10 @@ impl App {
     }
 }
 
-/// True when returning to Home after a call should focus the dial box.
-fn should_focus_home_query(was_busy: bool, busy: bool, settings_open: bool, rename_open: bool) -> bool {
-    was_busy && !busy && !settings_open && !rename_open
+/// True when Esc has nothing else to close: no focused widget, no open menu. Read
+/// it before the screens run, since egui's menus close on Esc without consuming it.
+fn esc_is_free(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_none() && !egui::Popup::is_any_open(ctx)
 }
 
 /// True when pressing `Esc` should exit full screen rather than closing an overlay.
@@ -929,10 +930,9 @@ impl eframe::App for App {
         ));
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let in_call = state.phase.is_in_call();
-        // Back home after a call: ready to dial again from the keyboard, unless
-        // a sheet is open over Home (which must keep focus).
+        // Back home after a call: ready to dial again from the keyboard.
         let busy = in_call || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
-        if should_focus_home_query(self.was_busy, busy, self.settings_open, self.rename_contact.is_some()) {
+        if self.was_busy && !busy {
             self.focus_query = true;
         }
         self.was_busy = busy;
@@ -940,8 +940,7 @@ impl eframe::App for App {
             self.incoming_keys(&ctx);
         }
 
-        let focused_before = ctx.memory(|m| m.focused());
-        let popup_open_before = egui::Popup::is_any_open(&ctx);
+        let esc_free = esc_is_free(&ctx);
         let video_fullscreen = fullscreen
             && state.call.as_ref().is_some_and(|c| c.watched().is_some())
             && self.remote_video.texture().is_some();
@@ -998,7 +997,7 @@ impl eframe::App for App {
             self.settings_sheet(&ctx, &state);
         }
         let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
-        self.toast(&ctx, &state, lift, focused_before.is_none() && !popup_open_before);
+        self.toast(&ctx, &state, lift, esc_free);
         if chrome::CUSTOM_TITLE_BAR {
             chrome::resize_edges(&ctx);
         }
@@ -1013,11 +1012,6 @@ impl eframe::App for App {
 /// Extra window height taken by the custom title bar, if any.
 fn chrome_extra() -> egui::Vec2 {
     egui::vec2(0.0, if chrome::CUSTOM_TITLE_BAR { chrome::BAR_H } else { 0.0 })
-}
-
-/// Sanitize the viewport's native scale factor before using it for icon sizing.
-fn window_icon_scale(native_ppp: Option<f32>) -> f32 {
-    native_ppp.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0)
 }
 
 /// How long after the last resize to paint once more (see `App::ui`).
@@ -1140,24 +1134,5 @@ mod tests {
         assert_eq!(toast_lift(true, true, true), -92.0);
         // Video fullscreen with controls auto-hidden: low near bottom edge.
         assert_eq!(toast_lift(true, true, false), -18.0);
-    }
-
-    #[test]
-    fn home_query_focus_waits_when_a_sheet_is_open() {
-        assert!(should_focus_home_query(true, false, false, false));
-        assert!(!should_focus_home_query(false, false, false, false));
-        assert!(!should_focus_home_query(true, true, false, false));
-        assert!(!should_focus_home_query(true, false, true, false));
-        assert!(!should_focus_home_query(true, false, false, true));
-    }
-
-    #[test]
-    fn window_icon_scale_rejects_non_finite_or_non_positive() {
-        assert_eq!(window_icon_scale(Some(1.5)), 1.5);
-        assert_eq!(window_icon_scale(None), 1.0);
-        assert_eq!(window_icon_scale(Some(0.0)), 1.0);
-        assert_eq!(window_icon_scale(Some(-1.0)), 1.0);
-        assert_eq!(window_icon_scale(Some(f32::NAN)), 1.0);
-        assert_eq!(window_icon_scale(Some(f32::INFINITY)), 1.0);
     }
 }

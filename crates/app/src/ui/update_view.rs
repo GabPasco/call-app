@@ -88,6 +88,8 @@ impl App {
             Status::Available(rel) => {
                 kit::status(ui, pal.accent_text, Icon::Info, &format!("Version {} is available.", rel.version));
                 if kit::button(ui, pal, Tone::Accent, None, "Install update", egui::vec2(0.0, 32.0)).clicked() {
+                    // Undo an earlier "Later", so Home shows when it's ready to restart.
+                    self.update_dismissed = None;
                     self.updater.install_available();
                 }
             }
