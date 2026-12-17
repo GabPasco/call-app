@@ -394,13 +394,7 @@ impl App {
                     submit |= ok.clicked();
                 });
                 if submit {
-                    match normalize_target(&self.invite_input) {
-                        Ok(t) if state.my_id.as_deref() == Some(t.as_str()) || state.ticket.as_deref() == Some(t.as_str()) => {
-                            self.invite_error = Some("That's your own code.".into());
-                        }
-                        Ok(t) if info.peer(&t).is_some() => {
-                            self.invite_error = Some("They're already in this call.".into());
-                        }
+                    match check_invite_target(&self.invite_input, state, info) {
                         Ok(t) => {
                             let label = self.label_for(&t);
                             self.invite_input.clear();
@@ -758,6 +752,32 @@ fn source_row(ui: &mut Ui, pal: &Palette, src: &CaptureSource, selected: bool) -
     resp.on_hover_text(&src.name)
 }
 
+/// Validate an invite input, resolving ticket node IDs so pasting your own
+/// ticket or an already-connected peer's ticket is caught cleanly.
+fn check_invite_target(
+    input: &str,
+    state: &UiState,
+    info: &CallInfo,
+) -> Result<String, &'static str> {
+    let t = normalize_target(input)?;
+    let resolved = call_net::target_id(&t).ok();
+    let is_own = state.my_id.as_deref() == Some(t.as_str())
+        || state.ticket.as_deref() == Some(t.as_str())
+        || state
+            .my_id
+            .as_deref()
+            .is_some_and(|me| resolved.as_deref() == Some(me));
+    if is_own {
+        return Err("That's your own code.");
+    }
+    if info.peer(&t).is_some()
+        || resolved.as_deref().is_some_and(|id| info.peer(id).is_some())
+    {
+        return Err("They're already in this call.");
+    }
+    Ok(t)
+}
+
 /// True when the share picker is narrow enough that Refresh should use a compact icon button.
 fn share_picker_compact(sheet_w: f32) -> bool {
     sheet_w < 340.0
@@ -1037,5 +1057,34 @@ mod tests {
             let (_, focused_after) = run_step(&mut query, Some(k), 1.2 + i as f64 * 0.1);
             assert_eq!(focused_after, Some(field_id), "{k:?} stole focus from picker filter");
         }
+    }
+
+    #[tokio::test]
+    async fn invite_target_rejects_own_and_in_call_peer_tickets() {
+        let me_node = call_net::Node::bind_local(Some([42u8; 32])).await.unwrap();
+        let (me_id, me_ticket) = (me_node.id(), me_node.ticket().await.unwrap());
+        me_node.shutdown().await;
+
+        let bob_node = call_net::Node::bind_local(Some([43u8; 32])).await.unwrap();
+        let (bob_id, bob_ticket) = (bob_node.id(), bob_node.ticket().await.unwrap());
+        bob_node.shutdown().await;
+
+        let carol_node = call_net::Node::bind_local(Some([44u8; 32])).await.unwrap();
+        let (_, carol_ticket) = (carol_node.id(), carol_node.ticket().await.unwrap());
+        carol_node.shutdown().await;
+
+        let state = UiState {
+            phase: Phase::InCall,
+            my_id: Some(me_id.clone()),
+            ticket: Some("different-refreshed-ticket".into()),
+            ..Default::default()
+        };
+        let info = CallInfo::new("Bob".into(), bob_id.clone(), false);
+
+        assert_eq!(check_invite_target(&me_id, &state, &info), Err("That's your own code."));
+        assert_eq!(check_invite_target(&me_ticket, &state, &info), Err("That's your own code."));
+        assert_eq!(check_invite_target(&bob_id, &state, &info), Err("They're already in this call."));
+        assert_eq!(check_invite_target(&bob_ticket, &state, &info), Err("They're already in this call."));
+        assert_eq!(check_invite_target(&carol_ticket, &state, &info), Ok(carol_ticket));
     }
 }

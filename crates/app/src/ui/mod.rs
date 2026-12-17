@@ -506,14 +506,25 @@ impl App {
     /// Keep the window's icon (taskbar, Alt+Tab) matching the app's theme and the
     /// monitor's scale. Cheap when nothing changed.
     fn sync_window_icon(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let scale = ctx
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or(1.0);
+        let scale = window_icon_scale(ctx.input(|i| i.viewport().native_pixels_per_point));
         let want = (self.light_icon(ctx), scale);
         if self.window_icon_applied != Some(want) {
             taskbar::set_window_icon(frame, scale, |size| icon::rgba(size, want.0));
             self.window_icon_applied = Some(want);
         }
+    }
+
+    /// Clear per-call UI state once no call is active.
+    pub(super) fn clear_in_call_state(&mut self) {
+        self.picker_open = false;
+        self.invite_open = false;
+        self.invite_input.clear();
+        self.invite_error = None;
+        self.saved_peer_volumes.clear();
+        self.fs_controls_rect = None;
+        self.relay_since = None;
+        self.remote_video.clear();
+        self.remote_video_peer = None;
     }
 
     fn send(&self, cmd: Command) {
@@ -818,14 +829,7 @@ impl eframe::App for App {
             )
         };
         if !in_call {
-            self.picker_open = false;
-            self.invite_open = false;
-            self.invite_input.clear();
-            self.invite_error = None;
-            self.saved_peer_volumes.clear();
-            self.fs_controls_rect = None;
-            self.remote_video.clear();
-            self.remote_video_peer = None;
+            self.clear_in_call_state();
         }
         // Leaving the home screen cancels inline name editing so it can't get stuck
         // unfocused when returning to Home after a call.
@@ -856,20 +860,18 @@ impl eframe::App for App {
         self.sources.poll();
         self.shortcuts(&ctx, &state);
 
+        let mut style_changed = false;
         let reduce = self.reduce_motion();
         if self.motion_applied != Some(reduce) {
             ctx.all_styles_mut(|s| s.animation_time = if reduce { 0.0 } else { 1.0 / 12.0 });
             self.motion_applied = Some(reduce);
+            style_changed = true;
         }
         // Both styles are built once at startup; this only flips egui's
         // preference when the setting changes. Under "System", egui follows the
         // OS theme itself (winit reports changes), so nothing runs per frame.
         let theme = self.shared.config().theme;
-        if kit::sync_theme(&ctx, theme, &mut self.theme_applied) {
-            // This pass's root Ui was made with the previous style: restyle it so
-            // the switch frame isn't half old theme, half new.
-            ui.set_style(ctx.global_style());
-        }
+        style_changed |= kit::sync_theme(&ctx, theme, &mut self.theme_applied);
         // eframe paints once per resize event and then waits for the next event.
         // On Windows the frame presented for the final size of a drag is
         // occasionally not the one the compositor shows, leaving the window at
@@ -881,6 +883,12 @@ impl eframe::App for App {
         if (tip_w - self.tooltip_w_applied).abs() > 1.0 {
             ctx.all_styles_mut(|s| s.spacing.tooltip_width = tip_w);
             self.tooltip_w_applied = tip_w;
+            style_changed = true;
+        }
+        if style_changed {
+            // This pass's root Ui was made with the previous style: restyle it so
+            // the switch frame isn't half old style, half new.
+            ui.set_style(ctx.global_style());
         }
         if self.always_on_top_applied != Some(self.always_on_top) {
             let level = if self.always_on_top {
@@ -1005,6 +1013,11 @@ impl eframe::App for App {
 /// Extra window height taken by the custom title bar, if any.
 fn chrome_extra() -> egui::Vec2 {
     egui::vec2(0.0, if chrome::CUSTOM_TITLE_BAR { chrome::BAR_H } else { 0.0 })
+}
+
+/// Sanitize the viewport's native scale factor before using it for icon sizing.
+fn window_icon_scale(native_ppp: Option<f32>) -> f32 {
+    native_ppp.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0)
 }
 
 /// How long after the last resize to paint once more (see `App::ui`).
@@ -1136,5 +1149,15 @@ mod tests {
         assert!(!should_focus_home_query(true, true, false, false));
         assert!(!should_focus_home_query(true, false, true, false));
         assert!(!should_focus_home_query(true, false, false, true));
+    }
+
+    #[test]
+    fn window_icon_scale_rejects_non_finite_or_non_positive() {
+        assert_eq!(window_icon_scale(Some(1.5)), 1.5);
+        assert_eq!(window_icon_scale(None), 1.0);
+        assert_eq!(window_icon_scale(Some(0.0)), 1.0);
+        assert_eq!(window_icon_scale(Some(-1.0)), 1.0);
+        assert_eq!(window_icon_scale(Some(f32::NAN)), 1.0);
+        assert_eq!(window_icon_scale(Some(f32::INFINITY)), 1.0);
     }
 }

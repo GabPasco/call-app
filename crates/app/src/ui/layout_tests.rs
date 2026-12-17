@@ -458,3 +458,11 @@ fn sheet_transitions_close_rename_commit_name_and_guard_incoming_enter() {
     out.textures_delta.clear();
     assert!(!enter_consumed, "Enter accepted incoming call before incoming_since was set");
 }
+
+#[test]
+fn leaving_call_resets_relay_timer() {
+    let mut rig = Rig::new(one_to_one());
+    rig.app.relay_since = Some(Instant::now() - std::time::Duration::from_secs(30));
+    rig.app.clear_in_call_state();
+    assert!(rig.app.relay_since.is_none());
+}

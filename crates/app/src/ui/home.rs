@@ -40,7 +40,11 @@ pub fn check_target(input: &str, state: &UiState) -> Target {
         Err(e) => Target::Invalid(e),
         Ok(t)
             if state.ticket.as_deref() == Some(t.as_str())
-                || state.my_id.as_deref() == Some(t.as_str()) =>
+                || state.my_id.as_deref() == Some(t.as_str())
+                || state
+                    .my_id
+                    .as_deref()
+                    .is_some_and(|me| call_net::target_id(&t).ok().as_deref() == Some(me)) =>
         {
             Target::Own
         }
@@ -801,6 +805,21 @@ mod tests {
         assert_eq!(check_target(&format!("  \"{}\" ", "a".repeat(52)), &s), Target::Own);
         let other = "b".repeat(52);
         assert_eq!(check_target(&other, &s), Target::Valid(other.clone()));
+    }
+
+    #[tokio::test]
+    async fn dial_box_rejects_own_ticket_even_when_current_ticket_differs() {
+        let node = call_net::Node::bind_local(Some([41u8; 32])).await.unwrap();
+        let my_id = node.id();
+        let old_ticket = node.ticket().await.unwrap();
+        node.shutdown().await;
+        let s = UiState {
+            phase: Phase::Idle,
+            my_id: Some(my_id),
+            ticket: Some("different-refreshed-ticket".into()),
+            ..Default::default()
+        };
+        assert_eq!(check_target(&old_ticket, &s), Target::Own);
     }
 
     #[test]
