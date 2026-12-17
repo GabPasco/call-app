@@ -10,8 +10,6 @@
     &nbsp;·&nbsp;
     <a href="#screenshots">Screenshots</a>
     &nbsp;·&nbsp;
-    <a href="#the-icon">The Icon</a>
-    &nbsp;·&nbsp;
     <a href="#using-it">Using it</a>
     &nbsp;·&nbsp;
     <a href="#building">Building</a>
@@ -114,25 +112,6 @@ The interface automatically follows your system theme (warm paper in light mode,
     </tr>
   </table>
 </details>
-
----
-
-## The icon
-
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icon-anatomy-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/icon-anatomy-light.svg">
-    <img src="docs/assets/icon-anatomy-light.svg" width="960" alt="Anatomy of the Voice Sun icon: dual themes, optical size switch at 32 px, and avatar color rays drawn in pure Rust">
-  </picture>
-</div>
-
-`call-app`'s icon — the **Voice Sun** — has no `.png`, `.svg`, or `.ico` source asset anywhere in the repository. It is drawn mathematically from scratch in [`crates/app/src/ui/icon.rs`](crates/app/src/ui/icon.rs) using signed distance fields (SDF) and the Rust standard library alone:
-
-- **One drawing, zero drift:** [`crates/app/build.rs`](crates/app/build.rs) compiles that exact same `icon.rs` file to generate the multi-size `.ico` embedded in `call-app.exe`, while the running app calls `icon::rgba(size, light)` live for the window, taskbar, and system tray at the exact DPI-scaled pixel dimensions Windows asks for — never downscaling a single blurry bitmap.
-- **A room of voices:** the coral dot at the center is surrounded by variable-length waveform rays pulled directly from the six friend avatar colors in [`crates/app/src/ui/widgets.rs`](crates/app/src/ui/widgets.rs) (`#3b6ee6`, `#7a58dc`, `#1a854f`, `#1b8395`, `#bd3f7a`, `#b85e1c`).
-- **Optical size switching (`SIMPLE_MAX = 32`):** above 32 px, the icon draws twelve slender rays with subtle length variation. At 32 px and below (taskbar and system tray sizes), twelve thin strokes would blur together — so `icon.rs` automatically switches to eight bolder rays with a wider air gap around the center dot, keeping every ray legible even at `16 × 16` px.
-- **Theme-aware:** the window, taskbar, and tray icons live-update to match the **app's** theme (warm paper `#f5f0e8` with a 1 px sand hairline in light mode, warm charcoal `#1c1916` in dark mode). Because a Windows `.exe` holds a single embedded icon regardless of theme, the executable itself uses the dark tile so it reads cleanly against both light and dark wallpapers.
 
 ---
 
@@ -249,7 +228,7 @@ Set `RUST_LOG=debug` for detailed logs.
 | [`crates/net`](crates/net) | `iroh` endpoint, tickets, concurrent incoming handshakes, per-peer QUIC connections (BBRv3, control stream, audio datagrams, one stream per video frame with stale-frame reset) |
 | [`crates/audio`](crates/audio) | Mic/speaker (`cpal`), resampling (`rubato`), RNNoise (`nnnoiseless`), Opus, multi-peer jitter buffer & mixer; shared-audio capture (WASAPI process loopback) and playback |
 | [`crates/video`](crates/video) | Screen capture (`Windows.Graphics.Capture`), GPU video pipeline (D3D11 VP + Media Foundation AV1/HEVC/H.264 + DXVA), software `openh264` fallback, adaptive bitrate controller, quality harness |
-| [`crates/app`](crates/app) | Desktop app (`eframe`/`egui` + `wgpu` NV12 shader), code-drawn Voice Sun icon, call state machine, config, call diagnostics, CLI, auto-updater, Windows Firewall helper |
+| [`crates/app`](crates/app) | Desktop app (`eframe`/`egui` + `wgpu` NV12 shader), code-drawn app icon, call state machine, config, call diagnostics, CLI, auto-updater, Windows Firewall helper |
 
 ---
 
