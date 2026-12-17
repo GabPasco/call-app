@@ -25,7 +25,7 @@ use anyhow::anyhow;
 use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
 
 use crate::call::{Command, ControllerHandle, Phase, Shared, UiState, lock};
-use crate::desktop::{self, tray};
+use crate::desktop::{self, taskbar, tray};
 use crate::update::Updater;
 
 /// How long a notice stays on screen; hovering keeps it open. Errors that land
@@ -78,7 +78,7 @@ pub fn run(
             .with_inner_size(kit::WINDOW_SIZE + chrome_extra())
             .with_min_inner_size(kit::WINDOW_MIN + chrome_extra())
             .with_active(!start_hidden)
-            .with_icon(icon::icon_data()),
+            .with_icon(initial_window_icon()),
         wgpu_options: desktop::gpu::wgpu_options(),
         ..Default::default()
     };
@@ -110,6 +110,21 @@ pub fn run(
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))
+}
+
+/// The icon eframe gives the window. None on Windows, where
+/// `App::sync_window_icon` sets it: eframe would scale one bitmap to both sizes
+/// and couldn't change the taskbar's afterwards.
+fn initial_window_icon() -> egui::IconData {
+    if cfg!(windows) {
+        return egui::IconData::default();
+    }
+    const SIZE: u32 = 128;
+    egui::IconData {
+        rgba: icon::rgba(SIZE, false),
+        width: SIZE,
+        height: SIZE,
+    }
 }
 
 /// Result of a background lookup, polled by the UI.
@@ -322,6 +337,10 @@ pub struct App {
     tray: Option<tray::Tray>,
     /// Creating the tray failed; don't retry every frame.
     tray_failed: bool,
+    /// The tray icon on screen is the light one.
+    tray_icon_light: bool,
+    /// Theme (light?) and scale the window's icon was made for.
+    window_icon_applied: Option<(bool, f32)>,
     /// The window is being hidden this pass: still draw it, so the last frame
     /// on screen (and in the hide animation) isn't blank.
     hiding: bool,
@@ -409,10 +428,12 @@ impl App {
             last_content_size: None,
             tray: None,
             tray_failed: false,
+            tray_icon_light: false,
+            window_icon_applied: None,
             hiding: false,
             cloaked: false,
         };
-        app.sync_tray();
+        app.sync_tray(ctx);
         // Hot-plug: the watcher thread rescans on device changes; repaint to show them.
         let repaint = ctx.clone();
         call_audio::on_audio_devices_changed(move || {
@@ -425,8 +446,8 @@ impl App {
     }
 
     /// Create or remove the tray icon to match `close_to_tray`, and keep its
-    /// tooltip and call entries current. Cheap when nothing changed.
-    fn sync_tray(&mut self) {
+    /// picture, tooltip and call entries current. Cheap when nothing changed.
+    fn sync_tray(&mut self, ctx: &egui::Context) {
         let want = self.shared.config().close_to_tray;
         if !want {
             if self.tray.take().is_some() && desktop::window::is_hidden() {
@@ -436,12 +457,15 @@ impl App {
             self.tray_failed = false;
             return;
         }
+        let light = self.light_icon(ctx);
         if self.tray.is_none() && !self.tray_failed {
             let ctl = self.ctl.clone();
-            match tray::Tray::new(icon::rgba(TRAY_ICON_SIZE), TRAY_ICON_SIZE, move |a| {
-                tray_action(&ctl, a)
-            }) {
-                Ok(t) => self.tray = Some(t),
+            let size = taskbar::small_icon_size();
+            match tray::Tray::new(icon::rgba(size, light), size, move |a| tray_action(&ctl, a)) {
+                Ok(t) => {
+                    self.tray = Some(t);
+                    self.tray_icon_light = light;
+                }
                 Err(e) => {
                     tracing::warn!("no tray icon, closing the window will quit: {e:#}");
                     self.tray_failed = true;
@@ -451,6 +475,14 @@ impl App {
         let Some(tray) = self.tray.as_mut() else {
             return;
         };
+        if self.tray_icon_light != light {
+            let size = taskbar::small_icon_size();
+            match tray.set_icon(icon::rgba(size, light), size) {
+                Ok(()) => self.tray_icon_light = light,
+                // E.g. Explorer restarting: the next pass tries again.
+                Err(e) => tracing::debug!("tray icon: {e:#}"),
+            }
+        }
         let status = {
             let s = self.shared.state();
             tray::Status {
@@ -463,6 +495,25 @@ impl App {
             }
         };
         tray.set_status(&status);
+    }
+
+    /// The icons follow the app's theme. Read from the setting rather than from
+    /// the style on screen, which isn't applied while hidden in the tray.
+    fn light_icon(&self, ctx: &egui::Context) -> bool {
+        kit::resolve_theme(ctx, self.shared.config().theme) == egui::Theme::Light
+    }
+
+    /// Keep the window's icon (taskbar, Alt+Tab) matching the app's theme and the
+    /// monitor's scale. Cheap when nothing changed.
+    fn sync_window_icon(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let scale = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or(1.0);
+        let want = (self.light_icon(ctx), scale);
+        if self.window_icon_applied != Some(want) {
+            taskbar::set_window_icon(frame, scale, |size| icon::rgba(size, want.0));
+            self.window_icon_applied = Some(want);
+        }
     }
 
     fn send(&self, cmd: Command) {
@@ -677,10 +728,6 @@ fn can_escape_outgoing(
     matches!(phase, Phase::Outgoing { .. }) && !settings_open && !rename_open && !popup_open
 }
 
-/// Size of the RGBA image handed to the tray; Windows scales it to the small
-/// icon size (16 px at 100 %, 32 px at 200 %).
-const TRAY_ICON_SIZE: u32 = 32;
-
 /// The window title, also used as the tray tooltip: what's going on, then the app.
 fn status_title(base: &str, state: &UiState) -> String {
     let call_title = state
@@ -748,7 +795,8 @@ impl eframe::App for App {
             desktop::window::hide_main_window();
             self.hiding = true;
         }
-        self.sync_tray();
+        self.sync_tray(ctx);
+        self.sync_window_icon(ctx, frame);
         if self.cloaked && !desktop::window::is_hidden() {
             desktop::window::set_cloaked(frame, false);
             self.cloaked = false;

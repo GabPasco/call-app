@@ -116,6 +116,18 @@ fn theme_preference(mode: ThemeMode) -> egui::ThemePreference {
     }
 }
 
+/// The theme `mode` stands for right now, whether or not [`sync_theme`] has
+/// applied it yet.
+pub fn resolve_theme(ctx: &egui::Context, mode: ThemeMode) -> Theme {
+    match mode {
+        ThemeMode::Light => Theme::Light,
+        ThemeMode::Dark => Theme::Dark,
+        ThemeMode::System => {
+            ctx.system_theme().unwrap_or_else(|| ctx.options(|o| o.fallback_theme))
+        }
+    }
+}
+
 /// Point egui at the light, dark or OS-matching style when `mode` differs from
 /// `applied`. Both styles are built once by [`apply`], so this only flips egui's
 /// preference; with `System`, egui switches styles itself when the OS theme
@@ -1769,6 +1781,7 @@ mod tests {
         ] {
             let (ctx, _) = themed_ctx(mode, os);
             assert_eq!(*palette(&ctx), want, "{mode:?} with OS {os:?}");
+            assert_eq!(resolve_theme(&ctx, mode), ctx.theme(), "{mode:?} with OS {os:?}");
             let v = &ctx.global_style().visuals;
             assert_eq!(v.panel_fill, want.bg, "{mode:?} with OS {os:?}");
             assert_eq!(v.window_fill, want.surface);
@@ -1791,6 +1804,20 @@ mod tests {
         assert!(!sync_theme(&ctx, ThemeMode::System, &mut applied), "unchanged preference is a no-op");
         run_pass(&ctx, egui::RawInput { system_theme: Some(Theme::Light), ..Default::default() }, |_| {});
         assert_eq!(*palette(&ctx), LIGHT);
+    }
+
+    #[test]
+    fn resolved_theme_does_not_wait_for_the_style() {
+        // Started hidden in the tray: no style applied yet, but the icon must match.
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        run_pass(&ctx, egui::RawInput { system_theme: Some(Theme::Dark), ..Default::default() }, |_| {});
+        assert_eq!(resolve_theme(&ctx, ThemeMode::Light), Theme::Light);
+        assert_eq!(resolve_theme(&ctx, ThemeMode::Dark), Theme::Dark);
+        assert_eq!(resolve_theme(&ctx, ThemeMode::System), Theme::Dark);
+        // Back to System from a forced theme, before the next `sync_theme`.
+        ctx.set_theme(egui::ThemePreference::Light);
+        assert_eq!(resolve_theme(&ctx, ThemeMode::System), Theme::Dark);
     }
 
     #[test]

@@ -108,6 +108,8 @@ Defined in `crates/app/src/call/mod.rs`, `controller.rs`, and `logic.rs`:
   - `single_instance.rs`: one GUI per profile. A named mutex (`Local\call-app.instance[.<profile>]`) marks the running instance; a second launch signals a named auto-reset event (`Local\call-app.activate[.<profile>]`) so the first shows its window, then exits before any heavy startup work.
   - `autostart.rs`: launch at sign-in via the `call-app` value in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"<exe>" --background`), synced with `launch_at_startup` at startup and when the setting changes. Task Manager's toggle (`...\Explorer\StartupApproved\Run`) is only read, never overwritten; Settings shows it as turned off there. Debug builds and `--profile` runs never register.
   - `tray.rs` / `window.rs`: system tray icon and menu, close-to-tray (`close_to_tray`), and thread-safe show/focus of the main window (`show_main_window`) even while it is hidden.
+  - `taskbar.rs`: the window (taskbar, Alt+Tab) and tray icons follow the app's theme setting (`kit::resolve_theme`; with System, the OS theme for apps), not the color of the taskbar. `App::logic` swaps both when it changes, also while the window is hidden in the tray. The window icons are set with `WM_SETICON` at the exact sizes of the monitor's scale, so on Windows eframe is given none.
+  - **App icon**: drawn in code by `crates/app/src/ui/icon.rs` at any pixel size (a simpler drawing up to 32 px), in a dark and a light version. `crates/app/build.rs` compiles the same file to embed the dark version in the `.exe`, which can hold only one.
 
 ## Designing for Multi-Platform
 

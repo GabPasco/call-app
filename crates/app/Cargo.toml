@@ -31,6 +31,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 semver = "1"
 sha2 = "0.11"
 
+# The icon and app name inside the `.exe` (build.rs).
+[build-dependencies]
+winresource = "0.1"
+png = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
