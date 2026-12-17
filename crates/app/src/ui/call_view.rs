@@ -1718,9 +1718,15 @@ fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo, max_h: f32) -> boo
                                     ui.end_row();
                                 }
                                 for (k, v) in rows {
-                                    ui.add_sized(
+                                    ui.allocate_ui_with_layout(
                                         vec2(96.0, 16.0),
-                                        egui::Label::new(RichText::new(k).size(12.0).color(pal.weak)).truncate(),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(RichText::new(k).size(12.0).color(pal.weak))
+                                                    .truncate(),
+                                            );
+                                        },
                                     );
                                     ui.add(
                                         egui::Label::new(RichText::new(v).size(12.0).monospace().color(pal.text)).truncate(),

@@ -598,18 +598,37 @@ fn sheets_shrink_to_content_on_tall_viewports() {
             rig.app.settings_tab = tab;
             let p = rig.paint(size, Sheet::Settings);
             let rect = p.sheet.expect("settings sheet rect");
-            let max_h = p.bounds.height() * 0.65;
+            // Natural content height per tab (About includes 9 keyboard shortcuts, ~830 px);
+            // every tab must hug its own content well below the viewport cap (`bounds - 32`).
+            let tab_cap = match tab {
+                SettingsTab::General => 700.0,
+                SettingsTab::Audio => 760.0,
+                SettingsTab::Sharing => 620.0,
+                SettingsTab::About => 920.0,
+            };
             assert!(
-                rect.height() > 140.0 && rect.height() < max_h,
-                "Settings::{tab:?} at {size:?} stretched to {:.1} px (bounds {:.1} px, cap {max_h:.1} px)",
+                rect.height() > 140.0 && rect.height() < tab_cap && rect.height() < p.bounds.height() - 200.0,
+                "Settings::{tab:?} at {size:?} unexpected height {:.1} px (bounds {:.1} px, cap {tab_cap:.1} px)",
                 rect.height(),
                 p.bounds.height()
             );
             if tab == SettingsTab::General {
+                let bottom_item = p.find("Keep running in the tray when closed");
                 assert!(
-                    rect.height() < 620.0,
-                    "Settings::General at {size:?} should stay compact (< 620 px), got {:.1} px",
-                    rect.height()
+                    bottom_item.bottom() <= rect.bottom() - 10.0,
+                    "Settings::General bottom item ({bottom_item:?}) clipped on tall viewport {size:?} (sheet {rect:?})"
+                );
+            } else if tab == SettingsTab::Sharing {
+                let bottom_item = p.find("Hide call-app from my screen share");
+                assert!(
+                    bottom_item.bottom() <= rect.bottom() - 10.0,
+                    "Settings::Sharing bottom item ({bottom_item:?}) clipped on tall viewport {size:?} (sheet {rect:?})"
+                );
+            } else if tab == SettingsTab::About {
+                let bottom_item = p.find("Cancel a call you're making, close a sheet, leave full screen");
+                assert!(
+                    bottom_item.bottom() <= rect.bottom() - 10.0,
+                    "Settings::About bottom item ({bottom_item:?}) clipped on tall viewport {size:?} (sheet {rect:?})"
                 );
             }
             assert!(p.cut_off_sideways().is_empty(), "Settings::{tab:?} at {size:?} cut off: {:#?}", p.cut_off_sideways());

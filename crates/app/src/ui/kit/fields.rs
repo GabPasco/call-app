@@ -118,8 +118,12 @@ fn clearable_field_ex(
     const SEARCH_ICON: f32 = 16.0;
     const CLEAR_D: f32 = 26.0;
     let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let style = if mono { TextStyle::Monospace } else { TextStyle::Body };
+    // Match TextEdit's single-line height (`Margin::symmetric(12, 9)` = 18 px vertical)
+    // so the leading icon, text box, clear button, and neighboring buttons share one center.
+    let row_h = (ui.text_style_height(&style) + 18.0).max(36.0);
     ui.allocate_ui_with_layout(
-        vec2(width, 0.0),
+        vec2(width, row_h),
         Layout::left_to_right(Align::Center),
         |ui| {
             let sp = ui.spacing().item_spacing.x;
@@ -419,8 +423,18 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let sf = search_field(ui, &LIGHT, &mut q, "Search", 200.0, "Search", false);
-                assert!(!sf.cleared && !sf.submitted);
+                let mut field_cy = 0.0;
+                let mut btn_cy = 0.0;
+                ui.horizontal(|ui| {
+                    let sf = search_field(ui, &LIGHT, &mut q, "Search", 200.0, "Search", false);
+                    assert!(!sf.cleared && !sf.submitted);
+                    field_cy = sf.response.rect.center().y;
+                    btn_cy = button(ui, &LIGHT, Tone::Accent, None, "Go", vec2(60.0, 36.0)).rect.center().y;
+                });
+                assert!(
+                    (field_cy - btn_cy).abs() <= 1.5,
+                    "search_field ({field_cy}) and neighboring 36 px button ({btn_cy}) must align vertically"
+                );
                 let vc1 = volume_control(ui, &LIGHT, &mut v1, "Call volume", "Mute", "Unmute", VolumeStyle::Editable);
                 assert!(!vc1.mute_clicked);
                 assert!(vc1.slider.rect.width() > 60.0);

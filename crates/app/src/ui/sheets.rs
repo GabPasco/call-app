@@ -557,6 +557,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.multiply_opacity(opacity);
                 kit::floating_card(pal, pal.radius.min(14))
+                    .fill(pal.surface)
                     .stroke(Stroke::new(1.0, kit::mix(pal.border, color, 0.25)))
                     .inner_margin(Margin { left: 10, right: 6, top: 9, bottom: 9 })
                     .show(ui, |ui| {

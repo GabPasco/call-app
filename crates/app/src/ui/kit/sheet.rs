@@ -129,9 +129,14 @@ impl<'a, 'b> SheetSections<'a, 'b> {
         let scroll_top_y = self.ui.cursor().top();
         let scroll_out = self.ui.scope(|ui| {
             ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+            // egui's ScrollArea starts at `available.min(max).max(min_scrolled)` and,
+            // with `auto_shrink([false, true])`, shrinks to `min(inner_size, content)`.
+            // Inside an unbounded Modal Area `available.y` can be smaller than the viewport,
+            // so matching `min_scrolled_height` to `body_max_h` lets the body grow smoothly
+            // up to its content height and only scroll once content exceeds `body_max_h`.
             let mut sa = egui::ScrollArea::vertical()
                 .max_height(body_max_h)
-                .min_scrolled_height(0.0)
+                .min_scrolled_height(body_max_h)
                 .auto_shrink([false, true]);
             if let Some(salt) = self.scroll_salt {
                 sa = sa.id_salt(salt);
@@ -362,6 +367,33 @@ mod tests {
             sheet_rect.height() > 200.0 && sheet_rect.height() < 350.0,
             "expected compact sheet shrinking around 150 px body, got height={} ({sheet_rect:?})",
             sheet_rect.height()
+        );
+
+        // Medium-tall body (450 px) on a tall viewport must grow to fit all 450 px
+        // without getting stuck at egui's small default Area height.
+        let mut med_rect = Rect::NOTHING;
+        for t in 5..10 {
+            let input = egui::RawInput {
+                time: Some(t as f64),
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = Sheet::new("tall_med_test", "Medium sheet")
+                    .max_width(420.0)
+                    .show_sections(ui.ctx(), &LIGHT, |s| {
+                        s.body(|ui| {
+                            ui.allocate_exact_size(vec2(ui.available_width(), 450.0), egui::Sense::hover());
+                        });
+                    });
+                med_rect = r.rect;
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            med_rect.height() >= 500.0 && med_rect.height() < 640.0,
+            "expected 450 px body to show unclipped without stretching to screen, got height={} ({med_rect:?})",
+            med_rect.height()
         );
     }
 
