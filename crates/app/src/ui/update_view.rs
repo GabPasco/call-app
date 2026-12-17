@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::App;
 use super::kit::{self, Palette, Tone};
-use super::widgets::{self, Icon};
+use super::widgets::Icon;
 use crate::config::UpdateChannel;
 use crate::update::{Status, current_version};
 
@@ -38,7 +38,7 @@ impl App {
                 "Includes pre-releases so you can test new changes before they go to stable."
             }
         };
-        super::settings::responsive_row(ui, pal, "Update channel", 112.0, 148.0, |ui| {
+        kit::responsive_row(ui, pal, "Update channel", 112.0, 148.0, |ui| {
             let labels: Vec<String> = UpdateChannel::ALL.iter().map(|c| c.label().to_string()).collect();
             let on = UpdateChannel::ALL.iter().position(|&c| c == channel);
             ui.add_enabled_ui(can_switch, |ui| {
@@ -77,10 +77,7 @@ impl App {
         match &status {
             Status::Idle => {}
             Status::Checking => {
-                ui.horizontal(|ui| {
-                    widgets::spinner(ui, 14.0, pal.accent_text);
-                    ui.label(kit::weak(pal, "Checking for updates…"));
-                });
+                kit::loading_row(ui, pal, "Checking for updates…");
             }
             Status::UpToDate => {
                 kit::status(ui, pal.go_text, Icon::Check, "You're on the latest version.");
@@ -94,10 +91,7 @@ impl App {
                 }
             }
             Status::Downloading { version, progress } => {
-                ui.horizontal(|ui| {
-                    widgets::spinner(ui, 14.0, pal.accent_text);
-                    ui.label(kit::weak(pal, format!("Downloading {version}… {:.0}%", progress * 100.0)));
-                });
+                kit::loading_row(ui, pal, &format!("Downloading {version}… {:.0}%", progress * 100.0));
                 kit::progress_bar(ui, pal, "update_dl", *progress);
             }
             Status::Installed(version) => {

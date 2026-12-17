@@ -6,8 +6,8 @@ use eframe::egui::{self, RichText, Ui, vec2};
 
 use super::home::NAME_MAX;
 use super::kit::{self, Palette, Tone};
-use super::widgets::{self, Icon};
-use super::{App, keys, shortcut_text};
+use super::widgets::Icon;
+use super::{ActiveSheet, App, keys, shortcut_text};
 use crate::call::logic::short_id;
 use crate::call::{CallInfo, Command, UiState};
 use crate::config::{
@@ -45,50 +45,43 @@ impl App {
     /// Open the settings sheet on `tab`.
     pub(super) fn open_settings(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
-        if !self.settings_open {
+        if !self.active_sheet.is_settings() {
             self.toggle_settings();
         }
     }
 
     pub(super) fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
-        if self.settings_open {
-            self.picker_open = false;
-            self.invite_open = false;
-            self.rename_contact = None;
-        }
+        self.active_sheet = if self.active_sheet.is_settings() {
+            ActiveSheet::None
+        } else {
+            ActiveSheet::Settings
+        };
     }
 
     pub(super) fn settings_sheet(&mut self, ctx: &egui::Context, state: &UiState) {
         let pal = kit::palette(ctx);
-        let width = kit::sheet_width(ctx, 460.0);
-        let max_h = (kit::sheet_bounds(ctx).height() - 150.0).max(160.0);
         let call = state.call.clone().filter(|_| state.phase.is_in_call());
-        let mut close = false;
-        let resp = kit::sheet(ctx, pal, "settings", width, |ui| {
-            close |= kit::sheet_header(ui, pal, "Settings", Some("Saved automatically"));
-            let labels: Vec<String> = SettingsTab::ALL.iter().map(|t| t.label().to_string()).collect();
-            let current = SettingsTab::ALL.iter().position(|&t| t == self.settings_tab).unwrap_or(0);
-            if let Some(i) = kit::tabs(ui, pal, "Settings section", &labels, current) {
-                let next = SettingsTab::ALL[i];
-                if next != self.settings_tab {
-                    if self.settings_tab == SettingsTab::General {
-                        self.commit_name();
+        let resp = kit::Sheet::new("settings", "Settings")
+            .subtitle("Saved automatically")
+            .max_width(460.0)
+            .scroll_salt(self.settings_tab.label())
+            .body_spacing(6.0)
+            .show_sections(ctx, pal, |s| {
+                s.top(|ui| {
+                    let labels: Vec<String> = SettingsTab::ALL.iter().map(|t| t.label().to_string()).collect();
+                    let current = SettingsTab::ALL.iter().position(|&t| t == self.settings_tab).unwrap_or(0);
+                    if let Some(i) = kit::tabs(ui, pal, "Settings section", &labels, current) {
+                        let next = SettingsTab::ALL[i];
+                        if next != self.settings_tab {
+                            if self.settings_tab == SettingsTab::General {
+                                self.commit_name();
+                            }
+                            self.settings_tab = next;
+                            self.settings_tab_switched_at = Some(ctx.input(|i| i.time));
+                        }
                     }
-                    self.settings_tab = next;
-                    self.settings_tab_switched_at = Some(ctx.input(|i| i.time));
-                }
-            }
-            ui.add_space(8.0);
-            // A thin bar that stays visible, so a tab that scrolls says so.
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
-            // Same height on every tab, so the sheet doesn't jump when switching.
-            egui::ScrollArea::vertical()
-                .id_salt(self.settings_tab.label())
-                .max_height(max_h)
-                .min_scrolled_height(max_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+                });
+                s.body(|ui| {
                     // Only fade tab content when switching tabs inside an already-open sheet;
                     // driven by egui's frame clock (`input.time`) for frame accuracy and testability.
                     if let Some(at) = self.settings_tab_switched_at {
@@ -105,45 +98,43 @@ impl App {
                             }
                         }
                     }
-                    // Inner breathing room so focus rings on left-aligned controls never clip.
-                    egui::Frame::new().inner_margin(egui::Margin::symmetric(5, 4)).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        match self.settings_tab {
-                            SettingsTab::General => {
-                                self.you_section(ui, pal, state);
-                                gap(ui, pal);
-                                kit::section(ui, pal, "Appearance");
-                                self.appearance_settings(ui, pal);
-                                gap(ui, pal);
-                                kit::section(ui, pal, "Calls & window");
-                                self.window_settings(ui, pal);
-                                gap(ui, pal);
-                                kit::section(ui, pal, "Startup");
-                                self.startup_settings(ui, pal);
-                            }
-                            SettingsTab::Audio => {
-                                self.audio_settings(ui, pal, call.as_ref());
-                                gap(ui, pal);
-                                kit::section(ui, pal, "Sounds");
-                                self.sound_settings(ui, pal);
-                            }
-                            SettingsTab::Sharing => self.share_settings(ui, pal, call.as_ref()),
-                            SettingsTab::About => {
-                                kit::section(ui, pal, "Updates");
-                                self.update_settings(ui, pal);
-                                gap(ui, pal);
-                                kit::section(ui, pal, "Diagnostics");
-                                self.diagnostics_settings(ui, pal);
-                                gap(ui, pal);
-                                kit::section(ui, pal, "Keyboard shortcuts");
-                                shortcuts_list(ui, pal);
-                            }
+                    match self.settings_tab {
+                        SettingsTab::General => {
+                            self.you_section(ui, pal, state);
+                            gap(ui, pal);
+                            kit::section(ui, pal, "Appearance");
+                            self.appearance_settings(ui, pal);
+                            gap(ui, pal);
+                            kit::section(ui, pal, "Calls & window");
+                            self.window_settings(ui, pal);
+                            gap(ui, pal);
+                            kit::section(ui, pal, "Startup");
+                            self.startup_settings(ui, pal);
                         }
-                    });
+                        SettingsTab::Audio => {
+                            self.audio_settings(ui, pal, call.as_ref());
+                            gap(ui, pal);
+                            kit::section(ui, pal, "Sounds");
+                            self.sound_settings(ui, pal);
+                        }
+                        SettingsTab::Sharing => self.share_settings(ui, pal, call.as_ref()),
+                        SettingsTab::About => {
+                            kit::section(ui, pal, "Updates");
+                            self.update_settings(ui, pal);
+                            gap(ui, pal);
+                            kit::section(ui, pal, "Diagnostics");
+                            self.diagnostics_settings(ui, pal);
+                            gap(ui, pal);
+                            kit::section(ui, pal, "Keyboard shortcuts");
+                            shortcuts_list(ui, pal);
+                        }
+                    }
                 });
-        });
-        if resp.should_close() || close {
-            self.settings_open = false;
+            });
+        if resp.should_close() {
+            if self.active_sheet.is_settings() {
+                self.active_sheet = ActiveSheet::None;
+            }
             self.settings_tab_switched_at = None;
         }
     }
@@ -152,15 +143,16 @@ impl App {
     /// name when the sheet opens, and saves an edit however the sheet closes
     /// (Esc and Ctrl+, close it before the field sees it lose focus).
     pub(super) fn sync_settings_name(&mut self) {
-        if self.settings_open && !self.settings_shown {
+        let open = self.active_sheet.is_settings();
+        if open && !self.settings_shown {
             self.name_edit = self.shared.config().display_name.clone();
             self.editing_name = false;
             self.settings_tab_switched_at = None;
-        } else if !self.settings_open && self.settings_shown {
+        } else if !open && self.settings_shown {
             self.commit_name();
             self.settings_tab_switched_at = None;
         }
-        self.settings_shown = self.settings_open;
+        self.settings_shown = open;
     }
 
     /// Name and the id contacts call us by.
@@ -179,17 +171,12 @@ impl App {
                 }
             }
         });
-        responsive_row(ui, pal, "Your ID", LABEL_W, 192.0, |ui| {
+        kit::responsive_row(ui, pal, "Your ID", LABEL_W, 192.0, |ui| {
             ui.horizontal(|ui| match &state.my_id {
                 Some(id) => {
                     ui.label(RichText::new(short_id(id)).monospace().color(pal.text)).on_hover_text(id);
                     let copied = self.flash.active(ui.ctx(), "id");
-                    let (tone, icon, label) = if copied {
-                        (Tone::Go, Icon::Check, "Copied")
-                    } else {
-                        (Tone::Plain, Icon::Copy, "Copy")
-                    };
-                    if kit::button(ui, pal, tone, Some(icon), label, vec2(copy_button_w(ui, "Copy"), 30.0))
+                    if kit::copy_button(ui, pal, copied, "Copy", vec2(0.0, 30.0))
                         .on_hover_text("Saved contacts can call you with your ID, without an invite code.")
                         .clicked()
                     {
@@ -258,10 +245,7 @@ impl App {
             self.send(Command::ApplyAudioSettings);
         }
         if self.devices_gen == 0 {
-            ui.horizontal(|ui| {
-                widgets::spinner(ui, 14.0, pal.accent_text);
-                ui.label(kit::weak(pal, "Looking for devices…"));
-            });
+            kit::loading_row(ui, pal, "Looking for devices…");
         } else if kit::button(ui, pal, Tone::Plain, Some(Icon::Refresh), "Refresh devices", vec2(0.0, 30.0))
             .on_hover_text("Devices you plug in show up on their own; this checks again now.")
             .clicked()
@@ -279,34 +263,37 @@ impl App {
         gap(ui, pal);
         kit::section(ui, pal, "Volume");
         kit::row(ui, pal, "Call volume", LABEL_W, |ui| {
-            let muted = volume <= 0.001;
-            let (icon, tip) = if muted {
-                (Icon::VolumeOff, "Restore call volume")
-            } else {
-                (Icon::Volume, "Mute call volume")
-            };
-            if kit::round(ui, pal, icon, if muted { Tone::Stop } else { Tone::Ghost }, 28.0, tip, 0.0).clicked() {
-                volume = if muted { self.saved_voice_volume.max(0.1) } else { 0.0 };
+            let vc = kit::volume_control(
+                ui,
+                pal,
+                &mut volume,
+                "Call volume",
+                "Mute call volume",
+                "Restore call volume",
+                kit::VolumeStyle::Editable,
+            );
+            if vc.mute_clicked {
+                volume = if volume <= 0.001 { self.saved_voice_volume.max(0.1) } else { 0.0 };
                 self.shared.edit_config(|c| c.output_volume = volume);
                 self.send(Command::ApplyAudioSettings);
             }
-            let resp = volume_slider(ui, "Call volume", &mut volume);
-            self.apply_volume(&resp, |c| c.output_volume = volume);
+            self.apply_volume(&vc.slider, |c| c.output_volume = volume);
         });
         kit::row(ui, pal, "Shared sound", LABEL_W, |ui| {
-            let muted = share_volume <= 0.001;
-            let (icon, tip) = if muted {
-                (Icon::VolumeOff, "Restore the sound friends share")
-            } else {
-                (Icon::Volume, "Mute the sound friends share")
-            };
-            if kit::round(ui, pal, icon, if muted { Tone::Stop } else { Tone::Ghost }, 28.0, tip, 0.0).clicked() {
+            let vc = kit::volume_control(
+                ui,
+                pal,
+                &mut share_volume,
+                "Shared sound volume",
+                "Mute the sound friends share",
+                "Restore the sound friends share",
+                kit::VolumeStyle::Editable,
+            );
+            let slider = vc.slider.on_hover_text("Volume of the sound a friend shares along with their screen.");
+            if vc.mute_clicked {
                 self.toggle_share_sound_mute();
-                share_volume = self.shared.config().share_volume;
             }
-            let resp = volume_slider(ui, "Shared sound volume", &mut share_volume)
-                .on_hover_text("Volume of the sound a friend shares along with their screen.");
-            self.apply_volume(&resp, |c| c.share_volume = share_volume);
+            self.apply_volume(&slider, |c| c.share_volume = share_volume);
         });
 
         // Per-person playback volume (0–200 %) while in a call.
@@ -322,16 +309,21 @@ impl App {
                 ui.push_id(&p.id, |ui| {
                     kit::row(ui, pal, &p.name, LABEL_W, |ui| {
                         let mut vol = p.volume;
-                        let muted = vol <= 0.001;
-                        let (icon, tip) = if muted {
-                            (Icon::VolumeOff, format!("Unmute {}", p.name))
-                        } else {
-                            (Icon::Volume, format!("Mute {} for you", p.name))
-                        };
-                        if kit::round(ui, pal, icon, if muted { Tone::Stop } else { Tone::Ghost }, 28.0, &tip, 0.0).clicked() {
+                        let mute_tip = format!("Mute {} for you", p.name);
+                        let unmute_tip = format!("Unmute {}", p.name);
+                        let vc = kit::volume_control(
+                            ui,
+                            pal,
+                            &mut vol,
+                            &format!("{} volume", p.name),
+                            &mute_tip,
+                            &unmute_tip,
+                            kit::VolumeStyle::Editable,
+                        );
+                        if vc.mute_clicked {
                             self.toggle_peer_mute(p);
                         }
-                        if volume_slider(ui, &format!("{} volume", p.name), &mut vol).changed() {
+                        if vc.slider.changed() {
                             self.send(Command::SetPeerVolume { peer_id: p.id.clone(), volume: vol });
                         }
                     });
@@ -385,14 +377,14 @@ impl App {
         let peer_decoders = common_decoders.as_deref();
         // The same pills as the share picker; stack label above when narrow so 4K never clips.
         kit::section(ui, pal, "Quality");
-        responsive_row(ui, pal, "Max resolution", LABEL_W, 212.0, |ui| {
+        kit::responsive_row(ui, pal, "Max resolution", LABEL_W, 212.0, |ui| {
             let labels: Vec<String> = ShareResolution::ALL.iter().map(|r| r.label().to_string()).collect();
             let on = ShareResolution::ALL.iter().position(|&r| r == res);
             if let Some(i) = kit::segmented(ui, pal, "Max resolution", &labels, on) {
                 res = ShareResolution::ALL[i];
             }
         });
-        responsive_row(ui, pal, "Frame rate", LABEL_W, 176.0, |ui| {
+        kit::responsive_row(ui, pal, "Frame rate", LABEL_W, 176.0, |ui| {
             let labels: Vec<String> = SHARE_FPS_CHOICES.iter().map(|f| format!("{f} fps")).collect();
             let on = SHARE_FPS_CHOICES.iter().position(|&f| f == fps);
             if let Some(i) = kit::segmented(ui, pal, "Frame rate", &labels, on) {
@@ -400,14 +392,14 @@ impl App {
             }
         });
         kit::row(ui, pal, "Max bitrate", LABEL_W, |ui| {
-            combo(ui, "share_bitrate", "Max bitrate", &share_bitrate_label(max_bitrate), |ui| {
+            kit::combo(ui, "share_bitrate", "Max bitrate", &share_bitrate_label(max_bitrate), None, |ui| {
                 bitrate_choices(ui, &mut max_bitrate);
             })
             .on_hover_text(share_bitrate_hint());
         });
         kit::row(ui, pal, "Video codec", LABEL_W, |ui| {
             let shown = codec_choice_label(codec, &encodable, peer_decoders);
-            combo(ui, "share_codec", "Video codec", &shown, |ui| {
+            kit::combo(ui, "share_codec", "Video codec", &shown, None, |ui| {
                 for c in ShareCodec::ALL {
                     ui.selectable_value(&mut codec, c, codec_choice_label(c, &encodable, peer_decoders));
                 }
@@ -477,7 +469,7 @@ impl App {
     /// Light, dark, or the OS's choice.
     fn appearance_settings(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
-        responsive_row(ui, pal, "Theme", LABEL_W, 176.0, |ui| {
+        kit::responsive_row(ui, pal, "Theme", LABEL_W, 176.0, |ui| {
             let theme = self.shared.config().theme;
             let labels: Vec<String> = ThemeMode::ALL.iter().map(|t| t.label().to_string()).collect();
             let on = ThemeMode::ALL.iter().position(|&t| t == theme);
@@ -611,28 +603,18 @@ impl App {
         }
         let log_dir = self.shared.log_config.dir.display().to_string();
         let settings_file = self.shared.store.path().display().to_string();
+        let mut copy_path = |ui: &mut Ui, key: &'static str, label: &str, path: &str| {
+            let copied = self.flash.active(ui.ctx(), key);
+            if kit::copy_button(ui, pal, copied, label, vec2(0.0, 30.0)).on_hover_text(path).clicked() {
+                ui.ctx().copy_text(path.to_string());
+                self.flash.set(key);
+            }
+        };
         ui.horizontal_wrapped(|ui| {
-            copy_path_button(ui, pal, &mut self.flash, "log_dir", "Copy log folder path", &log_dir);
-            copy_path_button(ui, pal, &mut self.flash, "settings_file", "Copy settings file path", &settings_file);
+            copy_path(ui, "log_dir", "Copy log folder path", &log_dir);
+            copy_path(ui, "settings_file", "Copy settings file path", &settings_file);
         });
     }
-}
-
-/// A button that copies `path` (shown on hover), flashing "Copied".
-fn copy_path_button(ui: &mut Ui, pal: &Palette, flash: &mut super::Flash, key: &'static str, label: &str, path: &str) {
-    let copied = flash.active(ui.ctx(), key);
-    let w = copy_button_w(ui, label);
-    let (tone, icon, label) = if copied { (Tone::Go, Icon::Check, "Copied") } else { (Tone::Plain, Icon::Copy, label) };
-    if kit::button(ui, pal, tone, Some(icon), label, vec2(w, 30.0)).on_hover_text(path).clicked() {
-        ui.ctx().copy_text(path.to_string());
-        flash.set(key);
-    }
-}
-
-/// Width that fits a 30 px copy button with `label` or "Copied", so it
-/// doesn't jump while the confirmation flashes.
-fn copy_button_w(ui: &Ui, label: &str) -> f32 {
-    kit::button_width(ui, true, label, 30.0).max(kit::button_width(ui, true, "Copied", 30.0))
 }
 
 pub(super) const SHARE_AUDIO_HINT: &str = "Also send what you share plays: a window's app, or for a whole screen every sound except this call. Needs Windows 11.";
@@ -640,46 +622,6 @@ const HIDE_SELF_HINT: &str = "While you share a whole screen and they share thei
 
 fn gap(ui: &mut Ui, pal: &Palette) {
     kit::divider(ui, pal);
-}
-
-/// True when `avail_w` is too narrow for `label_w` + gap + `min_control_w` side by side.
-pub(super) fn should_stack_row(avail_w: f32, label_w: f32, min_control_w: f32) -> bool {
-    avail_w - label_w - 8.0 < min_control_w
-}
-
-/// Like `kit::row`, but stacks the label cleanly above the control when the window
-/// is narrow (e.g. `WINDOW_MIN = 380 px`) so wide segmented pills never clip.
-pub(super) fn responsive_row<R>(
-    ui: &mut Ui,
-    pal: &Palette,
-    label: &str,
-    label_w: f32,
-    min_control_w: f32,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    if should_stack_row(ui.available_width(), label_w, min_control_w) {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(kit::weak(pal, label));
-            add(ui)
-        })
-        .inner
-    } else {
-        kit::row(ui, pal, label, label_w, add)
-    }
-}
-
-/// A dropdown filling the rest of a row, named for screen readers.
-fn combo(ui: &mut Ui, id: &str, name: &str, shown: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let resp = egui::ComboBox::from_id_salt(ui.scope_id().with(id))
-        .width(ui.available_width())
-        .selected_text(shown)
-        .show_ui(ui, add)
-        .response;
-    let label = format!("{name}: {shown}");
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &label));
-    resp
 }
 
 /// The bitrate presets, plus a custom value from the config file if there is one.
@@ -742,25 +684,6 @@ pub(super) fn codec_choice_label(
         return format!("{} (peer unsupported)", choice.label());
     }
     choice.label().to_string()
-}
-
-/// A 0–200 % gain slider with an accessible label.
-pub(super) fn volume_slider(ui: &mut Ui, label: &str, value: &mut f32) -> egui::Response {
-    // Fill the row, leaving room for the "200%" value box (a wider row would
-    // stretch the sheet).
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let text_w = ui.painter().layout_no_wrap("200%".to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
-    let sp = ui.spacing();
-    let value_w = (text_w + 2.0 * sp.button_padding.x).max(sp.interact_size.x) + sp.item_spacing.x;
-    ui.spacing_mut().slider_width = (ui.available_width() - value_w - 2.0).max(60.0);
-    let resp = ui.add(
-        egui::Slider::new(value, 0.0..=2.0)
-            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-            .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
-    );
-    let pct = (*value * 100.0).round() as f64;
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), pct, label));
-    resp
 }
 
 /// A device dropdown with "System default" first. Returns true if the choice changed.
@@ -867,10 +790,10 @@ mod tests {
         // At WINDOW_MIN (380 px), sheet_width = 380 - 40 - 36 = 304 px.
         let min_sheet_w = (kit::WINDOW_MIN.x - 40.0 - 36.0).clamp(260.0, 460.0);
         // Max resolution needs ~212 px and Your ID needs ~192 px, so both stack at 304 px.
-        assert!(should_stack_row(min_sheet_w, LABEL_W, 212.0));
-        assert!(should_stack_row(min_sheet_w, LABEL_W, 192.0));
+        assert!(kit::should_stack_row(min_sheet_w, LABEL_W, 212.0));
+        assert!(kit::should_stack_row(min_sheet_w, LABEL_W, 192.0));
         // At full 460 px sheet width, both fit comfortably side by side.
-        assert!(!should_stack_row(460.0, LABEL_W, 212.0));
-        assert!(!should_stack_row(460.0, LABEL_W, 192.0));
+        assert!(!kit::should_stack_row(460.0, LABEL_W, 212.0));
+        assert!(!kit::should_stack_row(460.0, LABEL_W, 192.0));
     }
 }

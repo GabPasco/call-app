@@ -237,6 +237,32 @@ impl Flash {
     }
 }
 
+/// The single modal sheet currently open over the app, if any.
+/// Keeping every sheet in one enum enforces mutual exclusion automatically.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum ActiveSheet {
+    #[default]
+    None,
+    Settings,
+    SharePicker,
+    Invite,
+    Rename { id: String, draft: String },
+}
+
+impl ActiveSheet {
+    pub(super) fn is_open(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn is_settings(&self) -> bool {
+        matches!(self, Self::Settings)
+    }
+
+    pub(super) fn is_share_picker(&self) -> bool {
+        matches!(self, Self::SharePicker)
+    }
+}
+
 pub struct App {
     ctl: ControllerHandle,
     shared: Shared,
@@ -259,14 +285,12 @@ pub struct App {
     /// A call was ringing or running last frame (to refocus the dial box after).
     was_busy: bool,
     confirm_remove: Option<String>,
-    /// Contact being renamed in the rename sheet: `(id, draft)`.
-    rename_contact: Option<(String, String)>,
+    /// The modal sheet currently open (Settings, SharePicker, Invite, or Rename).
+    active_sheet: ActiveSheet,
     rename_focus: bool,
     contact_filter: String,
     // Settings
-    /// The settings sheet is open (any phase).
-    settings_open: bool,
-    /// `settings_open` as of the last frame (see `sync_settings_name`).
+    /// `active_sheet.is_settings()` as of the last frame (see `sync_settings_name`).
     settings_shown: bool,
     /// The settings tab last shown (kept while the app runs).
     settings_tab: settings::SettingsTab,
@@ -279,15 +303,12 @@ pub struct App {
     // Calls
     incoming_since: Option<Instant>,
     sources: Loader<Vec<call_video::CaptureSource>>,
-    picker_open: bool,
     /// The source highlighted in the picker, shared on "Share".
     picker_selected: Option<call_video::CaptureSource>,
     /// Draft quality/audio settings while the source picker is open.
     picker_draft: PickerDraft,
     /// Filter query inside the source picker modal.
     source_filter: String,
-    /// In-call "Add people" sheet.
-    invite_open: bool,
     invite_focus: bool,
     invite_input: String,
     invite_error: Option<String>,
@@ -384,10 +405,9 @@ impl App {
             focus_query: false,
             was_busy: false,
             confirm_remove: None,
-            rename_contact: None,
+            active_sheet: ActiveSheet::None,
             rename_focus: false,
             contact_filter: String::new(),
-            settings_open: false,
             settings_shown: false,
             settings_tab: settings::SettingsTab::default(),
             settings_tab_switched_at: None,
@@ -395,11 +415,9 @@ impl App {
             devices_gen: 0,
             incoming_since: None,
             sources: Loader::default(),
-            picker_open: false,
             picker_selected: None,
             picker_draft,
             source_filter: String::new(),
-            invite_open: false,
             invite_focus: false,
             invite_input: String::new(),
             invite_error: None,
@@ -516,8 +534,9 @@ impl App {
 
     /// Clear per-call UI state once no call is active.
     pub(super) fn clear_in_call_state(&mut self) {
-        self.picker_open = false;
-        self.invite_open = false;
+        if matches!(self.active_sheet, ActiveSheet::SharePicker | ActiveSheet::Invite) {
+            self.active_sheet = ActiveSheet::None;
+        }
         self.invite_input.clear();
         self.invite_error = None;
         self.saved_peer_volumes.clear();
@@ -579,10 +598,7 @@ impl App {
         ctx: &egui::Context,
         preselect: Option<call_video::CaptureSource>,
     ) {
-        self.settings_open = false;
-        self.invite_open = false;
-        self.rename_contact = None;
-        self.picker_open = true;
+        self.active_sheet = ActiveSheet::SharePicker;
         self.picker_selected = preselect;
         self.picker_draft = PickerDraft::from_config(&self.shared.config());
         self.source_filter.clear();
@@ -591,12 +607,14 @@ impl App {
     }
 
     pub fn open_invite_modal(&mut self) {
-        self.settings_open = false;
-        self.picker_open = false;
-        self.rename_contact = None;
-        self.invite_open = true;
+        self.active_sheet = ActiveSheet::Invite;
         self.invite_focus = true;
         self.invite_error = None;
+    }
+
+    pub(super) fn open_rename_contact(&mut self, id: String, name: String) {
+        self.active_sheet = ActiveSheet::Rename { id, draft: name };
+        self.rename_focus = true;
     }
 
     /// The pin button next to Settings: keep the window above other windows.
@@ -650,7 +668,9 @@ impl App {
             if pressed(&keys::SHARE) {
                 if call.sharing.is_some() {
                     self.send(Command::StopShare);
-                } else if state.phase == Phase::InCall && !call.share_starting && !self.picker_open
+                } else if state.phase == Phase::InCall
+                    && !call.share_starting
+                    && !self.active_sheet.is_share_picker()
                 {
                     self.open_source_picker(ctx, None);
                 }
@@ -671,10 +691,7 @@ impl App {
         // Esc leaves full screen (unless a dialog or popup wants Esc to close itself).
         if can_escape_fullscreen(
             fullscreen,
-            self.picker_open,
-            self.invite_open,
-            self.settings_open,
-            self.rename_contact.is_some(),
+            self.active_sheet.is_open(),
             egui::Popup::is_any_open(ctx),
         ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -686,8 +703,7 @@ impl App {
 
         if can_escape_outgoing(
             &state.phase,
-            self.settings_open,
-            self.rename_contact.is_some(),
+            self.active_sheet.is_open(),
             egui::Popup::is_any_open(ctx),
         ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -726,25 +742,13 @@ fn esc_is_free(ctx: &egui::Context) -> bool {
 }
 
 /// True when pressing `Esc` should exit full screen rather than closing an overlay.
-fn can_escape_fullscreen(
-    fullscreen: bool,
-    picker_open: bool,
-    invite_open: bool,
-    settings_open: bool,
-    rename_open: bool,
-    popup_open: bool,
-) -> bool {
-    fullscreen && !picker_open && !invite_open && !settings_open && !rename_open && !popup_open
+fn can_escape_fullscreen(fullscreen: bool, sheet_open: bool, popup_open: bool) -> bool {
+    fullscreen && !sheet_open && !popup_open
 }
 
 /// True when pressing `Esc` should cancel an outgoing call rather than closing a sheet/popup.
-fn can_escape_outgoing(
-    phase: &Phase,
-    settings_open: bool,
-    rename_open: bool,
-    popup_open: bool,
-) -> bool {
-    matches!(phase, Phase::Outgoing { .. }) && !settings_open && !rename_open && !popup_open
+fn can_escape_outgoing(phase: &Phase, sheet_open: bool, popup_open: bool) -> bool {
+    matches!(phase, Phase::Outgoing { .. }) && !sheet_open && !popup_open
 }
 
 /// The window title, also used as the tray tooltip: what's going on, then the app.
@@ -841,8 +845,7 @@ impl eframe::App for App {
         }
         // A call coming in takes the whole window: close sheets that would cover it.
         if incoming {
-            self.settings_open = false;
-            self.rename_contact = None;
+            self.active_sheet = ActiveSheet::None;
         }
         self.window_status(ctx, incoming, title);
     }
@@ -981,20 +984,21 @@ impl eframe::App for App {
             }
         }
 
-        if in_call && let Some(info) = &state.call {
-            if self.picker_open {
-                self.share_picker(&ctx, info);
-            }
-            if self.invite_open {
-                self.invite_sheet(&ctx, &state, info);
-            }
-        }
-        if self.rename_contact.is_some() {
-            self.rename_sheet(&ctx);
-        }
         self.sync_settings_name();
-        if self.settings_open {
-            self.settings_sheet(&ctx, &state);
+        match self.active_sheet {
+            ActiveSheet::None => {}
+            ActiveSheet::SharePicker => {
+                if in_call && let Some(info) = &state.call {
+                    self.share_picker(&ctx, info);
+                }
+            }
+            ActiveSheet::Invite => {
+                if in_call && let Some(info) = &state.call {
+                    self.invite_sheet(&ctx, &state, info);
+                }
+            }
+            ActiveSheet::Rename { .. } => self.rename_sheet(&ctx),
+            ActiveSheet::Settings => self.settings_sheet(&ctx, &state),
         }
         let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
         self.toast(&ctx, &state, lift, esc_free);
@@ -1112,16 +1116,16 @@ mod tests {
             ringing: true,
             since: Instant::now(),
         };
-        assert!(can_escape_fullscreen(true, false, false, false, false, false));
-        // Open right-click menu in fullscreen absorbs Esc instead of exiting fullscreen.
-        assert!(!can_escape_fullscreen(true, false, false, false, false, true));
-        assert!(!can_escape_fullscreen(true, false, false, true, false, false));
+        assert!(can_escape_fullscreen(true, false, false));
+        // Open right-click menu or sheet in fullscreen absorbs Esc instead of exiting fullscreen.
+        assert!(!can_escape_fullscreen(true, false, true));
+        assert!(!can_escape_fullscreen(true, true, false));
 
-        assert!(can_escape_outgoing(&outgoing, false, false, false));
-        // Open settings sheet or dropdown inside settings must not cancel the outgoing call.
-        assert!(!can_escape_outgoing(&outgoing, true, false, false));
-        assert!(!can_escape_outgoing(&outgoing, false, false, true));
-        assert!(!can_escape_outgoing(&outgoing, true, false, true));
+        assert!(can_escape_outgoing(&outgoing, false, false));
+        // Open sheet or dropdown inside settings must not cancel the outgoing call.
+        assert!(!can_escape_outgoing(&outgoing, true, false));
+        assert!(!can_escape_outgoing(&outgoing, false, true));
+        assert!(!can_escape_outgoing(&outgoing, true, true));
     }
 
     #[test]

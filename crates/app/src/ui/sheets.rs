@@ -15,7 +15,7 @@ use super::home::NAME_MAX;
 use super::kit::{self, Palette, Tone};
 use super::settings::{SHARE_AUDIO_HINT, bitrate_choices, codec_choice_label};
 use super::widgets::{self, Icon};
-use super::{App, ERROR_TTL, NOTICE_TTL};
+use super::{ActiveSheet, App, ERROR_TTL, NOTICE_TTL};
 use crate::call::logic::normalize_target;
 use crate::call::{CallInfo, Command, NoticeKind, Phase, UiState};
 use crate::config::{SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_hint, share_bitrate_label};
@@ -28,12 +28,7 @@ impl App {
     pub(super) fn share_picker(&mut self, ctx: &egui::Context, info: &CallInfo) {
         let pal = kit::palette(ctx);
         let switching = info.sharing.is_some();
-        let screen = kit::sheet_bounds(ctx);
-        let width = kit::sheet_width(ctx, 460.0);
-        // Keep the body scrollable on short windows (WINDOW_MIN = 380x480) so the
-        // bottom action row (Refresh / Cancel / Share) is always visible.
-        let body_max_h = (screen.height() - 160.0).clamp(160.0, 520.0);
-        let list_h = (screen.height() - 418.0).clamp(80.0, 260.0);
+        let list_h = (kit::sheet_bounds(ctx).height() - 418.0).clamp(80.0, 260.0);
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         // Sample focus before widgets run: a single-line field gives up focus on
         // Enter, so checking afterwards would mistake Enter-in-filter for "nothing focused".
@@ -49,21 +44,14 @@ impl App {
         let mut close = false;
         let mut filter_submitted = false;
         let title = if switching { "Switch what you share" } else { "Share your screen" };
-        let resp = kit::sheet(ctx, pal, "share_picker", width, |ui| {
-            close |= kit::sheet_header(ui, pal, title, None);
-            egui::ScrollArea::vertical()
-                .id_salt("share_picker_body")
-                .max_height(body_max_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    // Inner margin so left-aligned segmented focus rings never clip against the scroll edge.
-                    egui::Frame::new().inner_margin(Margin::symmetric(5, 4)).show(ui, |ui| {
+        let resp = kit::Sheet::new("share_picker", title)
+            .max_width(460.0)
+            .show_sections(ctx, pal, |s| {
+                let width = s.width();
+                s.body(|ui| {
                     match &list {
                         None => {
-                            ui.horizontal(|ui| {
-                                widgets::spinner(ui, 16.0, pal.accent_text);
-                                ui.label(kit::weak(pal, "Finding screens and windows…"));
-                            });
+                            kit::loading_row(ui, pal, "Finding screens and windows…");
                         }
                         Some(Err(e)) => {
                             kit::status(ui, pal.stop_text, Icon::Warning, "Couldn't list your screens and windows. Try Refresh.")
@@ -76,44 +64,30 @@ impl App {
                             let mut filter_id = None;
                             let mut filter_changed = false;
                             if sources.len() >= PICKER_FILTER_MIN || !self.source_filter.is_empty() {
-                                ui.horizontal(|ui| {
-                                    widgets::icon(ui, Icon::Search, 16.0, pal.weak);
-                                    let has_query = !self.source_filter.is_empty();
-                                    // 28 px button + 8 px item spacing keeps the field width steady.
-                                    let w = ui.available_width() - if has_query { 36.0 } else { 0.0 };
-                                    let f = kit::field(ui, pal, &mut self.source_filter, "Filter screens and windows", w, false, "Filter");
-                                    filter_id = Some(f.id);
-                                    filter_changed = f.changed();
-                                    if f.has_focus() {
-                                        ui.memory_mut(|m| {
-                                            m.set_focus_lock_filter(
-                                                f.id,
-                                                egui::EventFilter {
-                                                    horizontal_arrows: true,
-                                                    vertical_arrows: true,
-                                                    ..Default::default()
-                                                },
-                                            );
-                                        });
-                                    }
-                                    if f.lost_focus() && enter {
-                                        filter_submitted = true;
-                                    }
-                                    // First Esc clears the filter (egui has already dropped
-                                    // focus by now); the next one closes the sheet.
-                                    if (f.has_focus() || f.lost_focus())
-                                        && has_query
-                                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                                    {
-                                        self.source_filter.clear();
-                                        filter_changed = true;
-                                    }
-                                    if has_query && kit::round(ui, pal, Icon::Close, Tone::Ghost, 28.0, "Clear filter (Esc)", 0.0).clicked() {
-                                        self.source_filter.clear();
-                                        filter_changed = true;
-                                        f.request_focus();
-                                    }
-                                });
+                                let sf = kit::search_field(
+                                    ui,
+                                    pal,
+                                    &mut self.source_filter,
+                                    "Filter screens and windows",
+                                    ui.available_width(),
+                                    "Filter",
+                                    false,
+                                );
+                                filter_id = Some(sf.response.id);
+                                filter_changed = sf.changed();
+                                filter_submitted = sf.submitted;
+                                if sf.response.has_focus() {
+                                    ui.memory_mut(|m| {
+                                        m.set_focus_lock_filter(
+                                            sf.response.id,
+                                            egui::EventFilter {
+                                                horizontal_arrows: true,
+                                                vertical_arrows: true,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    });
+                                }
                                 ui.add_space(4.0);
                             }
                             let filter = self.source_filter.clone();
@@ -214,51 +188,51 @@ impl App {
                     self.picker_quality(ui, pal, info);
                     ui.add_space(4.0);
                     kit::switch(ui, pal, &mut self.picker_draft.audio, "Share sound").on_hover_text(SHARE_AUDIO_HINT);
+                });
+                s.footer(|ui| {
+                    ui.horizontal(|ui| {
+                        if !self.sources.loading {
+                            let refresh_clicked = if share_picker_compact(width) {
+                                kit::round(ui, pal, Icon::Refresh, Tone::Ghost, 36.0, "Refresh list", 0.0).clicked()
+                            } else {
+                                kit::button(ui, pal, Tone::Ghost, Some(Icon::Refresh), "Refresh list", vec2(0.0, 36.0)).clicked()
+                            };
+                            if refresh_clicked {
+                                self.picker_selected = info.sharing_source.clone();
+                                self.sources.value = None;
+                                self.refresh_sources(ctx);
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let pick = match &self.sources.value {
+                                Some(Ok(list)) => {
+                                    visible_picker_selection(self.picker_selected.as_ref(), list, &self.source_filter).cloned()
+                                }
+                                _ => None,
+                            };
+                            let label = if switching { "Switch" } else { "Share" };
+                            let ok = ui
+                                .add_enabled_ui(pick.is_some(), |ui| {
+                                    kit::button(ui, pal, Tone::Accent, Some(Icon::ShareScreen), label, vec2(108.0, 36.0))
+                                })
+                                .inner
+                                .on_hover_text("Enter")
+                                .on_disabled_hover_text("Pick a screen or window first");
+                            // Enter submits the visible selection when nothing else was focused
+                            // or right after pressing Enter in the filter box.
+                            if ok.clicked() || ((filter_submitted || (enter && nothing_focused_before)) && pick.is_some()) {
+                                chosen = pick;
+                            }
+                            if kit::button(ui, pal, Tone::Ghost, None, "Cancel", vec2(0.0, 36.0))
+                                .on_hover_text("Esc")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
                     });
                 });
-            kit::divider(ui, pal);
-            ui.horizontal(|ui| {
-                if !self.sources.loading {
-                    let refresh_clicked = if share_picker_compact(width) {
-                        kit::round(ui, pal, Icon::Refresh, Tone::Ghost, 36.0, "Refresh list", 0.0).clicked()
-                    } else {
-                        kit::button(ui, pal, Tone::Ghost, Some(Icon::Refresh), "Refresh list", vec2(0.0, 36.0)).clicked()
-                    };
-                    if refresh_clicked {
-                        self.picker_selected = info.sharing_source.clone();
-                        self.sources.value = None;
-                        self.refresh_sources(ctx);
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let pick = match &self.sources.value {
-                        Some(Ok(list)) => {
-                            visible_picker_selection(self.picker_selected.as_ref(), list, &self.source_filter).cloned()
-                        }
-                        _ => None,
-                    };
-                    let label = if switching { "Switch" } else { "Share" };
-                    let ok = ui
-                        .add_enabled_ui(pick.is_some(), |ui| {
-                            kit::button(ui, pal, Tone::Accent, Some(Icon::ShareScreen), label, vec2(108.0, 36.0))
-                        })
-                        .inner
-                        .on_hover_text("Enter")
-                        .on_disabled_hover_text("Pick a screen or window first");
-                    // Enter submits the visible selection when nothing else was focused
-                    // or right after pressing Enter in the filter box.
-                    if ok.clicked() || ((filter_submitted || (enter && nothing_focused_before)) && pick.is_some()) {
-                        chosen = pick;
-                    }
-                    if kit::button(ui, pal, Tone::Ghost, None, "Cancel", vec2(0.0, 36.0))
-                        .on_hover_text("Esc")
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
             });
-        });
         if resp.should_close() {
             close = true;
         }
@@ -271,8 +245,8 @@ impl App {
             self.send(Command::StartShare(src));
             close = true;
         }
-        if close {
-            self.picker_open = false;
+        if close && self.active_sheet.is_share_picker() {
+            self.active_sheet = ActiveSheet::None;
         }
     }
 
@@ -307,36 +281,16 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.label(kit::weak(pal, "Bitrate")).on_hover_text(share_bitrate_hint());
             let bitrate_shown = share_bitrate_label(draft.max_bitrate_kbps);
-            let br_resp = egui::ComboBox::from_id_salt("picker_bitrate")
-                .width(86.0)
-                .selected_text(&bitrate_shown)
-                .show_ui(ui, |ui| bitrate_choices(ui, &mut draft.max_bitrate_kbps))
-                .response;
-            br_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::ComboBox,
-                    ui.is_enabled(),
-                    format!("Max bitrate: {bitrate_shown}"),
-                )
+            kit::combo(ui, "picker_bitrate", "Max bitrate", &bitrate_shown, Some(86.0), |ui| {
+                bitrate_choices(ui, &mut draft.max_bitrate_kbps);
             });
             ui.label(kit::weak(pal, "Codec"));
             let codec_shown = draft.codec.label();
-            let cd_resp = egui::ComboBox::from_id_salt("picker_codec")
-                .width(94.0)
-                .selected_text(codec_shown)
-                .show_ui(ui, |ui| {
-                    for c in ShareCodec::ALL {
-                        let label = codec_choice_label(c, &encodable, Some(&common));
-                        ui.selectable_value(&mut draft.codec, c, label);
-                    }
-                })
-                .response;
-            cd_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::ComboBox,
-                    ui.is_enabled(),
-                    format!("Video codec: {codec_shown}"),
-                )
+            kit::combo(ui, "picker_codec", "Video codec", codec_shown, Some(94.0), |ui| {
+                for c in ShareCodec::ALL {
+                    let label = codec_choice_label(c, &encodable, Some(&common));
+                    ui.selectable_value(&mut draft.codec, c, label);
+                }
             });
         });
     }
@@ -344,180 +298,173 @@ impl App {
     /// Invite someone into the call by code, ID or from the contacts.
     pub(super) fn invite_sheet(&mut self, ctx: &egui::Context, state: &UiState, info: &CallInfo) {
         let pal = kit::palette(ctx);
-        let screen = kit::sheet_bounds(ctx);
-        let width = kit::sheet_width(ctx, 420.0);
-        let mut close = false;
         let count = format!("{} / {MAX_ROOM_SIZE}", info.size());
         let contacts = self.shared.config().contacts.clone();
-        let resp = kit::sheet(ctx, pal, "invite", width, |ui| {
-            close |= kit::sheet_header(ui, pal, "Add people", Some(&count));
-            if info.is_full() {
-                ui.label(RichText::new("This call is full.").color(pal.warn));
-            }
-            ui.add_enabled_ui(!info.is_full(), |ui| {
-                let mut submit = false;
-                ui.horizontal(|ui| {
-                    let has_input = !self.invite_input.is_empty();
-                    let clear_w = if has_input { 34.0 } else { 0.0 };
-                    let w = (ui.available_width() - 92.0 - clear_w).max(110.0);
-                    let te = kit::field(ui, pal, &mut self.invite_input, "Paste a code or ID", w, true, "Invite code");
-                    if std::mem::take(&mut self.invite_focus) {
-                        te.request_focus();
+        let resp = kit::Sheet::new("invite", "Add people")
+            .subtitle(&count)
+            .max_width(420.0)
+            .show_sections(ctx, pal, |s| {
+                s.body(|ui| {
+                    if info.is_full() {
+                        ui.label(RichText::new("This call is full.").color(pal.warn));
                     }
-                    if te.changed() {
-                        self.invite_error = None;
-                    }
-                    if (te.has_focus() || te.lost_focus())
-                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                    {
-                        if has_input {
-                            self.invite_input.clear();
-                            self.invite_error = None;
-                        } else {
-                            close = true;
+                    ui.add_enabled_ui(!info.is_full(), |ui| {
+                        let mut submit = false;
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 92.0).max(110.0);
+                            let cf = kit::clearable_field(
+                                ui,
+                                pal,
+                                &mut self.invite_input,
+                                "Paste a code or ID",
+                                w,
+                                true,
+                                "Invite code",
+                                false,
+                            );
+                            if std::mem::take(&mut self.invite_focus) {
+                                cf.response.request_focus();
+                            }
+                            if cf.changed() {
+                                self.invite_error = None;
+                            }
+                            submit |= cf.submitted;
+                            let can_invite = !self.invite_input.trim().is_empty();
+                            let ok = ui
+                                .add_enabled_ui(can_invite, |ui| {
+                                    kit::button(ui, pal, Tone::Accent, None, "Invite", vec2(84.0, 36.0))
+                                })
+                                .inner;
+                            submit |= ok.clicked();
+                        });
+                        if submit {
+                            match check_invite_target(&self.invite_input, state, info) {
+                                Ok(t) => {
+                                    let label = self.label_for(&t);
+                                    self.invite_input.clear();
+                                    self.invite_error = None;
+                                    self.send(Command::InvitePeer { target: t, label });
+                                }
+                                Err(e) => self.invite_error = Some(e.into()),
+                            }
                         }
-                    }
-                    submit |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if has_input
-                        && kit::round(ui, pal, Icon::Close, Tone::Ghost, 26.0, "Clear (Esc)", 0.0).clicked()
-                    {
-                        self.invite_input.clear();
-                        self.invite_error = None;
-                        te.request_focus();
-                    }
-                    let can_invite = !self.invite_input.trim().is_empty();
-                    let ok = ui
-                        .add_enabled_ui(can_invite, |ui| {
-                            kit::button(ui, pal, Tone::Accent, None, "Invite", vec2(84.0, 36.0))
-                        })
-                        .inner;
-                    submit |= ok.clicked();
-                });
-                if submit {
-                    match check_invite_target(&self.invite_input, state, info) {
-                        Ok(t) => {
-                            let label = self.label_for(&t);
-                            self.invite_input.clear();
-                            self.invite_error = None;
-                            self.send(Command::InvitePeer { target: t, label });
+                        if let Some(e) = &self.invite_error {
+                            ui.label(RichText::new(e).size(12.5).color(pal.stop_text));
                         }
-                        Err(e) => self.invite_error = Some(e.into()),
-                    }
-                }
-                if let Some(e) = &self.invite_error {
-                    ui.label(RichText::new(e).size(12.5).color(pal.stop_text));
-                }
-                let available: Vec<_> = contacts.iter().filter(|c| info.peer(&c.id).is_none()).collect();
-                if !available.is_empty() {
-                    ui.add_space(6.0);
-                    kit::section(ui, pal, "Contacts");
-                    egui::ScrollArea::vertical().max_height((screen.height() - 300.0).clamp(80.0, 240.0)).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for c in available {
-                            ui.push_id(&c.id, |ui| {
-                                let row_id = ui.scope_id().with("row");
-                                // Reserve a background slot painted after measuring the row rect (zero 1-frame lag).
-                                let bg_idx = ui.painter().add(egui::Shape::Noop);
-                                let frame = egui::Frame::new()
-                                    .inner_margin(Margin::symmetric(6, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                            kit::paint_avatar(ui.painter(), r.center(), 30.0, &c.name, &c.id, 0.0, pal.go_text);
-                                            // Place Invite button first (right-to-left) so long names truncate
-                                            // instead of pushing the button past the right edge of the sheet.
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if kit::button(ui, pal, Tone::Plain, Some(Icon::UserPlus), "Invite", vec2(0.0, 28.0))
-                                                    .on_hover_text(format!("Ring {} into this call", c.name))
-                                                    .clicked()
-                                                {
-                                                    self.send(Command::InvitePeer { target: c.id.clone(), label: c.name.clone() });
-                                                }
-                                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                                    ui.add(egui::Label::new(RichText::new(&c.name).color(pal.text)).truncate());
+                        let available: Vec<_> = contacts.iter().filter(|c| info.peer(&c.id).is_none()).collect();
+                        if !available.is_empty() {
+                            ui.add_space(6.0);
+                            kit::section(ui, pal, "Contacts");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for c in available {
+                                    ui.push_id(&c.id, |ui| {
+                                        let row_id = ui.scope_id().with("row");
+                                        // Reserve a background slot painted after measuring the row rect (zero 1-frame lag).
+                                        let bg_idx = ui.painter().add(egui::Shape::Noop);
+                                        let frame = egui::Frame::new()
+                                            .inner_margin(Margin::symmetric(6, 4))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                                    kit::paint_avatar(ui.painter(), r.center(), 30.0, &c.name, &c.id, 0.0, pal.go_text);
+                                                    // Place Invite button first (right-to-left) so long names truncate
+                                                    // instead of pushing the button past the right edge of the sheet.
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if kit::button(ui, pal, Tone::Plain, Some(Icon::UserPlus), "Invite", vec2(0.0, 28.0))
+                                                            .on_hover_text(format!("Ring {} into this call", c.name))
+                                                            .clicked()
+                                                        {
+                                                            self.send(Command::InvitePeer { target: c.id.clone(), label: c.name.clone() });
+                                                        }
+                                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                            ui.add(egui::Label::new(RichText::new(&c.name).color(pal.text)).truncate());
+                                                        });
+                                                    });
                                                 });
                                             });
-                                        });
+                                        let hovered = ui.is_enabled() && ui.rect_contains_pointer(frame.response.rect);
+                                        let hov = kit::hover_t(ui, row_id, hovered);
+                                        if hov > 0.01 {
+                                            ui.painter().set(
+                                                bg_idx,
+                                                egui::Shape::rect_filled(
+                                                    frame.response.rect,
+                                                    CornerRadius::same(10),
+                                                    pal.raised.gamma_multiply(0.65 * hov),
+                                                ),
+                                            );
+                                        }
                                     });
-                                let hovered = ui.is_enabled() && ui.rect_contains_pointer(frame.response.rect);
-                                let hov = kit::hover_t(ui, row_id, hovered);
-                                if hov > 0.01 {
-                                    ui.painter().set(
-                                        bg_idx,
-                                        egui::Shape::rect_filled(
-                                            frame.response.rect,
-                                            CornerRadius::same(10),
-                                            pal.raised.gamma_multiply(0.65 * hov),
-                                        ),
-                                    );
                                 }
                             });
                         }
                     });
-                }
+                });
+                s.footer(|ui| {
+                    kit::section(ui, pal, "Or send them your code");
+                    let copied = self.flash.active(ctx, "ticket");
+                    let w = ui.available_width();
+                    if ui
+                        .add_enabled_ui(state.ticket.is_some(), |ui| {
+                            kit::copy_button(ui, pal, copied, "Copy my invite code", vec2(w, 34.0))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.copy_code(ctx, state);
+                    }
+                });
             });
-            kit::divider(ui, pal);
-            kit::section(ui, pal, "Or send them your code");
-            let copied = self.flash.active(ctx, "ticket");
-            let (tone, icon, label) = if copied {
-                (Tone::Go, Icon::Check, "Copied")
-            } else {
-                (Tone::Plain, Icon::Copy, "Copy my invite code")
-            };
-            let w = ui.available_width();
-            if ui
-                .add_enabled_ui(state.ticket.is_some(), |ui| kit::button(ui, pal, tone, Some(icon), label, vec2(w, 34.0)))
-                .inner
-                .clicked()
-            {
-                self.copy_code(ctx, state);
-            }
-        });
-        if resp.should_close() || close {
-            self.invite_open = false;
+        if resp.should_close() && matches!(self.active_sheet, ActiveSheet::Invite) {
+            self.active_sheet = ActiveSheet::None;
         }
     }
 
     /// Rename a saved contact. Enter saves, Esc cancels.
     pub(super) fn rename_sheet(&mut self, ctx: &egui::Context) {
         let pal = kit::palette(ctx);
-        let Some((id, mut name)) = self.rename_contact.clone() else {
-            return;
+        let (id, mut name) = match &self.active_sheet {
+            ActiveSheet::Rename { id, draft } => (id.clone(), draft.clone()),
+            _ => return,
         };
-        let width = kit::sheet_width(ctx, 360.0);
         let mut close = false;
         let mut save = false;
-        let resp = kit::sheet(ctx, pal, "rename_contact", width, |ui| {
-            close |= kit::sheet_header(ui, pal, "Rename contact", None);
-            ui.horizontal(|ui| {
-                let (av, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                let preview = if name.trim().is_empty() { "?" } else { name.as_str() };
-                kit::paint_avatar(ui.painter(), av.center(), 34.0, preview, &id, 0.0, pal.go_text);
-                let w = ui.available_width();
-                let te = kit::field_limited(ui, pal, &mut name, "Name", w, false, "Contact name", Some(NAME_MAX));
-                if std::mem::take(&mut self.rename_focus) {
-                    te.request_focus();
-                }
-                if te.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                    close = true;
-                }
-                save |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let resp = kit::Sheet::new("rename_contact", "Rename contact")
+            .max_width(360.0)
+            .show_sections(ctx, pal, |s| {
+                s.body(|ui| {
+                    ui.horizontal(|ui| {
+                        let (av, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                        let preview = if name.trim().is_empty() { "?" } else { name.as_str() };
+                        kit::paint_avatar(ui.painter(), av.center(), 34.0, preview, &id, 0.0, pal.go_text);
+                        let w = ui.available_width();
+                        let te = kit::field_limited(ui, pal, &mut name, "Name", w, false, "Contact name", Some(NAME_MAX));
+                        if std::mem::take(&mut self.rename_focus) {
+                            te.request_focus();
+                        }
+                        if te.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                            close = true;
+                        }
+                        save |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    });
+                    ui.add_space(2.0);
+                    ui.label(kit::weak(pal, format!("ID: {}", crate::call::logic::short_id(&id)))).on_hover_text(&id);
+                });
+                s.footer(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ok = ui
+                            .add_enabled_ui(!name.trim().is_empty(), |ui| {
+                                kit::button(ui, pal, Tone::Accent, None, "Save", vec2(88.0, 34.0))
+                            })
+                            .inner;
+                        save |= ok.clicked();
+                        if kit::button(ui, pal, Tone::Ghost, None, "Cancel", vec2(0.0, 34.0)).clicked() {
+                            close = true;
+                        }
+                    });
+                });
             });
-            ui.add_space(2.0);
-            ui.label(kit::weak(pal, format!("ID: {}", crate::call::logic::short_id(&id)))).on_hover_text(&id);
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ok = ui
-                    .add_enabled_ui(!name.trim().is_empty(), |ui| {
-                        kit::button(ui, pal, Tone::Accent, None, "Save", vec2(88.0, 34.0))
-                    })
-                    .inner;
-                save |= ok.clicked();
-                if kit::button(ui, pal, Tone::Ghost, None, "Cancel", vec2(0.0, 34.0)).clicked() {
-                    close = true;
-                }
-            });
-        });
         if resp.should_close() {
             close = true;
         }
@@ -534,7 +481,13 @@ impl App {
             });
             close = true;
         }
-        self.rename_contact = if close { None } else { Some((id, name)) };
+        if close {
+            if matches!(self.active_sheet, ActiveSheet::Rename { .. }) {
+                self.active_sheet = ActiveSheet::None;
+            }
+        } else if let ActiveSheet::Rename { draft, .. } = &mut self.active_sheet {
+            *draft = name;
+        }
     }
 
     /// The latest notice as a small card near the bottom. Hover or focus keeps it open.
@@ -603,12 +556,9 @@ impl App {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.multiply_opacity(opacity);
-                egui::Frame::new()
-                    .fill(pal.surface)
+                kit::floating_card(pal, pal.radius.min(14))
                     .stroke(Stroke::new(1.0, kit::mix(pal.border, color, 0.25)))
-                    .corner_radius(CornerRadius::same(pal.radius.min(14)))
                     .inner_margin(Margin { left: 10, right: 6, top: 9, bottom: 9 })
-                    .shadow(ui.visuals().popup_shadow)
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
                         // Lay the text out first: a centered row can only center
@@ -698,8 +648,7 @@ impl App {
             && self.dismissed_notice != Some(n.at)
             && ctx.memory(|m| m.focused().is_none())
             && !egui::Popup::is_any_open(ctx)
-            && !self.settings_open
-            && self.rename_contact.is_none()
+            && !self.active_sheet.is_open()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.dismissed_notice = Some(n.at);
@@ -1025,23 +974,20 @@ mod tests {
             }
             let mut field_id = egui::Id::NULL;
             let mut out = ctx.run_ui(raw, |ui| {
-                ui.horizontal(|ui| {
-                    let f = kit::field(ui, &kit::LIGHT, query, "Filter screens and windows", 200.0, false, "Filter");
-                    field_id = f.id;
-                    if f.has_focus() {
-                        ui.memory_mut(|m| {
-                            m.set_focus_lock_filter(
-                                f.id,
-                                egui::EventFilter {
-                                    horizontal_arrows: true,
-                                    vertical_arrows: true,
-                                    ..Default::default()
-                                },
-                            );
-                        });
-                    }
-                    let _ = kit::round(ui, &kit::LIGHT, Icon::Close, Tone::Ghost, 28.0, "Clear filter", 0.0);
-                });
+                let sf = kit::search_field(ui, &kit::LIGHT, query, "Filter screens and windows", 200.0, "Filter", false);
+                field_id = sf.response.id;
+                if sf.response.has_focus() {
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            sf.response.id,
+                            egui::EventFilter {
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                }
             });
             out.textures_delta.clear();
             (field_id, ctx.memory(|m| m.focused()))
@@ -1056,6 +1002,70 @@ mod tests {
         for (i, k) in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowDown].into_iter().enumerate() {
             let (_, focused_after) = run_step(&mut query, Some(k), 1.2 + i as f64 * 0.1);
             assert_eq!(focused_after, Some(field_id), "{k:?} stole focus from picker filter");
+        }
+    }
+
+    #[test]
+    fn sheet_clearable_fields_clear_on_first_esc_and_close_on_second() {
+        for use_search in [true, false] {
+            let ctx = egui::Context::default();
+            kit::apply(&ctx);
+            ctx.all_styles_mut(|s| s.animation_time = 0.0);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 600.0));
+            let mut text = String::from("abc");
+
+            let step = |text: &mut String, esc: bool, time: f64| -> (egui::Id, bool) {
+                let mut raw = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                if esc {
+                    raw.events.push(egui::Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let mut id = egui::Id::NULL;
+                let mut closed = false;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let r = kit::Sheet::new(if use_search { "esc_search" } else { "esc_invite" }, "Sheet")
+                        .show_sections(ui.ctx(), &kit::LIGHT, |s| {
+                            s.body(|ui| {
+                                let cf = if use_search {
+                                    kit::search_field(ui, &kit::LIGHT, text, "Filter", 200.0, "Filter", false)
+                                } else {
+                                    kit::clearable_field(ui, &kit::LIGHT, text, "Code", 200.0, true, "Code", false)
+                                };
+                                id = cf.response.id;
+                            });
+                        });
+                    closed = r.should_close();
+                });
+                out.textures_delta.clear();
+                (id, closed)
+            };
+
+            let (field_id, closed) = step(&mut text, false, 1.0);
+            assert!(!closed);
+            ctx.memory_mut(|m| m.request_focus(field_id));
+            let (_, closed) = step(&mut text, false, 1.1);
+            assert!(!closed);
+
+            // First Esc clears text and keeps the sheet open.
+            let (_, closed) = step(&mut text, true, 1.2);
+            assert!(text.is_empty(), "first Esc should clear text (use_search={use_search})");
+            assert!(!closed, "first Esc should not close sheet (use_search={use_search})");
+
+            // Second Esc with empty focused field passes through and closes the sheet.
+            ctx.memory_mut(|m| m.request_focus(field_id));
+            let (_, closed) = step(&mut text, false, 1.25);
+            assert!(!closed);
+            let (_, closed) = step(&mut text, true, 1.3);
+            assert!(closed, "second Esc should close sheet (use_search={use_search})");
         }
     }
 

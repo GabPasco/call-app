@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Pos2, Rect, Shape, Vec2, vec2};
 
-use super::{App, chrome, chrome_extra, kit};
+use super::{ActiveSheet, App, chrome, chrome_extra, kit};
 use crate::call::{CallInfo, ControllerHandle, Notice, NoticeKind, PeerInfo, PeerStatus, Phase, Shared};
 use crate::call_log::CallLogConfig;
 use crate::config::{Config, ConfigStore};
@@ -19,6 +19,7 @@ enum Sheet {
     Share,
     Invite,
     Settings,
+    Rename,
 }
 
 struct Rig {
@@ -31,6 +32,10 @@ struct Rig {
 /// What one settled pass painted.
 struct Painted {
     screen: Rect,
+    /// Area available to modal sheets (excluding any custom title bar).
+    bounds: Rect,
+    /// Outer rect of the active modal sheet, if one was drawn.
+    sheet: Option<Rect>,
     /// Every line of text: `(text, where it was painted, its clip rect)`.
     texts: Vec<(String, Rect, Rect)>,
     /// The notice card, if one is up.
@@ -110,10 +115,19 @@ impl Rig {
     fn paint(&mut self, content: Vec2, sheet: Sheet) -> Painted {
         let screen = Rect::from_min_size(Pos2::ZERO, content + chrome_extra());
         let (mut texts, mut badges) = (Vec::new(), Vec::new());
-        self.app.picker_open = sheet == Sheet::Share;
-        self.app.invite_open = sheet == Sheet::Invite;
-        // A few passes, so areas and scroll views know their size.
-        for _ in 0..4 {
+        let mut bounds = screen;
+        self.app.active_sheet = match sheet {
+            Sheet::None => ActiveSheet::None,
+            Sheet::Share => ActiveSheet::SharePicker,
+            Sheet::Invite => ActiveSheet::Invite,
+            Sheet::Settings => ActiveSheet::Settings,
+            Sheet::Rename => ActiveSheet::Rename {
+                id: "peer-a".into(),
+                draft: "Alice".into(),
+            },
+        };
+        // A few passes, so areas, cached footer heights and scroll views settle.
+        for _ in 0..5 {
             self.time += 1.0;
             let input = egui::RawInput {
                 time: Some(self.time),
@@ -127,6 +141,7 @@ impl Rig {
                 if chrome::CUSTOM_TITLE_BAR {
                     chrome::title_bar(ui, kit::palette(&ctx), &super::status_title("call-app", &state));
                 }
+                bounds = kit::sheet_bounds(&ctx);
                 app.in_call(ui, &state, false);
                 let info = state.call.as_ref().unwrap();
                 match sheet {
@@ -134,6 +149,7 @@ impl Rig {
                     Sheet::Share => app.share_picker(&ctx, info),
                     Sheet::Invite => app.invite_sheet(&ctx, &state, info),
                     Sheet::Settings => app.settings_sheet(&ctx, &state),
+                    Sheet::Rename => app.rename_sheet(&ctx),
                 }
                 app.toast(&ctx, &state, -92.0, true);
             });
@@ -149,8 +165,16 @@ impl Rig {
                 collect_texts(&s.shape, s.clip_rect, &mut texts);
             }
         }
+        let sheet_id = match sheet {
+            Sheet::None => None,
+            Sheet::Share => Some("share_picker"),
+            Sheet::Invite => Some("invite"),
+            Sheet::Settings => Some("settings"),
+            Sheet::Rename => Some("rename_contact"),
+        };
+        let sheet = sheet_id.and_then(|id| self.ctx.memory(|m| m.area_rect(egui::Id::unique(id))));
         let toast = self.ctx.memory(|m| m.area_rect(egui::Id::unique("toast")));
-        Painted { screen, texts, toast, badges }
+        Painted { screen, bounds, sheet, texts, toast, badges }
     }
 }
 
@@ -390,16 +414,18 @@ fn sheet_transitions_close_rename_commit_name_and_guard_incoming_enter() {
     use super::settings::SettingsTab;
 
     let mut rig = Rig::new(one_to_one());
-    // Opening Share or Invite closes an open Rename sheet so modals never stack.
-    rig.app.rename_contact = Some(("peer-a".into(), "Alice".into()));
+    // Opening Share, Invite or Settings closes an open Rename sheet so modals never stack.
+    rig.app.open_rename_contact("peer-a".into(), "Alice".into());
     rig.app.open_source_picker(&rig.ctx, None);
-    assert!(rig.app.rename_contact.is_none() && rig.app.picker_open);
-    rig.app.rename_contact = Some(("peer-a".into(), "Alice".into()));
+    assert_eq!(rig.app.active_sheet, ActiveSheet::SharePicker);
+    rig.app.open_rename_contact("peer-a".into(), "Alice".into());
     rig.app.open_invite_modal();
-    assert!(rig.app.rename_contact.is_none() && rig.app.invite_open);
+    assert_eq!(rig.app.active_sheet, ActiveSheet::Invite);
+    rig.app.toggle_settings();
+    assert_eq!(rig.app.active_sheet, ActiveSheet::Settings);
 
     // Switching Settings tabs away from General commits an in-progress name edit.
-    rig.app.settings_open = true;
+    rig.app.active_sheet = ActiveSheet::Settings;
     rig.app.settings_tab = SettingsTab::General;
     rig.app.name_edit = "UpdatedName".into();
     let p = rig.paint(vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y), Sheet::Settings);
@@ -464,7 +490,7 @@ fn dial_box_focus_waits_for_the_sheet_over_home() {
     rig.app.shared.state().phase = Phase::Idle;
     rig.app.shared.state().call = None;
     rig.app.focus_query = true;
-    rig.app.settings_open = true;
+    rig.app.active_sheet = ActiveSheet::Settings;
     let size = vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y);
     let home_takes_focus = |rig: &mut Rig| {
         rig.time += 0.1;
@@ -483,10 +509,9 @@ fn dial_box_focus_waits_for_the_sheet_over_home() {
         rig.ctx.memory(|m| m.focused()).is_some()
     };
     assert!(!home_takes_focus(&mut rig), "dial box took focus from Settings");
-    rig.app.settings_open = false;
-    rig.app.rename_contact = Some(("peer-a".into(), "Alice".into()));
+    rig.app.open_rename_contact("peer-a".into(), "Alice".into());
     assert!(!home_takes_focus(&mut rig), "dial box took focus from the rename sheet");
-    rig.app.rename_contact = None;
+    rig.app.active_sheet = ActiveSheet::None;
     assert!(home_takes_focus(&mut rig), "dial box never got focus after the sheets closed");
 }
 
@@ -538,6 +563,177 @@ fn installing_from_settings_undoes_later_on_the_home_strip() {
 fn leaving_call_resets_relay_timer() {
     let mut rig = Rig::new(one_to_one());
     rig.app.relay_since = Some(Instant::now() - std::time::Duration::from_secs(30));
+    rig.app.active_sheet = ActiveSheet::SharePicker;
     rig.app.clear_in_call_state();
     assert!(rig.app.relay_since.is_none());
+    assert_eq!(rig.app.active_sheet, ActiveSheet::None);
+    // Non-call sheets (Settings / Rename) stay open when a call ends.
+    rig.app.active_sheet = ActiveSheet::Settings;
+    rig.app.clear_in_call_state();
+    assert_eq!(rig.app.active_sheet, ActiveSheet::Settings);
+}
+
+#[test]
+fn sheets_shrink_to_content_on_tall_viewports() {
+    use super::settings::SettingsTab;
+    use crate::config::Contact;
+
+    let mut rig = Rig::new(crowded());
+    rig.app.sources.value = Some(Ok(sources()));
+    rig.app.shared.state().ticket = Some("t".repeat(80));
+    rig.app.shared.edit_config(|c| {
+        c.contacts.push(Contact { name: "Alice".into(), id: "peer-alice".into() });
+        c.contacts.push(Contact { name: "Bob".into(), id: "peer-bob".into() });
+    });
+    rig.app.devices = Arc::new(call_audio::AudioDevices {
+        inputs: vec!["USB Microphone".into()],
+        outputs: vec!["Studio Monitors".into()],
+        default_input: Some("USB Microphone".into()),
+        default_output: Some("Studio Monitors".into()),
+    });
+    rig.app.devices_gen = 1;
+
+    for size in [vec2(468.0, 1200.0), vec2(1280.0, 1440.0)] {
+        for tab in SettingsTab::ALL {
+            rig.app.settings_tab = tab;
+            let p = rig.paint(size, Sheet::Settings);
+            let rect = p.sheet.expect("settings sheet rect");
+            let max_h = p.bounds.height() * 0.65;
+            assert!(
+                rect.height() > 140.0 && rect.height() < max_h,
+                "Settings::{tab:?} at {size:?} stretched to {:.1} px (bounds {:.1} px, cap {max_h:.1} px)",
+                rect.height(),
+                p.bounds.height()
+            );
+            if tab == SettingsTab::General {
+                assert!(
+                    rect.height() < 620.0,
+                    "Settings::General at {size:?} should stay compact (< 620 px), got {:.1} px",
+                    rect.height()
+                );
+            }
+            assert!(p.cut_off_sideways().is_empty(), "Settings::{tab:?} at {size:?} cut off: {:#?}", p.cut_off_sideways());
+        }
+
+        for sheet in [Sheet::Share, Sheet::Invite, Sheet::Rename] {
+            let p = rig.paint(size, sheet);
+            let rect = p.sheet.unwrap_or_else(|| panic!("{sheet:?} sheet rect missing"));
+            let max_h = p.bounds.height() * 0.65;
+            assert!(
+                rect.height() > 120.0 && rect.height() < max_h,
+                "{sheet:?} at {size:?} stretched to {:.1} px (bounds {:.1} px, cap {max_h:.1} px)",
+                rect.height(),
+                p.bounds.height()
+            );
+            assert!(p.cut_off_sideways().is_empty(), "{sheet:?} at {size:?} cut off: {:#?}", p.cut_off_sideways());
+        }
+    }
+}
+
+#[test]
+fn sheets_clamp_inside_min_viewport_and_keep_pinned_chrome_visible() {
+    use super::settings::SettingsTab;
+    use crate::config::Contact;
+
+    let mut call = crowded();
+    for i in 0..5 {
+        call.peers.push(PeerInfo::new(
+            format!("peer-extra-{i}"),
+            format!("Friend Number {i} With A Long Name"),
+            PeerStatus::Connected,
+        ));
+    }
+    let mut rig = Rig::new(call);
+    let mut many_sources = sources();
+    for i in 9..16 {
+        many_sources.push(call_video::CaptureSource {
+            id: i,
+            name: format!("Extra Window {i} — Long Application Document Title"),
+            kind: call_video::SourceKind::Window,
+        });
+    }
+    rig.app.sources.value = Some(Ok(many_sources));
+    rig.app.shared.state().ticket = Some("t".repeat(80));
+    rig.app.shared.edit_config(|c| {
+        for i in 0..10 {
+            c.contacts.push(Contact {
+                name: format!("Saved Friend {i} With A Long Display Name"),
+                id: format!("saved-peer-{i}"),
+            });
+        }
+    });
+    rig.app.devices = Arc::new(call_audio::AudioDevices {
+        inputs: (0..6).map(|i| format!("Microphone Device {i} (USB Audio Interface)")).collect(),
+        outputs: (0..6).map(|i| format!("Speaker Output Device {i} (High Definition Audio)")).collect(),
+        default_input: Some("Microphone Device 0 (USB Audio Interface)".into()),
+        default_output: Some("Speaker Output Device 0 (High Definition Audio)".into()),
+    });
+    rig.app.devices_gen = 1;
+
+    let assert_clamped = |label: &str, p: &Painted| -> Rect {
+        let rect = p.sheet.unwrap_or_else(|| panic!("{label}: sheet rect missing"));
+        assert!(
+            rect.top() >= p.bounds.top() - 0.5 && rect.bottom() <= p.bounds.bottom() + 0.5,
+            "{label}: sheet {rect:?} escaped bounds {:?}",
+            p.bounds
+        );
+        assert!(
+            rect.left() >= p.bounds.left() - 0.5 && rect.right() <= p.bounds.right() + 0.5,
+            "{label}: sheet {rect:?} escaped bounds horizontally {:?}",
+            p.bounds
+        );
+        assert!(
+            p.cut_off_sideways().is_empty(),
+            "{label}: horizontal cut-off: {:#?}",
+            p.cut_off_sideways()
+        );
+        rect
+    };
+    let assert_inside_sheet = |label: &str, p: &Painted, sheet_rect: Rect, text: &str| {
+        let r = p.find(text);
+        assert!(
+            r.top() >= sheet_rect.top() - 0.5
+                && r.bottom() <= sheet_rect.bottom() + 0.5
+                && r.left() >= sheet_rect.left() - 0.5
+                && r.right() <= sheet_rect.right() + 0.5,
+            "{label}: pinned chrome {text:?} ({r:?}) outside sheet {sheet_rect:?}"
+        );
+    };
+
+    for tab in SettingsTab::ALL {
+        rig.app.settings_tab = tab;
+        let p = rig.paint(kit::WINDOW_MIN, Sheet::Settings);
+        let label = format!("Settings::{tab:?}");
+        let rect = assert_clamped(&label, &p);
+        assert_inside_sheet(&label, &p, rect, "Settings");
+        for t in SettingsTab::ALL {
+            assert_inside_sheet(&label, &p, rect, t.label());
+        }
+    }
+
+    // Share picker while already sharing ("Switch") and when starting fresh ("Share").
+    for (sharing, title, action) in [
+        (true, "Switch what you share", "Switch"),
+        (false, "Share your screen", "Share"),
+    ] {
+        rig.app.shared.state().call.as_mut().unwrap().sharing =
+            sharing.then(|| "Monitor 1 — 3840×2160 (primary)".into());
+        let p = rig.paint(kit::WINDOW_MIN, Sheet::Share);
+        let label = format!("Share(sharing={sharing})");
+        let rect = assert_clamped(&label, &p);
+        assert_inside_sheet(&label, &p, rect, title);
+        assert_inside_sheet(&label, &p, rect, action);
+        assert_inside_sheet(&label, &p, rect, "Cancel");
+    }
+
+    let p = rig.paint(kit::WINDOW_MIN, Sheet::Invite);
+    let rect = assert_clamped("Invite", &p);
+    assert_inside_sheet("Invite", &p, rect, "Add people");
+    assert_inside_sheet("Invite", &p, rect, "Copy my invite code");
+
+    let p = rig.paint(kit::WINDOW_MIN, Sheet::Rename);
+    let rect = assert_clamped("Rename", &p);
+    assert_inside_sheet("Rename", &p, rect, "Rename contact");
+    assert_inside_sheet("Rename", &p, rect, "Save");
+    assert_inside_sheet("Rename", &p, rect, "Cancel");
 }
