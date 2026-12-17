@@ -335,7 +335,7 @@ enum Session {
         label: String,
         since: Instant,
     },
-    /// Someone called us while idle; waiting for Accept / Decline.
+    /// Someone called us while idle; waiting for Answer / Decline.
     Incoming {
         key: u64,
         call: Call,
@@ -2173,7 +2173,6 @@ impl Controller {
                     c.incoming_joins.push(IncomingJoinInfo {
                         peer_id,
                         peer_name: name,
-                        since,
                     });
                 });
             }
@@ -2611,7 +2610,6 @@ impl Controller {
                         if let Some(p) = c.peer_mut(peer_id) {
                             p.remote_share = Some((width, height));
                             p.remote_share_fps = fps;
-                            p.remote_share_audio = audio;
                         }
                     });
                     if !already_watching {
@@ -2629,7 +2627,6 @@ impl Controller {
                         if let Some(p) = c.peer_mut(peer_id) {
                             p.remote_share = None;
                             p.remote_share_fps = 0;
-                            p.remote_share_audio = false;
                         }
                     });
                     self.reconcile_watched_share();

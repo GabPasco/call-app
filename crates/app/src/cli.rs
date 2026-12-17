@@ -1,4 +1,5 @@
-//! Headless `host` / `join` modes: a voice-only call driven from the terminal.
+//! Headless `host` / `join` modes: a call driven from the terminal, optionally
+//! sharing a screen.
 //! They run the same controller as the GUI, so they exercise the real call logic.
 
 use std::io::BufRead;

@@ -3,10 +3,15 @@
 //! (device and capture-source lists) on background threads.
 
 mod call_view;
+mod chrome;
 mod home;
 mod icon;
+mod kit;
+#[cfg(test)]
+mod layout_tests;
 mod self_capture;
-mod theme;
+mod settings;
+mod sheets;
 mod update_view;
 mod video;
 mod widgets;
@@ -17,22 +22,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use eframe::egui::{
-    self, Align2, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, RichText, Role, Sense,
-    Stroke, TextureHandle, Vec2, WidgetInfo,
-};
+use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
 
-use crate::call::{Command, ControllerHandle, NoticeKind, Phase, Shared, UiState, lock};
-use crate::desktop::{self, tray};
+use crate::call::{Command, ControllerHandle, Phase, Shared, UiState, lock};
+use crate::desktop::{self, taskbar, tray};
 use crate::update::Updater;
-use widgets::{Icon, Kind};
 
 /// How long a notice stays on screen; hovering keeps it open. Errors that land
 /// outside a call stay until dismissed or replaced, since they need action.
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 const ERROR_TTL: Duration = Duration::from_secs(12);
 
-/// The last person we dialed or talked to, for "Call again" after a failure.
+/// The last person we dialed or talked to, for "Again" after a failure.
 struct LastPeer {
     target: String,
     label: String,
@@ -71,10 +72,14 @@ pub fn run(
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_app_id("call-app")
-            .with_inner_size([1000.0, 720.0])
-            .with_min_inner_size([620.0, 540.0])
+            // The custom title bar sits inside the window, so grow it by the
+            // bar to keep the same room for content as under an OS title bar.
+            .with_decorations(!chrome::CUSTOM_TITLE_BAR)
+            .with_inner_size(kit::WINDOW_SIZE + chrome_extra())
+            .with_min_inner_size(kit::WINDOW_MIN + chrome_extra())
             .with_active(!start_hidden)
-            .with_icon(icon::icon_data()),
+            .with_icon(initial_window_icon()),
+        wgpu_options: desktop::gpu::wgpu_options(),
         ..Default::default()
     };
     let base_title = title.to_string();
@@ -83,7 +88,7 @@ pub fn run(
         options,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            theme::apply(&cc.egui_ctx);
+            kit::apply(&cc.egui_ctx);
             let mut app = App::new(
                 ctl,
                 updater,
@@ -94,6 +99,9 @@ pub fn run(
             // Start in the tray only if there is one to come back from. Cloak
             // on Windows so eframe's first-frame `ShowWindow` doesn't flash a
             // blank window before `Visible(false)` hides it.
+            if chrome::CUSTOM_TITLE_BAR {
+                desktop::window::style_frameless(cc);
+            }
             if desktop::window::init(&cc.egui_ctx, start_hidden && app.tray.is_some()) {
                 desktop::window::set_cloaked(cc, true);
                 app.cloaked = true;
@@ -102,6 +110,21 @@ pub fn run(
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))
+}
+
+/// The icon eframe gives the window. None on Windows, where
+/// `App::sync_window_icon` sets it: eframe would scale one bitmap to both sizes
+/// and couldn't change the taskbar's afterwards.
+fn initial_window_icon() -> egui::IconData {
+    if cfg!(windows) {
+        return egui::IconData::default();
+    }
+    const SIZE: u32 = 128;
+    egui::IconData {
+        rgba: icon::rgba(SIZE, false),
+        width: SIZE,
+        height: SIZE,
+    }
 }
 
 /// Result of a background lookup, polled by the UI.
@@ -147,19 +170,6 @@ impl<T: Send + 'static> Loader<T> {
             self.loading = false;
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    Home,
-    Settings,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallSettingsTab {
-    Audio,
-    Share,
-    Call,
 }
 
 /// Uncommitted screen-sharing preferences edited inside the source picker modal.
@@ -208,12 +218,21 @@ impl Flash {
 
     /// True while `what` was flashed recently. Schedules the repaint that hides it.
     pub fn active(&self, ctx: &egui::Context, what: &str) -> bool {
-        match self.what {
-            Some((w, at)) if w == what && at.elapsed() < Self::SHOW_FOR => {
-                ctx.request_repaint_after(Self::SHOW_FOR.saturating_sub(at.elapsed()));
-                true
-            }
-            _ => false,
+        self.progress(ctx, what).is_some()
+    }
+
+    /// Elapsed fraction (`0.0..1.0`) while `what` is flashing, else `None`.
+    pub fn progress(&self, ctx: &egui::Context, what: &str) -> Option<f32> {
+        let (w, at) = self.what?;
+        if w != what {
+            return None;
+        }
+        let elapsed = at.elapsed();
+        if elapsed < Self::SHOW_FOR {
+            ctx.request_repaint_after(Self::SHOW_FOR.saturating_sub(elapsed));
+            Some((elapsed.as_secs_f32() / Self::SHOW_FOR.as_secs_f32()).clamp(0.0, 1.0))
+        } else {
+            None
         }
     }
 }
@@ -224,20 +243,35 @@ pub struct App {
     updater: Updater,
     /// The update version whose home banner was closed with "Later".
     update_dismissed: Option<semver::Version>,
-    tab: Tab,
     base_title: String,
     last_title: String,
     flash: Flash,
     // Home
     name_edit: String,
+    /// The name on the home screen is being edited.
+    editing_name: bool,
+    /// Focus the name box on the next frame.
+    focus_name: bool,
     join_input: String,
     join_error: Option<String>,
+    /// Focus the dial box on the next frame.
+    focus_query: bool,
+    /// A call was ringing or running last frame (to refocus the dial box after).
+    was_busy: bool,
     confirm_remove: Option<String>,
-    /// Contact currently being renamed on Home: `(id, draft)`.
+    /// Contact being renamed in the rename sheet: `(id, draft)`.
     rename_contact: Option<(String, String)>,
     rename_focus: bool,
     contact_filter: String,
     // Settings
+    /// The settings sheet is open (any phase).
+    settings_open: bool,
+    /// `settings_open` as of the last frame (see `sync_settings_name`).
+    settings_shown: bool,
+    /// The settings tab last shown (kept while the app runs).
+    settings_tab: settings::SettingsTab,
+    /// egui frame time when the user switched tabs inside an already-open settings sheet.
+    settings_tab_switched_at: Option<f64>,
     /// Audio devices as last published by call-audio's device watcher.
     devices: Arc<call_audio::AudioDevices>,
     /// Watcher generation of `devices` (0 = no scan finished yet).
@@ -252,17 +286,13 @@ pub struct App {
     picker_draft: PickerDraft,
     /// Filter query inside the source picker modal.
     source_filter: String,
-    /// In-call "+ Add" invite modal.
+    /// In-call "Add people" sheet.
     invite_open: bool,
+    invite_focus: bool,
     invite_input: String,
     invite_error: Option<String>,
     /// Last non-zero per-peer volume, for one-click mute/unmute toggles.
     saved_peer_volumes: HashMap<String, f32>,
-    /// Tabbed in-call settings panel (Audio, Screen share, Call).
-    call_settings_open: bool,
-    call_settings_tab: CallSettingsTab,
-    call_settings_rect: Option<egui::Rect>,
-    settings_btn_rect: Option<egui::Rect>,
     /// Keep the call window floating above other apps.
     always_on_top: bool,
     /// The always-on-top level currently applied to the viewport.
@@ -270,17 +300,14 @@ pub struct App {
     /// Last non-zero volumes for one-click mute/unmute toggles.
     saved_voice_volume: f32,
     saved_share_volume: f32,
-    /// Inline contact rename draft `(peer_id, name)` in the in-call settings panel.
-    contact_name_edit: Option<(String, String)>,
-    /// Where the full-screen controls and status bar were last drawn; hovering there keeps them up.
+    /// Where the full-screen controls were last drawn; hovering there keeps them up.
     fs_controls_rect: Option<egui::Rect>,
-    fs_status_rect: Option<egui::Rect>,
     show_stats: bool,
     /// Since when the call has gone through a relay (`None` while direct or unknown).
     relay_since: Option<Instant>,
     /// Windows Firewall status for this exe, read once per relayed stretch.
     firewall_check: Loader<crate::firewall::Status>,
-    /// The elevated "Allow in firewall" fix, while it runs and after.
+    /// The elevated firewall fix ("Allow"), while it runs and after.
     firewall_fix: Loader<crate::firewall::FixOutcome>,
     /// The firewall hint was closed; stays hidden until the app restarts.
     firewall_dismissed: bool,
@@ -291,6 +318,8 @@ pub struct App {
     dismissed_notice: Option<Instant>,
     /// (notice id, when it hides).
     notice_deadline: Option<(Instant, Instant)>,
+    /// O(1) toast exit-opacity smoother: `(notice_at, vis, last_frame)`.
+    toast_exit_state: Option<(Instant, f32, Instant)>,
     last_peer: Option<LastPeer>,
     /// The notice (by time) whose technical details are expanded.
     details_open: Option<Instant>,
@@ -298,11 +327,20 @@ pub struct App {
     key_activity: Instant,
     /// The reduce-motion setting currently applied to the style.
     motion_applied: Option<bool>,
-    icon_tex: Option<TextureHandle>,
+    /// The theme preference currently handed to egui.
+    theme_applied: Option<crate::config::ThemeMode>,
+    /// The tooltip wrap width currently applied to the style.
+    tooltip_w_applied: f32,
+    /// Window content size seen by the previous pass, to notice resizes.
+    last_content_size: Option<egui::Vec2>,
     /// Present while `close_to_tray` is on (and the OS has a tray).
     tray: Option<tray::Tray>,
     /// Creating the tray failed; don't retry every frame.
     tray_failed: bool,
+    /// The tray icon on screen is the light one.
+    tray_icon_light: bool,
+    /// Theme (light?) and scale the window's icon was made for.
+    window_icon_applied: Option<(bool, f32)>,
     /// The window is being hidden this pass: still draw it, so the last frame
     /// on screen (and in the hide animation) isn't blank.
     hiding: bool,
@@ -319,13 +357,15 @@ impl App {
         render_state: Option<eframe::egui_wgpu::RenderState>,
     ) -> Self {
         let shared = ctl.shared.clone();
-        let (name_edit, always_on_top, show_stats, picker_draft) = {
+        let (name_edit, always_on_top, show_stats, picker_draft, saved_voice_volume, saved_share_volume) = {
             let c = shared.config();
             (
                 c.display_name.clone(),
                 c.always_on_top,
                 c.show_stats,
                 PickerDraft::from_config(&c),
+                if c.output_volume > 0.01 { c.output_volume } else { 1.0 },
+                if c.share_volume > 0.01 { c.share_volume } else { 1.0 },
             )
         };
         let mut app = Self {
@@ -333,17 +373,24 @@ impl App {
             shared,
             updater,
             update_dismissed: None,
-            tab: Tab::Home,
             last_title: base_title.clone(),
             base_title,
             flash: Flash::default(),
             name_edit,
+            editing_name: false,
+            focus_name: false,
             join_input: String::new(),
             join_error: None,
+            focus_query: false,
+            was_busy: false,
             confirm_remove: None,
             rename_contact: None,
             rename_focus: false,
             contact_filter: String::new(),
+            settings_open: false,
+            settings_shown: false,
+            settings_tab: settings::SettingsTab::default(),
+            settings_tab_switched_at: None,
             devices: Arc::default(),
             devices_gen: 0,
             incoming_since: None,
@@ -353,20 +400,15 @@ impl App {
             picker_draft,
             source_filter: String::new(),
             invite_open: false,
+            invite_focus: false,
             invite_input: String::new(),
             invite_error: None,
             saved_peer_volumes: HashMap::new(),
-            call_settings_open: false,
-            call_settings_tab: CallSettingsTab::Audio,
-            call_settings_rect: None,
-            settings_btn_rect: None,
             always_on_top,
             always_on_top_applied: None,
-            saved_voice_volume: 1.0,
-            saved_share_volume: 1.0,
-            contact_name_edit: None,
+            saved_voice_volume,
+            saved_share_volume,
             fs_controls_rect: None,
-            fs_status_rect: None,
             show_stats,
             relay_since: None,
             firewall_check: Loader::default(),
@@ -376,17 +418,22 @@ impl App {
             remote_video_peer: None,
             dismissed_notice: None,
             notice_deadline: None,
+            toast_exit_state: None,
             last_peer: None,
             details_open: None,
             key_activity: Instant::now(),
             motion_applied: None,
-            icon_tex: None,
+            theme_applied: None,
+            tooltip_w_applied: 0.0,
+            last_content_size: None,
             tray: None,
             tray_failed: false,
+            tray_icon_light: false,
+            window_icon_applied: None,
             hiding: false,
             cloaked: false,
         };
-        app.sync_tray();
+        app.sync_tray(ctx);
         // Hot-plug: the watcher thread rescans on device changes; repaint to show them.
         let repaint = ctx.clone();
         call_audio::on_audio_devices_changed(move || {
@@ -399,8 +446,8 @@ impl App {
     }
 
     /// Create or remove the tray icon to match `close_to_tray`, and keep its
-    /// tooltip and call entries current. Cheap when nothing changed.
-    fn sync_tray(&mut self) {
+    /// picture, tooltip and call entries current. Cheap when nothing changed.
+    fn sync_tray(&mut self, ctx: &egui::Context) {
         let want = self.shared.config().close_to_tray;
         if !want {
             if self.tray.take().is_some() && desktop::window::is_hidden() {
@@ -410,12 +457,15 @@ impl App {
             self.tray_failed = false;
             return;
         }
+        let light = self.light_icon(ctx);
         if self.tray.is_none() && !self.tray_failed {
             let ctl = self.ctl.clone();
-            match tray::Tray::new(icon::rgba(TRAY_ICON_SIZE), TRAY_ICON_SIZE, move |a| {
-                tray_action(&ctl, a)
-            }) {
-                Ok(t) => self.tray = Some(t),
+            let size = taskbar::small_icon_size();
+            match tray::Tray::new(icon::rgba(size, light), size, move |a| tray_action(&ctl, a)) {
+                Ok(t) => {
+                    self.tray = Some(t);
+                    self.tray_icon_light = light;
+                }
                 Err(e) => {
                     tracing::warn!("no tray icon, closing the window will quit: {e:#}");
                     self.tray_failed = true;
@@ -425,6 +475,14 @@ impl App {
         let Some(tray) = self.tray.as_mut() else {
             return;
         };
+        if self.tray_icon_light != light {
+            let size = taskbar::small_icon_size();
+            match tray.set_icon(icon::rgba(size, light), size) {
+                Ok(()) => self.tray_icon_light = light,
+                // E.g. Explorer restarting: the next pass tries again.
+                Err(e) => tracing::debug!("tray icon: {e:#}"),
+            }
+        }
         let status = {
             let s = self.shared.state();
             tray::Status {
@@ -439,11 +497,41 @@ impl App {
         tray.set_status(&status);
     }
 
+    /// The icons follow the app's theme. Read from the setting rather than from
+    /// the style on screen, which isn't applied while hidden in the tray.
+    fn light_icon(&self, ctx: &egui::Context) -> bool {
+        kit::resolve_theme(ctx, self.shared.config().theme) == egui::Theme::Light
+    }
+
+    /// Keep the window's icon (taskbar, Alt+Tab) matching the app's theme and the
+    /// monitor's scale. Cheap when nothing changed.
+    fn sync_window_icon(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let scale = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+        let want = (self.light_icon(ctx), scale);
+        if self.window_icon_applied != Some(want) {
+            taskbar::set_window_icon(frame, scale, |size| icon::rgba(size, want.0));
+            self.window_icon_applied = Some(want);
+        }
+    }
+
+    /// Clear per-call UI state once no call is active.
+    pub(super) fn clear_in_call_state(&mut self) {
+        self.picker_open = false;
+        self.invite_open = false;
+        self.invite_input.clear();
+        self.invite_error = None;
+        self.saved_peer_volumes.clear();
+        self.fs_controls_rect = None;
+        self.relay_since = None;
+        self.remote_video.clear();
+        self.remote_video_peer = None;
+    }
+
     fn send(&self, cmd: Command) {
         self.ctl.send(cmd);
     }
 
-    /// Start a call, remembering the peer so a failure can offer "Call again".
+    /// Start a call, remembering the peer so a failure can offer "Again".
     fn dial(&mut self, target: String, label: String) {
         // A fresh attempt replaces whatever the last one reported.
         self.dismissed_notice = self.shared.snapshot().notice.map(|n| n.at);
@@ -491,8 +579,9 @@ impl App {
         ctx: &egui::Context,
         preselect: Option<call_video::CaptureSource>,
     ) {
-        self.call_settings_open = false;
+        self.settings_open = false;
         self.invite_open = false;
+        self.rename_contact = None;
         self.picker_open = true;
         self.picker_selected = preselect;
         self.picker_draft = PickerDraft::from_config(&self.shared.config());
@@ -502,10 +591,25 @@ impl App {
     }
 
     pub fn open_invite_modal(&mut self) {
-        self.call_settings_open = false;
+        self.settings_open = false;
         self.picker_open = false;
+        self.rename_contact = None;
         self.invite_open = true;
+        self.invite_focus = true;
         self.invite_error = None;
+    }
+
+    /// The pin button next to Settings: keep the window above other windows.
+    pub(super) fn pin_button(&mut self, ui: &mut egui::Ui, pal: &kit::Palette, d: f32) {
+        let (tone, tip) = if self.always_on_top {
+            (kit::Tone::Accent, "Stop keeping the window on top")
+        } else {
+            (kit::Tone::Ghost, "Keep the window on top")
+        };
+        if kit::round(ui, pal, widgets::Icon::Pin, tone, d, tip, 0.0).clicked() {
+            let ctx = ui.ctx().clone();
+            self.set_always_on_top(&ctx, !self.always_on_top);
+        }
     }
 
     pub fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
@@ -523,260 +627,6 @@ impl App {
     pub fn set_show_stats(&mut self, on: bool) {
         self.show_stats = on;
         self.shared.edit_config(|c| c.show_stats = on);
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui, state: &UiState) {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-            let tex = self.icon_texture(ui.ctx()).id();
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(tex, r, uv, egui::Color32::WHITE);
-            ui.label(
-                RichText::new("call-app")
-                    .size(17.0)
-                    .strong()
-                    .color(theme::TEXT),
-            );
-            ui.add_space(16.0);
-
-            let busy = state.phase.is_in_call() || matches!(state.phase, Phase::Outgoing { .. });
-            if !busy {
-                for (tab, label) in [(Tab::Home, "Home"), (Tab::Settings, "Settings")] {
-                    if tab_button(ui, label, self.tab == tab).clicked() {
-                        self.tab = tab;
-                    }
-                }
-            }
-
-            if busy {
-                // The call header shows the connection to the peer instead.
-                return;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (color, text, tip) = match &state.phase {
-                    Phase::Starting => (
-                        theme::AMBER,
-                        "Connecting…",
-                        "Joining the peer-to-peer network.",
-                    ),
-                    Phase::Failed { .. } => (
-                        theme::RED,
-                        "Offline",
-                        "Couldn't reach the network. See Home to retry.",
-                    ),
-                    Phase::Reconnecting { .. } => (
-                        theme::AMBER,
-                        "Reconnecting…",
-                        "The connection to your friend dropped. Trying to restore it.",
-                    ),
-                    _ => (
-                        theme::GREEN_TEXT,
-                        "Online",
-                        "Ready. Friends with your invite code or id can call you.",
-                    ),
-                };
-                widgets::pill(ui, color, text).on_hover_text(tip);
-            });
-        });
-    }
-
-    fn icon_texture(&mut self, ctx: &egui::Context) -> &TextureHandle {
-        self.icon_tex.get_or_insert_with(|| {
-            let img = egui::ColorImage::from_rgba_unmultiplied(
-                [icon::SIZE as usize; 2],
-                &icon::rgba(icon::SIZE),
-            );
-            ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
-        })
-    }
-
-    /// The latest notice as a toast at the bottom of the window. Hover keeps it open.
-    fn notice_toast(&mut self, ctx: &egui::Context, state: &UiState) {
-        let Some(n) = &state.notice else { return };
-        let busy = state.phase.is_in_call()
-            || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
-        let sticky = n.kind == NoticeKind::Error && !busy;
-        let ttl = match n.kind {
-            NoticeKind::Info => NOTICE_TTL,
-            NoticeKind::Error => ERROR_TTL,
-        };
-        // Each notice gets a deadline when first shown; hovering pushes it back.
-        let deadline = match self.notice_deadline {
-            Some((at, d)) if at == n.at => d,
-            _ => Instant::now() + ttl,
-        };
-        if (!sticky && Instant::now() > deadline) || self.dismissed_notice == Some(n.at) {
-            return;
-        }
-        // A failed or dropped call to someone we know how to reach: offer to retry.
-        let redial = match (&self.last_peer, &state.phase) {
-            (Some(p), Phase::Idle)
-                if n.kind == NoticeKind::Error && n.at >= p.since && n.text.contains(&p.label) =>
-            {
-                Some((p.target.clone(), p.label.clone()))
-            }
-            _ => None,
-        };
-        ctx.request_repaint_after(Duration::from_millis(500));
-        let (accent, icon) = match n.kind {
-            NoticeKind::Info => (theme::ACCENT_HI, Icon::Info),
-            NoticeKind::Error => (theme::RED_TEXT, Icon::Warning),
-        };
-        let in_call = state.phase.is_in_call();
-        let lift = if in_call { -104.0 } else { -24.0 };
-        let mut focus_inside = false;
-        let area = egui::Area::new(egui::Id::unique("notice"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, lift))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::SURFACE_HI)
-                    .stroke(Stroke::new(1.0, theme::BORDER_HI))
-                    .corner_radius(CornerRadius::same(theme::RADIUS))
-                    .inner_margin(Margin {
-                        left: 14,
-                        right: 8,
-                        top: 8,
-                        bottom: 8,
-                    })
-                    .shadow(ui.visuals().popup_shadow)
-                    .show(ui, |ui| {
-                        // Never wider than the window: at small sizes "Call again"
-                        // moves under the message instead of pushing past the edge.
-                        let max_w = (ctx.content_rect().width() - 32.0).clamp(240.0, 560.0);
-                        let redial_below = redial.is_some() && max_w < 480.0;
-                        let reserved = 18.0 // icon
-                            + 36.0 // dismiss
-                            + 3.0 * ui.spacing().item_spacing.x
-                            + if redial.is_some() && !redial_below { 124.0 } else { 0.0 };
-                        ui.set_max_width(max_w);
-                        ui.horizontal(|ui| {
-                            widgets::icon(ui, icon, 18.0, accent);
-                            ui.vertical(|ui| {
-                                ui.set_max_width((max_w - reserved).max(120.0));
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let label = ui.add(
-                                    egui::Label::new(RichText::new(&n.text).color(theme::TEXT))
-                                        .wrap(),
-                                );
-                                label.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Label,
-                                        true,
-                                        format!("Notification: {}", n.text),
-                                    )
-                                });
-                                if let Some(detail) = &n.detail {
-                                    let open = self.details_open == Some(n.at);
-                                    ui.horizontal(|ui| {
-                                        let toggle = ui.link(
-                                            RichText::new(if open {
-                                                "Hide details"
-                                            } else {
-                                                "Show details"
-                                            })
-                                            .size(theme::SIZE_SMALL),
-                                        );
-                                        toggle.widget_info(|| {
-                                            WidgetInfo::selected(
-                                                Role::Button,
-                                                true,
-                                                open,
-                                                "Technical details",
-                                            )
-                                        });
-                                        focus_inside |= toggle.has_focus();
-                                        if toggle.clicked() {
-                                            self.details_open =
-                                                if open { None } else { Some(n.at) };
-                                        }
-                                        if open {
-                                            let copied =
-                                                self.flash.active(ui.ctx(), "notice-detail");
-                                            let copy = ui.link(
-                                                RichText::new(if copied {
-                                                    "Copied"
-                                                } else {
-                                                    "Copy"
-                                                })
-                                                .size(theme::SIZE_SMALL),
-                                            );
-                                            focus_inside |= copy.has_focus();
-                                            if copy.clicked() {
-                                                ui.ctx().copy_text(detail.clone());
-                                                self.flash.set("notice-detail");
-                                            }
-                                        }
-                                    });
-                                    if open {
-                                        egui::ScrollArea::vertical().max_height(120.0).show(
-                                            ui,
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(detail.as_str())
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .color(theme::TEXT_WEAK),
-                                                    )
-                                                    .wrap()
-                                                    .selectable(true),
-                                                );
-                                            },
-                                        );
-                                    }
-                                }
-                                if redial_below && let Some((target, label)) = &redial {
-                                    ui.add_space(4.0);
-                                    let again = widgets::btn(
-                                        ui,
-                                        Kind::Secondary,
-                                        Some(Icon::Phone),
-                                        "Call again",
-                                    )
-                                    .on_hover_text(format!("Call {label} again"));
-                                    focus_inside |= again.has_focus();
-                                    if again.clicked() {
-                                        self.dial(target.clone(), label.clone());
-                                    }
-                                }
-                            });
-                            if !redial_below && let Some((target, label)) = &redial {
-                                let again = widgets::btn(
-                                    ui,
-                                    Kind::Secondary,
-                                    Some(Icon::Phone),
-                                    "Call again",
-                                )
-                                .on_hover_text(format!("Call {label} again"));
-                                focus_inside |= again.has_focus();
-                                if again.clicked() {
-                                    self.dial(target.clone(), label.clone());
-                                }
-                            }
-                            let close = if sticky { "Dismiss (Esc)" } else { "Dismiss" };
-                            let dismiss = widgets::icon_btn(ui, Kind::Ghost, Icon::Close, close);
-                            focus_inside |= dismiss.has_focus();
-                            if dismiss.clicked() {
-                                self.dismissed_notice = Some(n.at);
-                            }
-                        });
-                    });
-            });
-        // Esc dismisses a sticky error when nothing else wants the key.
-        if sticky
-            && self.dismissed_notice != Some(n.at)
-            && ctx.memory(|m| m.focused().is_none())
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.dismissed_notice = Some(n.at);
-        }
-        let deadline = if area.response.contains_pointer() || focus_inside {
-            deadline.max(Instant::now() + Duration::from_secs(3))
-        } else {
-            deadline
-        };
-        self.notice_deadline = Some((n.at, deadline));
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, state: &UiState) {
@@ -797,13 +647,6 @@ impl App {
             if pressed(&keys::STATS) {
                 self.set_show_stats(!self.show_stats);
             }
-            if pressed(&keys::SETTINGS) {
-                self.call_settings_open = !self.call_settings_open;
-                if self.call_settings_open {
-                    self.picker_open = false;
-                    self.invite_open = false;
-                }
-            }
             if pressed(&keys::SHARE) {
                 if call.sharing.is_some() {
                     self.send(Command::StopShare);
@@ -814,24 +657,26 @@ impl App {
             }
         }
 
-        // Esc closes the in-call settings panel before exiting full screen.
-        if self.call_settings_open
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.call_settings_open = false;
+        // Settings open over any screen; ringing calls keep the screen to themselves.
+        // (`egui::Modal::should_close()` handles Esc for the settings sheet after
+        // open popups and text fields inside it get first crack at the key.)
+        if pressed(&keys::SETTINGS) && !matches!(state.phase, Phase::Incoming { .. }) {
+            self.toggle_settings();
         }
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if pressed(&keys::FULLSCREEN) && state.phase.is_in_call() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
-        // Esc leaves full screen (unless a dialog wants Esc to close itself).
-        if fullscreen
-            && !self.picker_open
-            && !self.invite_open
-            && !self.call_settings_open
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        // Esc leaves full screen (unless a dialog or popup wants Esc to close itself).
+        if can_escape_fullscreen(
+            fullscreen,
+            self.picker_open,
+            self.invite_open,
+            self.settings_open,
+            self.rename_contact.is_some(),
+            egui::Popup::is_any_open(ctx),
+        ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -839,20 +684,14 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
 
-        match &state.phase {
-            Phase::Outgoing { .. } => {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                    self.send(Command::Cancel);
-                }
-            }
-            Phase::Idle | Phase::Starting | Phase::Failed { .. } if pressed(&keys::SETTINGS) => {
-                self.tab = if self.tab == Tab::Settings {
-                    Tab::Home
-                } else {
-                    Tab::Settings
-                };
-            }
-            _ => {}
+        if can_escape_outgoing(
+            &state.phase,
+            self.settings_open,
+            self.rename_contact.is_some(),
+            egui::Popup::is_any_open(ctx),
+        ) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.send(Command::Cancel);
         }
     }
 
@@ -880,9 +719,33 @@ impl App {
     }
 }
 
-/// Size of the RGBA image handed to the tray; Windows scales it to the small
-/// icon size (16 px at 100 %, 32 px at 200 %).
-const TRAY_ICON_SIZE: u32 = 32;
+/// True when Esc has nothing else to close: no focused widget, no open menu. Read
+/// it before the screens run, since egui's menus close on Esc without consuming it.
+fn esc_is_free(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_none() && !egui::Popup::is_any_open(ctx)
+}
+
+/// True when pressing `Esc` should exit full screen rather than closing an overlay.
+fn can_escape_fullscreen(
+    fullscreen: bool,
+    picker_open: bool,
+    invite_open: bool,
+    settings_open: bool,
+    rename_open: bool,
+    popup_open: bool,
+) -> bool {
+    fullscreen && !picker_open && !invite_open && !settings_open && !rename_open && !popup_open
+}
+
+/// True when pressing `Esc` should cancel an outgoing call rather than closing a sheet/popup.
+fn can_escape_outgoing(
+    phase: &Phase,
+    settings_open: bool,
+    rename_open: bool,
+    popup_open: bool,
+) -> bool {
+    matches!(phase, Phase::Outgoing { .. }) && !settings_open && !rename_open && !popup_open
+}
 
 /// The window title, also used as the tray tooltip: what's going on, then the app.
 fn status_title(base: &str, state: &UiState) -> String {
@@ -930,47 +793,6 @@ fn tray_action(ctl: &ControllerHandle, action: tray::Action) {
     }
 }
 
-/// A top-bar tab: text with an accent underline when selected.
-fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        egui::FontId::proportional(14.5),
-        egui::Color32::PLACEHOLDER,
-    );
-    let size = Vec2::new(galley.size().x + 24.0, 32.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
-    let p = ui.painter();
-    if resp.hovered() && !selected {
-        p.rect_filled(
-            rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            theme::SURFACE_HI,
-        );
-    }
-    let color = if selected || resp.hovered() {
-        theme::TEXT
-    } else {
-        theme::TEXT_WEAK
-    };
-    p.galley(
-        rect.center() - galley.size() / 2.0 - Vec2::new(0.0, 1.0),
-        galley,
-        color,
-    );
-    if selected {
-        let bar = egui::Rect::from_center_size(
-            egui::pos2(rect.center().x, rect.bottom() - 1.5),
-            Vec2::new(rect.width() - 16.0, 3.0),
-        );
-        p.rect_filled(bar, CornerRadius::same(2), theme::ACCENT_HI);
-    }
-    if resp.has_focus() {
-        widgets::focus_ring(ui, rect, CornerRadius::same(theme::RADIUS_SM));
-    }
-    resp
-}
-
 impl eframe::App for App {
     /// Runs before every `ui`, and also while the window is minimized (eframe
     /// then skips `ui`), so closing, the tray, and taskbar status are handled here.
@@ -992,30 +814,35 @@ impl eframe::App for App {
             desktop::window::hide_main_window();
             self.hiding = true;
         }
-        self.sync_tray();
+        self.sync_tray(ctx);
+        self.sync_window_icon(ctx, frame);
         if self.cloaked && !desktop::window::is_hidden() {
             desktop::window::set_cloaked(frame, false);
             self.cloaked = false;
         }
-        let (in_call, incoming, title) = {
+        let (in_call, incoming, busy, title) = {
             let s = self.shared.state();
             (
                 s.phase.is_in_call(),
                 matches!(s.phase, Phase::Incoming { .. }),
+                s.phase.is_in_call() || matches!(s.phase, Phase::Outgoing { .. } | Phase::Incoming { .. }),
                 status_title(&self.base_title, &s),
             )
         };
         if !in_call {
-            self.picker_open = false;
-            self.invite_open = false;
-            self.invite_input.clear();
-            self.invite_error = None;
-            self.saved_peer_volumes.clear();
-            self.call_settings_open = false;
-            self.contact_name_edit = None;
-            self.fs_status_rect = None;
-            self.remote_video.clear();
-            self.remote_video_peer = None;
+            self.clear_in_call_state();
+        }
+        // Leaving the home screen cancels inline name editing so it can't get stuck
+        // unfocused when returning to Home after a call.
+        if busy && self.editing_name {
+            self.editing_name = false;
+            self.focus_name = false;
+            self.name_edit = self.shared.config().display_name.clone();
+        }
+        // A call coming in takes the whole window: close sheets that would cover it.
+        if incoming {
+            self.settings_open = false;
+            self.rename_contact = None;
         }
         self.window_status(ctx, incoming, title);
     }
@@ -1034,10 +861,35 @@ impl eframe::App for App {
         self.sources.poll();
         self.shortcuts(&ctx, &state);
 
+        let mut style_changed = false;
         let reduce = self.reduce_motion();
         if self.motion_applied != Some(reduce) {
             ctx.all_styles_mut(|s| s.animation_time = if reduce { 0.0 } else { 1.0 / 12.0 });
             self.motion_applied = Some(reduce);
+            style_changed = true;
+        }
+        // Both styles are built once at startup; this only flips egui's
+        // preference when the setting changes. Under "System", egui follows the
+        // OS theme itself (winit reports changes), so nothing runs per frame.
+        let theme = self.shared.config().theme;
+        style_changed |= kit::sync_theme(&ctx, theme, &mut self.theme_applied);
+        // eframe paints once per resize event and then waits for the next event.
+        // On Windows the frame presented for the final size of a drag is
+        // occasionally not the one the compositor shows, leaving the window at
+        // its old size with a black band along the edge until something else
+        // repaints. One extra pass after the size stops changing fixes that; it
+        // costs a single frame per resize and never repaints an idle window.
+        settle_after_resize(&ctx, &mut self.last_content_size);
+        let tip_w = kit::tooltip_width(ctx.content_rect().width());
+        if (tip_w - self.tooltip_w_applied).abs() > 1.0 {
+            ctx.all_styles_mut(|s| s.spacing.tooltip_width = tip_w);
+            self.tooltip_w_applied = tip_w;
+            style_changed = true;
+        }
+        if style_changed {
+            // This pass's root Ui was made with the previous style: restyle it so
+            // the switch frame isn't half old style, half new.
+            ui.set_style(ctx.global_style());
         }
         if self.always_on_top_applied != Some(self.always_on_top) {
             let level = if self.always_on_top {
@@ -1077,18 +929,27 @@ impl eframe::App for App {
             state.call.as_ref(),
         ));
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if !(fullscreen && state.phase.is_in_call()) {
-            egui::Panel::top("top_bar")
-                .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin {
-                    left: 20,
-                    right: 20,
-                    top: 12,
-                    bottom: 8,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| self.top_bar(ui, &state));
+        let in_call = state.phase.is_in_call();
+        // Back home after a call: ready to dial again from the keyboard.
+        let busy = in_call || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
+        if self.was_busy && !busy {
+            self.focus_query = true;
+        }
+        self.was_busy = busy;
+        if matches!(state.phase, Phase::Incoming { .. }) {
+            self.incoming_keys(&ctx);
         }
 
+        let esc_free = esc_is_free(&ctx);
+        let video_fullscreen = fullscreen
+            && state.call.as_ref().is_some_and(|c| c.watched().is_some())
+            && self.remote_video.texture().is_some();
+        if chrome::CUSTOM_TITLE_BAR && !fullscreen {
+            chrome::title_bar(ui, kit::palette(&ctx), &self.last_title);
+        }
+        let page = egui::Frame::new()
+            .fill(kit::palette(&ctx).bg)
+            .inner_margin(Margin::symmetric(18, 14));
         match &state.phase {
             Phase::InCall | Phase::Reconnecting { .. } => self.in_call(ui, &state, fullscreen),
             Phase::Outgoing {
@@ -1100,39 +961,178 @@ impl eframe::App for App {
                 let (label, id, ringing, since) =
                     (peer_label.clone(), peer_id.clone(), *ringing, *since);
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(theme::BG)
-                            .inner_margin(Margin::same(24)),
-                    )
+                    .frame(page)
                     .show(ui, |ui| self.outgoing(ui, &label, &id, ringing, since));
+            }
+            Phase::Incoming {
+                peer_name,
+                peer_id,
+                room_peers,
+            } => {
+                let (name, id, room) = (peer_name.clone(), peer_id.clone(), room_peers.clone());
+                egui::CentralPanel::default()
+                    .frame(page)
+                    .show(ui, |ui| self.incoming(ui, &name, &id, &room));
             }
             _ => {
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(theme::BG)
-                            .inner_margin(Margin::symmetric(24, 8)),
-                    )
-                    .show(ui, |ui| match self.tab {
-                        Tab::Home => self.home(ui, &state),
-                        Tab::Settings => self.settings(ui, &state),
-                    });
+                    .frame(page)
+                    .show(ui, |ui| self.home(ui, &state));
             }
         }
 
-        if let Phase::Incoming {
-            peer_name,
-            peer_id,
-            room_peers,
-        } = &state.phase
-        {
-            self.incoming_modal(&ctx, peer_name, peer_id, room_peers);
+        if in_call && let Some(info) = &state.call {
+            if self.picker_open {
+                self.share_picker(&ctx, info);
+            }
+            if self.invite_open {
+                self.invite_sheet(&ctx, &state, info);
+            }
         }
-        self.notice_toast(&ctx, &state);
+        if self.rename_contact.is_some() {
+            self.rename_sheet(&ctx);
+        }
+        self.sync_settings_name();
+        if self.settings_open {
+            self.settings_sheet(&ctx, &state);
+        }
+        let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
+        self.toast(&ctx, &state, lift, esc_free);
+        if chrome::CUSTOM_TITLE_BAR {
+            chrome::resize_edges(&ctx);
+        }
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::BG.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // eframe passes the visuals of the theme in effect.
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}
+
+/// Extra window height taken by the custom title bar, if any.
+fn chrome_extra() -> egui::Vec2 {
+    egui::vec2(0.0, if chrome::CUSTOM_TITLE_BAR { chrome::BAR_H } else { 0.0 })
+}
+
+/// How long after the last resize to paint once more (see `App::ui`).
+const RESIZE_SETTLE_REPAINT: Duration = Duration::from_millis(100);
+
+/// True when the window content changed size since the previous pass.
+fn resized_since(prev: Option<egui::Vec2>, now: egui::Vec2) -> bool {
+    prev.is_some_and(|p| (p - now).abs().max_elem() >= 0.5)
+}
+
+/// Schedule one repaint [`RESIZE_SETTLE_REPAINT`] after the window size changes.
+fn settle_after_resize(ctx: &egui::Context, last: &mut Option<egui::Vec2>) {
+    let size = ctx.content_rect().size();
+    if resized_since(*last, size) {
+        ctx.request_repaint_after(RESIZE_SETTLE_REPAINT);
+    }
+    *last = Some(size);
+}
+
+fn toast_lift(in_call: bool, video_fullscreen: bool, fs_controls_visible: bool) -> f32 {
+    if in_call && (!video_fullscreen || fs_controls_visible) {
+        -92.0
+    } else {
+        -18.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_settle_repaint_only_follows_a_size_change() {
+        let a = egui::vec2(468.0, 640.0);
+        // First pass has nothing to compare against.
+        assert!(!resized_since(None, a));
+        // Idle passes at the same size schedule nothing (no repaint loop).
+        assert!(!resized_since(Some(a), a));
+        assert!(!resized_since(Some(a), a + egui::vec2(0.2, 0.0)));
+        // Any real change, vertical or horizontal, schedules one settle pass.
+        assert!(resized_since(Some(a), egui::vec2(468.0, 700.0)));
+        assert!(resized_since(Some(a), egui::vec2(380.0, 640.0)));
+    }
+
+    #[test]
+    fn resize_settle_repaint_is_requested_once_per_resize() {
+        let ctx = egui::Context::default();
+        let mut last = None;
+        // Returns the repaint delay the pass asked for (`None`: sleep until input).
+        let mut pass = |size: egui::Vec2| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| settle_after_resize(ui.ctx(), &mut last));
+            out.textures_delta.clear();
+            out.viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .min()
+                .filter(|d| *d < Duration::from_secs(60))
+        };
+        let a = egui::vec2(468.0, 640.0);
+        let b = egui::vec2(468.0, 760.0);
+        // The first passes of a fresh context settle egui itself; skip them.
+        pass(a);
+        pass(a);
+        assert_eq!(pass(a), None, "idle at a steady size: no repaint scheduled");
+        assert_eq!(pass(b), Some(RESIZE_SETTLE_REPAINT), "a resize schedules a settle pass");
+        assert_eq!(pass(b), None, "the settle pass itself schedules nothing more");
+        assert_eq!(pass(b), None);
+    }
+
+    #[test]
+    fn flash_progress_tracks_key_and_expiry() {
+        let ctx = egui::Context::default();
+        let mut f = Flash::default();
+        assert!(!f.active(&ctx, "ticket"));
+        assert_eq!(f.progress(&ctx, "ticket"), None);
+
+        f.set("ticket");
+        let p = f.progress(&ctx, "ticket").expect("active right after set");
+        assert!((0.0..1.0).contains(&p));
+        assert!(f.active(&ctx, "ticket"));
+        assert!(!f.active(&ctx, "other"));
+
+        // Expired flash returns None.
+        f.what = Some(("ticket", Instant::now() - Flash::SHOW_FOR - Duration::from_millis(10)));
+        assert_eq!(f.progress(&ctx, "ticket"), None);
+        assert!(!f.active(&ctx, "ticket"));
+    }
+
+    #[test]
+    fn esc_precedence_yields_to_open_popups_and_settings() {
+        let outgoing = Phase::Outgoing {
+            peer_label: "Bob".into(),
+            peer_id: "bob".into(),
+            ringing: true,
+            since: Instant::now(),
+        };
+        assert!(can_escape_fullscreen(true, false, false, false, false, false));
+        // Open right-click menu in fullscreen absorbs Esc instead of exiting fullscreen.
+        assert!(!can_escape_fullscreen(true, false, false, false, false, true));
+        assert!(!can_escape_fullscreen(true, false, false, true, false, false));
+
+        assert!(can_escape_outgoing(&outgoing, false, false, false));
+        // Open settings sheet or dropdown inside settings must not cancel the outgoing call.
+        assert!(!can_escape_outgoing(&outgoing, true, false, false));
+        assert!(!can_escape_outgoing(&outgoing, false, false, true));
+        assert!(!can_escape_outgoing(&outgoing, true, false, true));
+    }
+
+    #[test]
+    fn toast_lift_clears_control_pill_and_visible_fullscreen_controls() {
+        // Home / ringing: low near bottom edge.
+        assert_eq!(toast_lift(false, false, false), -18.0);
+        // Normal call (and F11 voice call without watched video): clears control_pill.
+        assert_eq!(toast_lift(true, false, false), -92.0);
+        // Video fullscreen with controls shown: clears fs_controls.
+        assert_eq!(toast_lift(true, true, true), -92.0);
+        // Video fullscreen with controls auto-hidden: low near bottom edge.
+        assert_eq!(toast_lift(true, true, false), -18.0);
     }
 }

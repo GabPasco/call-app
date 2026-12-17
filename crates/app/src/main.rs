@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! call-app: peer-to-peer voice calls and screen sharing.
 //!
-//! No subcommand starts the GUI. `host` / `join <ticket>` run a voice-only call
-//! in the terminal (useful for testing without the GUI).
+//! No subcommand starts the GUI. `host` / `join <ticket>` run a call in the
+//! terminal, optionally sharing a screen (useful for testing without the GUI).
 
 mod call;
 mod call_log;
@@ -54,7 +54,7 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Print an invite ticket and accept one voice call (terminal only).
+    /// Print an invite ticket and accept incoming calls until everyone leaves (terminal only).
     Host {
         /// Share this screen source once the call starts: an index from `call-app sources`
         /// or part of a window's title.

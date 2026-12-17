@@ -72,7 +72,7 @@ pub struct IncomingCtx {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncomingDecision {
-    /// Show the Accept / Decline prompt.
+    /// Show the Answer / Decline prompt.
     Ring,
     /// Someone in our room let them in: connect without asking.
     JoinMesh,

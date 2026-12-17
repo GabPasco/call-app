@@ -6,6 +6,7 @@
 //!   not hide the window, since nothing could bring it back.
 //! - `Tray::set_status(&status)`: tooltip and in-call menu entries; only
 //!   touches the OS when something changed, so it can run every frame.
+//! - `Tray::set_icon(icon, size)`: swap the picture; `Err` leaves the old one.
 //! - Dropping the `Tray` removes the icon.
 //! - `on_action` runs on the main thread (inside the event loop's message
 //!   dispatch) for clicks and menu picks. It must not block. The OS event
@@ -100,6 +101,11 @@ mod imp {
                     call: None,
                 },
             })
+        }
+
+        pub fn set_icon(&mut self, rgba: Vec<u8>, size: u32) -> anyhow::Result<()> {
+            let icon = tray_icon::Icon::from_rgba(rgba, size, size)?;
+            Ok(self.icon.set_icon(Some(icon))?)
         }
 
         pub fn set_status(&mut self, status: &Status) {
@@ -213,6 +219,10 @@ impl Tray {
         _on_action: impl Fn(Action) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         anyhow::bail!("no system tray support on this platform yet")
+    }
+
+    pub fn set_icon(&mut self, _rgba: Vec<u8>, _size: u32) -> anyhow::Result<()> {
+        Ok(())
     }
 
     pub fn set_status(&mut self, _status: &Status) {}

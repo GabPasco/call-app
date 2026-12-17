@@ -1,30 +1,49 @@
-//! Outgoing / incoming call screens, the in-call view, source picker and stats overlay.
+//! The call screens: the ringing tiles (outgoing and incoming), the in-call board
+//! with its floating control pill, the shared-screen stage, full screen and the
+//! connection-details overlay.
 
 use std::time::{Duration, Instant};
 
 use call_net::PathKind;
 use call_proto::MAX_ROOM_SIZE;
-use call_video::{CaptureSource, SourceKind};
+use call_video::CaptureSource;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, Rect, RichText,
-    Role, Sense, Stroke, StrokeKind, UiBuilder, Vec2, WidgetInfo, pos2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Pos2,
+    Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use super::widgets::{Icon, Kind, ROUND_SLOT, RoundBtn};
-use super::{App, CallSettingsTab, keys, shortcut_text, theme, widgets};
-use crate::call::logic::{format_duration, join_names, normalize_target, short_id};
+use super::home::GAP;
+use super::kit::{self, Palette, Tone};
+use super::settings::device_entries;
+use super::widgets::{self, Icon};
+use super::{App, keys, shortcut_text};
+use crate::call::logic::{format_duration, join_names, short_id};
 use crate::call::{CallInfo, Command, NoticeKind, PeerInfo, PeerStatus, Phase, UiState};
 use crate::firewall::{FixOutcome, Status as FwStatus};
-use crate::config::{
-    SHARE_BITRATE_CHOICES, SHARE_FPS_CHOICES, ShareCodec, ShareResolution, share_bitrate_hint,
-    share_bitrate_label,
-};
 
 /// Incoming calls ignore Enter this long after appearing, so a keypress meant for
 /// something else doesn't answer the call.
 const ACCEPT_KEY_DELAY: Duration = Duration::from_millis(700);
 /// In full screen, the controls hide after the mouse and keyboard rest this long.
-const CONTROLS_IDLE_HIDE: f32 = 2.5;
+const FS_IDLE_HIDE: f32 = 2.5;
+/// Width of the hover toolbar on the shared screen, volume slider included.
+const HOVER_BAR_W: f32 = 228.0;
+/// The shared-screen stage while the first frame decodes. Video overlays (this,
+/// the stream tag, the full-screen backdrop) stay dark in both themes: they sit
+/// on or stand in for the picture, not the board.
+const STAGE_WAIT_FILL: Color32 = Color32::from_rgb(0x20, 0x1b, 0x18);
+/// Height of each compact tile in the people strip under a watched screen.
+const PEOPLE_STRIP_TILE_H: f32 = 76.0;
+/// Inner padding around the people strip so tile focus rings never clip.
+const PEOPLE_STRIP_PAD: f32 = 5.0;
+/// Height kept under the shared screen for the strip of people:
+/// 6 px item_spacing + 2 px gap + 10 px vertical frame margin + 76 px tile + 14 px scrollbar clearance.
+const PEOPLE_STRIP_H: f32 = 6.0 + 2.0 + 2.0 * PEOPLE_STRIP_PAD + PEOPLE_STRIP_TILE_H + 14.0;
+
+/// Maximum height reserved for the watched video stage above the people strip.
+fn watched_stage_max_height(avail_y: f32) -> f32 {
+    (avail_y - PEOPLE_STRIP_H).max(80.0)
+}
 
 /// Largest size that fits `avail` while keeping `img`'s aspect ratio.
 pub fn fit_size(img: Vec2, avail: Vec2) -> Vec2 {
@@ -50,42 +69,6 @@ pub fn quality(ping_ms: Option<u32>, loss_pct: f32) -> Quality {
         Some(p) if p < 150 && loss_pct < 2.0 => Quality::Good,
         Some(p) if p < 300 && loss_pct < 8.0 => Quality::Fair,
         Some(_) => Quality::Poor,
-    }
-}
-
-fn connection_pill(ui: &mut egui::Ui, info: &CallInfo, reconnecting: bool) {
-    if reconnecting {
-        widgets::pill(ui, theme::AMBER, "Reconnecting");
-        return;
-    }
-    let s = &info.stats;
-    let ping = s.ping_ms.or((s.rtt_ms > 0).then_some(s.rtt_ms));
-    let (color, word) = match quality(ping, s.loss_pct) {
-        Quality::Good => (theme::GREEN_TEXT, "Good connection"),
-        Quality::Fair => (theme::AMBER, "Fair connection"),
-        Quality::Poor => (theme::RED_TEXT, "Poor connection"),
-        Quality::Unknown => (theme::TEXT_WEAK, "Measuring connection"),
-    };
-    let ping_text = ping.map(|p| format!(" · {p} ms")).unwrap_or_default();
-    let path_text = path_label(s.path).map(|(l, _)| format!(" · {l}")).unwrap_or_default();
-    let path = match s.path {
-        PathKind::Direct => "Direct peer-to-peer connection.",
-        PathKind::Relay => {
-            "Going through a relay server. Still end-to-end encrypted, but slower and \
-             with limited bandwidth."
-        }
-        PathKind::Unknown => "Finding the best path…",
-    };
-    widgets::pill(ui, color, &format!("{word}{ping_text}{path_text}"))
-        .on_hover_text(format!("{path}\nPacket loss: {:.1} %", s.loss_pct));
-}
-
-/// Short connection-path label and its color; `None` while the path is still unknown.
-fn path_label(path: PathKind) -> Option<(&'static str, egui::Color32)> {
-    match path {
-        PathKind::Direct => Some(("Direct", theme::GREEN_TEXT)),
-        PathKind::Relay => Some(("Relay", theme::AMBER)),
-        PathKind::Unknown => None,
     }
 }
 
@@ -138,821 +121,363 @@ fn firewall_hint(
     }
 }
 
+/// The big ringing card: who, what's happening, and a line under the buttons.
+struct BigTile<'a> {
+    name: &'a str,
+    id: &'a str,
+    sub: String,
+    note: Option<(String, Color32)>,
+    tip: Option<&'a str>,
+}
+
 impl App {
+    /// Seconds for ripple animations, or `None` with reduced motion. Schedules the
+    /// next frame at 30 fps while animating, or 250 ms only when `has_timer` is true.
+    fn anim_t(&self, ui: &Ui, since: Instant, has_timer: bool) -> Option<f32> {
+        let still = self.reduce_motion();
+        if !still {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if has_timer {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        (!still).then(|| since.elapsed().as_secs_f32())
+    }
+
     pub(super) fn outgoing(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut Ui,
         label: &str,
         peer_id: &str,
         ringing: bool,
         since: Instant,
     ) {
-        let still = self.reduce_motion();
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(if still { 250 } else { 33 }));
-        // Short windows get a smaller avatar so Cancel always stays on screen;
-        // the scroll area is a last resort for very short ones.
-        let h = ui.available_height();
-        let compact = h < 560.0;
-        let d = if compact { 72.0 } else { 104.0 };
-        let block = d * 1.9 + 210.0;
-        let top = ((h - block) * 0.4).max(8.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(d * 1.9), Sense::hover());
-                    let t = (!still).then(|| ui.input(|i| i.time) as f32);
-                    if ringing {
-                        widgets::paint_ripples(
-                            ui.painter(),
-                            rect.center(),
-                            d / 2.0,
-                            t,
-                            theme::ACCENT_HI,
-                        );
-                    }
-                    widgets::paint_avatar(ui.painter(), rect.center(), d, label, peer_id, 0.0);
-
-                    // Long names are cut with an ellipsis; hovering shows the full name.
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Calling {label}"))
-                                .size(theme::SIZE_TITLE)
-                                .strong()
-                                .color(theme::TEXT),
-                        )
-                        .truncate(),
-                    );
-                    let status = if ringing { "Ringing" } else { "Connecting" };
-                    ui.label(
-                        RichText::new(format!("{status} · {}", format_duration(since.elapsed())))
-                            .color(theme::TEXT_WEAK),
-                    );
-                    if !ringing {
-                        widgets::hint(
-                            ui,
-                            "Finding a path to your friend. This can take a few seconds.",
-                        );
-                    }
-                    ui.add_space(if compact { 16.0 } else { 28.0 });
-                    let cancel = widgets::btn_sized(
-                        ui,
-                        Kind::Danger,
-                        Some(Icon::HangUp),
-                        "Cancel",
-                        Vec2::new(160.0, 42.0),
-                    )
-                    .on_hover_text("Esc");
-                    if cancel.clicked() {
-                        self.send(Command::Cancel);
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let w = 120.0;
-                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                        widgets::kbd(ui, "Esc");
-                        widgets::hint(ui, "to cancel");
-                    });
-                });
-            });
+        let pal = kit::palette(ui.ctx());
+        let t = self.anim_t(ui, since, true);
+        let tile = BigTile {
+            name: label,
+            id: peer_id,
+            sub: format!(
+                "{}… {}",
+                if ringing { "Ringing" } else { "Connecting" },
+                format_duration(since.elapsed())
+            ),
+            note: (!ringing).then(|| {
+                (
+                    "Finding a path to your friend. This can take a few seconds.".to_string(),
+                    pal.weak,
+                )
+            }),
+            tip: None,
+        };
+        let cancel = [("Cancel", Icon::HangUp, Tone::Stop, "Esc")];
+        if big_tile(ui, pal, &tile, t, ringing, &cancel).is_some() {
+            self.send(Command::Cancel);
+        }
     }
 
-    pub(super) fn incoming_modal(
-        &mut self,
-        ctx: &egui::Context,
-        peer_name: &str,
-        peer_id: &str,
-        room_peers: &[String],
-    ) {
-        let still = self.reduce_motion();
-        ctx.request_repaint_after(Duration::from_millis(if still { 250 } else { 33 }));
+    pub(super) fn incoming(&mut self, ui: &mut Ui, name: &str, peer_id: &str, room: &[String]) {
+        let pal = kit::palette(ui.ctx());
         let since = self.incoming_since.unwrap_or_else(Instant::now);
+        let t = self.anim_t(ui, since, false);
         let is_contact = self.shared.config().is_contact(peer_id);
-        let mut decision: Option<bool> = None;
-
-        egui::Modal::new(egui::Id::unique("incoming_call"))
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_HI))
-                    .corner_radius(CornerRadius::same(18))
-                    .inner_margin(Margin::same(28))
-                    .shadow(ctx.global_style().visuals.window_shadow),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(340.0);
-                ui.vertical_centered(|ui| {
-                    let d = 84.0;
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), d * 1.6),
-                        Sense::hover(),
-                    );
-                    let t = (!still).then(|| ui.input(|i| i.time) as f32);
-                    widgets::paint_ripples(
-                        ui.painter(),
-                        rect.center(),
-                        d / 2.0,
-                        t,
-                        theme::GREEN_TEXT,
-                    );
-                    widgets::paint_avatar(ui.painter(), rect.center(), d, peer_name, peer_id, 0.0);
-
-                    ui.label(
-                        RichText::new(peer_name)
-                            .size(22.0)
-                            .strong()
-                            .color(theme::TEXT),
-                    );
-                    if room_peers.is_empty() {
-                        ui.label(RichText::new("is calling you").color(theme::TEXT_WEAK));
-                    } else {
-                        ui.label(
-                            RichText::new("is inviting you to a group call")
-                                .color(theme::TEXT_WEAK),
-                        );
-                        ui.label(
-                            RichText::new(format!("With {}", join_names(room_peers, 3)))
-                                .size(theme::SIZE_SMALL)
-                                .color(theme::ACCENT_HI),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let w = 200.0;
-                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                        if is_contact {
-                            widgets::status_line(
-                                ui,
-                                Icon::Check,
-                                theme::GREEN_TEXT,
-                                "In your contacts",
-                            );
-                        } else {
-                            widgets::status_line(
-                                ui,
-                                Icon::Info,
-                                theme::TEXT_WEAK,
-                                "Not in your contacts",
-                            );
-                        }
-                    });
-                    ui.label(
-                        RichText::new(short_id(peer_id))
-                            .monospace()
-                            .size(11.5)
-                            .color(theme::TEXT_WEAK),
-                    )
-                    .on_hover_text(peer_id);
-                    ui.add_space(20.0);
-                    ui.horizontal(|ui| {
-                        let bw = 148.0;
-                        let total = 2.0 * bw + ui.spacing().item_spacing.x;
-                        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-                        let size = Vec2::new(bw, 42.0);
-                        if widgets::btn_sized(ui, Kind::Danger, Some(Icon::HangUp), "Decline", size)
-                            .on_hover_text("Esc")
-                            .clicked()
-                        {
-                            decision = Some(false);
-                        }
-                        if widgets::btn_sized(ui, Kind::Success, Some(Icon::Phone), "Accept", size)
-                            .on_hover_text("Enter")
-                            .clicked()
-                        {
-                            decision = Some(true);
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let w = 250.0;
-                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                        widgets::kbd(ui, "Enter");
-                        widgets::hint(ui, "accept");
-                        ui.add_space(6.0);
-                        widgets::kbd(ui, "Esc");
-                        widgets::hint(ui, "decline");
-                    });
-                });
-            });
-
-        // Keyboard answers. Clicking outside the dialog does nothing on purpose.
-        if decision.is_none() {
-            ctx.input_mut(|i| {
-                if i.consume_key(Modifiers::NONE, Key::Escape) {
-                    decision = Some(false);
-                } else if since.elapsed() > ACCEPT_KEY_DELAY
-                    && i.consume_key(Modifiers::NONE, Key::Enter)
-                {
-                    decision = Some(true);
-                }
-            });
-        }
-        match decision {
-            Some(true) => self.send(Command::Accept),
-            Some(false) => self.send(Command::Decline),
+        let sid = short_id(peer_id);
+        let tile = BigTile {
+            name,
+            id: peer_id,
+            sub: if room.is_empty() {
+                "is calling you".to_string()
+            } else {
+                format!("invites you · with {}", join_names(room, 3))
+            },
+            note: Some(if is_contact {
+                (format!("In your contacts · {sid}"), pal.go_text)
+            } else {
+                (format!("Not in your contacts · {sid}"), pal.weak)
+            }),
+            tip: Some(peer_id),
+        };
+        let buttons = [
+            ("Decline", Icon::HangUp, Tone::Stop, "Esc"),
+            ("Answer", Icon::Phone, Tone::Go, "Enter"),
+        ];
+        match big_tile(ui, pal, &tile, t, true, &buttons) {
+            Some(0) => self.send(Command::Decline),
+            Some(_) => self.send(Command::Accept),
             None => {}
         }
     }
 
-    pub(super) fn in_call(&mut self, ui: &mut egui::Ui, state: &UiState, fullscreen: bool) {
+    /// Enter answers (after a short delay, when no button like "Decline" has focus);
+    /// Esc declines.
+    pub(super) fn incoming_keys(&mut self, ctx: &egui::Context) {
+        let ready = self
+            .incoming_since
+            .is_some_and(|t| t.elapsed() > ACCEPT_KEY_DELAY);
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        if incoming_enter_accepts(ready, nothing_focused)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        {
+            self.send(Command::Accept);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.send(Command::Decline);
+        }
+    }
+
+    pub(super) fn in_call(&mut self, ui: &mut Ui, state: &UiState, fullscreen: bool) {
+        let pal = kit::palette(ui.ctx());
         let ctx = ui.ctx().clone();
-        // Timer, level rings and stats move continuously.
-        ctx.request_repaint_after(Duration::from_millis(50));
         let Some(info) = state.call.clone() else {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.centered_and_justified(|ui| widgets::spinner(ui, 28.0, theme::ACCENT_HI));
-            });
+            ctx.request_repaint_after(Duration::from_millis(50));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(pal.bg))
+                .show(ui, |ui| {
+                    ui.centered_and_justified(|ui| widgets::spinner(ui, 28.0, pal.accent_text));
+                });
             return;
         };
-        let reconnecting = matches!(state.phase, Phase::Reconnecting { .. });
         self.track_relay(&ctx, &info);
         self.update_remote_texture(&ctx, &info);
-        let fullscreen = fullscreen && self.remote_video.texture().is_some();
-
-        if fullscreen {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(Color32::BLACK))
-                .show(ui, |ui| {
-                    self.remote_view(ui, &info, true);
-                });
-            self.fullscreen_status(&ctx, state, &info);
-            // Controls show on mouse movement or any key, and stay while a keyboard
-            // user has one focused or a popup (Audio) is open.
-            let pointer_idle = ctx.input(|i| i.pointer.time_since_last_movement());
-            let key_idle = self.key_activity.elapsed().as_secs_f32();
-            let keyboard_last = key_idle < pointer_idle;
-            let focused = ctx.memory(|m| m.focused().is_some());
-            let over_controls = ctx.pointer_hover_pos().is_some_and(|p| {
-                self.fs_controls_rect
-                    .is_some_and(|r| r.expand(12.0).contains(p))
-                    || self
-                        .fs_status_rect
-                        .is_some_and(|r| r.expand(12.0).contains(p))
-            });
-            let show = pointer_idle < CONTROLS_IDLE_HIDE
-                || over_controls
-                || !info.incoming_joins.is_empty()
-                || key_idle < CONTROLS_IDLE_HIDE
-                || (keyboard_last && focused)
-                || egui::Popup::is_any_open(&ctx)
-                || self.call_settings_open
-                || self.picker_open
-                || self.invite_open;
-            if show {
-                ctx.request_repaint_after(Duration::from_millis(250));
-                let area = egui::Area::new(egui::Id::unique("fs_controls"))
-                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
-                    .order(egui::Order::Foreground)
-                    .show(&ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(theme::SURFACE.gamma_multiply(0.92))
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(CornerRadius::same(20))
-                            .inner_margin(Margin::symmetric(16, 10))
-                            .show(ui, |ui| self.call_controls(ui, &info, reconnecting, true));
-                    });
-                self.fs_controls_rect = Some(area.response.rect);
-            } else {
-                self.fs_controls_rect = None;
-                ctx.set_cursor_icon(egui::CursorIcon::None);
-                // Hidden controls shouldn't keep focus (Space would press an invisible button).
-                if let Some(id) = ctx.memory(|m| m.focused()) {
-                    ctx.memory_mut(|m| m.surrender_focus(id));
-                }
-            }
-        } else {
-            egui::Panel::bottom("call_controls")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::SURFACE)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .inner_margin(Margin::symmetric(16, 12)),
-                )
-                .show_separator_line(false)
-                .show(ui, |ui| self.call_controls(ui, &info, reconnecting, false));
-
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin {
-                    left: 20,
-                    right: 20,
-                    top: 4,
-                    bottom: 16,
-                }))
-                .show(ui, |ui| {
-                    self.call_header(ui, &info, reconnecting);
-                    ui.add_space(8.0);
-                    self.call_banners(ui, state, &info);
-                    self.remote_view(ui, &info, false);
-                });
-        }
-
-        if self.call_settings_open {
-            self.call_settings_panel(&ctx, state, &info, reconnecting, fullscreen);
-        } else {
-            self.call_settings_rect = None;
-        }
-
-        if self.picker_open {
-            self.source_picker(&ctx, &info);
-        }
-
-        if self.invite_open {
-            self.invite_modal(&ctx, state, &info);
-        }
-    }
-
-    /// Full screen hides the header and banners, so the states that need
-    /// attention (reconnecting, sharing, audio trouble, mute, deafen) float at the top.
-    fn fullscreen_status(&mut self, ctx: &egui::Context, state: &UiState, info: &CallInfo) {
-        let reconnect_left = match state.phase {
-            Phase::Reconnecting { deadline } => {
-                Some(deadline.saturating_duration_since(Instant::now()).as_secs())
-            }
-            _ => None,
-        };
-        let single_peer_muted = (!info.is_group())
-            .then(|| info.peers.first().filter(|p| p.muted))
-            .flatten();
-        let any = reconnect_left.is_some()
-            || !info.incoming_joins.is_empty()
-            || info.sharing.is_some()
-            || info.share_starting
-            || info.audio_error.is_some()
-            || info.deafened
-            || info.muted
-            || single_peer_muted.is_some();
-        if !any {
-            self.fs_status_rect = None;
+        if fullscreen && info.watched().is_some() && self.remote_video.texture().is_some() {
+            self.fullscreen(ui, pal, state, &info);
             return;
         }
-        let area = egui::Area::new(egui::Id::unique("fs_status"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::SURFACE.gamma_multiply(0.92))
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(18))
-                    .inner_margin(Margin::symmetric(14, 6))
-                    .show(ui, |ui| {
-                        ui.set_max_width((ctx.content_rect().width() - 64.0).max(240.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if let Some(left) = reconnect_left {
-                                widgets::spinner(ui, 14.0, theme::AMBER);
-                                ui.label(
-                                    RichText::new(format!("Reconnecting… {left} s"))
-                                        .strong()
-                                        .color(theme::AMBER),
-                                );
-                            }
-                            for join in &info.incoming_joins {
-                                let is_contact = self.shared.config().is_contact(&join.peer_id);
-                                let sid = short_id(&join.peer_id);
-                                ui.push_id(&join.peer_id, |ui| {
-                                    widgets::icon(ui, Icon::Phone, 15.0, theme::ACCENT_HI);
-                                    let label = if is_contact {
-                                        format!("{} wants to join", join.peer_name)
-                                    } else {
-                                        format!(
-                                            "{} ({sid} · Not in contacts) wants to join",
-                                            join.peer_name
-                                        )
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&label)
-                                                .strong()
-                                                .color(theme::TEXT),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{} · {sid}", join.peer_name));
-                                    let add = ui
-                                        .add_enabled_ui(!info.is_full(), |ui| {
-                                            widgets::btn(
-                                                ui,
-                                                Kind::Success,
-                                                Some(Icon::UserPlus),
-                                                "Add to call",
-                                            )
-                                        })
-                                        .inner
-                                        .on_disabled_hover_text("This call is full");
-                                    if add.clicked() {
-                                        self.send(Command::AcceptJoin(join.peer_id.clone()));
-                                    }
-                                    if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked()
-                                    {
-                                        self.send(Command::DeclineJoin(join.peer_id.clone()));
-                                    }
-                                });
-                            }
-                            if let Some(src) = &info.sharing {
-                                widgets::icon(ui, Icon::ShareScreen, 16.0, theme::RED_TEXT);
-                                let text = sharing_text(
-                                    "Sharing",
-                                    src,
-                                    info.sharing_resolution,
-                                    info.sharing_fps,
-                                    info.sharing_audio,
-                                );
-                                ui.add(
-                                    egui::Label::new(RichText::new(&text).color(theme::TEXT))
-                                        .truncate(),
-                                )
-                                .on_hover_text(sharing_hover(text, info, self.hide_self()));
-                                if widgets::btn(ui, Kind::Secondary, Some(Icon::Switch), "Switch")
-                                    .on_hover_text("Switch to another screen or window")
-                                    .clicked()
-                                {
-                                    self.open_source_picker(ctx, info.sharing_source.clone());
-                                }
-                                let stop = widgets::btn(ui, Kind::Danger, None, "Stop sharing")
-                                    .on_hover_text(shortcut_text(ctx, &keys::SHARE));
-                                if stop.clicked() {
-                                    self.send(Command::StopShare);
-                                }
-                            } else if info.share_starting {
-                                widgets::spinner(ui, 14.0, theme::ACCENT_HI);
-                                ui.label("Starting screen share…");
-                            }
-                            if let Some(e) = &info.audio_error {
-                                widgets::status_line(
-                                    ui,
-                                    Icon::Warning,
-                                    theme::RED_TEXT,
-                                    "Audio unavailable",
-                                )
-                                .on_hover_text(format!("{e}\nPick another device under Settings."));
-                            }
-                            if info.deafened {
-                                widgets::status_line(
-                                    ui,
-                                    Icon::HeadphonesOff,
-                                    theme::RED_TEXT,
-                                    "Deafened",
-                                )
-                                .on_hover_text(shortcut_text(ctx, &keys::DEAFEN));
-                            } else if info.muted {
-                                widgets::status_line(
-                                    ui,
-                                    Icon::MicOff,
-                                    theme::RED_TEXT,
-                                    "You're muted",
-                                )
-                                .on_hover_text(shortcut_text(ctx, &keys::MUTE));
-                            }
-                            if let Some(peer) = single_peer_muted {
-                                widgets::status_line(
-                                    ui,
-                                    Icon::MicOff,
-                                    theme::TEXT_WEAK,
-                                    &format!("{} is muted", peer.name),
-                                );
-                            }
-                        });
-                    });
+        self.fs_controls_rect = None;
+
+        let mut any_level_active = false;
+        egui::Panel::bottom("call_pill")
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 6,
+                bottom: 14,
+            }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                any_level_active |= self.control_pill(ui, pal, state, &info);
             });
-        self.fs_status_rect = Some(area.response.rect);
-    }
 
-    fn update_remote_texture(&mut self, ctx: &egui::Context, info: &CallInfo) {
-        let watched_id = info.watched().map(|p| p.id.as_str());
-        if watched_id != self.remote_video_peer.as_deref() {
-            self.remote_video.clear();
-            self.remote_video_peer = watched_id.map(str::to_string);
-        }
-        if watched_id.is_none() {
-            return;
-        }
-        if let Some(frame) = self.shared.frame.take() {
-            self.remote_video.update(ctx, &frame);
-        }
-    }
-
-    fn call_header(&mut self, ui: &mut egui::Ui, info: &CallInfo, reconnecting: bool) {
-        let narrow = ui.available_width() < 720.0;
-        let single_peer = (!info.is_group()).then(|| info.peers.first()).flatten();
-        let status = |ui: &mut egui::Ui| {
-            connection_pill(ui, info, reconnecting);
-            if info.is_group() {
-                widgets::pill(
-                    ui,
-                    theme::ACCENT_HI,
-                    &format!("{} / {MAX_ROOM_SIZE}", info.size()),
-                )
-                .on_hover_text(format!(
-                    "{} people in this call (up to {MAX_ROOM_SIZE})",
-                    info.size()
-                ));
-            }
-            if info.deafened {
-                widgets::icon_pill(ui, Icon::HeadphonesOff, theme::RED_TEXT, "Deafened");
-            }
-            if let Some(peer) = single_peer
-                && peer.muted
-            {
-                widgets::icon_pill(ui, Icon::MicOff, theme::RED_TEXT, "Muted");
-            }
-        };
-        ui.horizontal(|ui| {
-            if let Some(peer) = single_peer {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-                widgets::paint_avatar(
-                    ui.painter(),
-                    rect.center(),
-                    40.0,
-                    &peer.name,
-                    &peer.id,
-                    peer.audio_level.max(info.output_level).sqrt(),
-                );
-            }
-            let title = info.title();
-            ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() * 0.4).clamp(120.0, 280.0));
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(3.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&title)
-                            .size(18.0)
-                            .strong()
-                            .color(theme::TEXT),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&title);
-                ui.label(
-                    RichText::new(format_duration(info.started.elapsed()))
-                        .monospace()
-                        .color(theme::TEXT_WEAK),
-                );
-            });
-            ui.add_space(8.0);
-            if !narrow {
-                status(ui);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let pin_kind = if self.always_on_top {
-                    Kind::Primary
-                } else {
-                    Kind::Secondary
-                };
-                let pin_tip = if self.always_on_top {
-                    "Unpin window (stop keeping on top)"
-                } else {
-                    "Keep window on top"
-                };
-                if widgets::icon_btn(ui, pin_kind, Icon::Pin, pin_tip).clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.set_always_on_top(&ctx, !self.always_on_top);
-                }
-
-                let can_add = !info.is_full() && !reconnecting;
-                let add_resp = ui
-                    .add_enabled_ui(can_add, |ui| {
-                        if narrow {
-                            widgets::icon_btn(ui, Kind::Secondary, Icon::UserPlus, "Add people")
-                        } else {
-                            widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "+ Add")
-                        }
-                    })
-                    .inner
-                    .on_hover_text(format!(
-                        "Invite someone to this call ({} / {MAX_ROOM_SIZE})",
-                        info.size()
-                    ))
-                    .on_disabled_hover_text(if info.is_full() {
-                        "This call is full"
-                    } else {
-                        "Wait for the call to reconnect"
-                    });
-                if add_resp.clicked() {
-                    self.open_invite_modal();
-                }
-
-                if let Some(peer) = single_peer {
-                    let save = |ui: &mut egui::Ui| {
-                        if narrow {
-                            widgets::icon_btn(ui, Kind::Secondary, Icon::UserPlus, "Save contact")
-                        } else {
-                            widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "Save contact")
-                        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 4,
+            }))
+            .show(ui, |ui| {
+                self.call_header(ui, pal, state, &info);
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                self.call_banners(ui, pal, state, &info);
+                let board = ui.available_rect_before_wrap();
+                if info.watched().is_some() {
+                    self.sharer_chips(ui, pal, &info);
+                    let avail = ui.available_size();
+                    let max_h = watched_stage_max_height(avail.y);
+                    // The picture and the people under it sit together, centered,
+                    // instead of the picture floating in the middle of a tall gap.
+                    let h = match self.remote_video.texture() {
+                        Some((_, size)) => fit_size(size, vec2(avail.x, max_h)).y.clamp(80.0, max_h),
+                        None => max_h,
                     };
-                    if self.shared.config().is_contact(&peer.id) {
-                        widgets::status_line(ui, Icon::Check, theme::TEXT_WEAK, "In contacts");
-                    } else if save(ui)
-                        .on_hover_text("Save contact: call them later without an invite code")
-                        .clicked()
-                    {
-                        let (name, id) = (peer.name.clone(), peer.id.clone());
-                        self.shared.edit_config(|c| {
-                            c.upsert_contact(&name, &id);
+                    ui.add_space(((max_h - h) / 2.0).max(0.0));
+                    let (area, _) = ui.allocate_exact_size(vec2(avail.x, h), Sense::hover());
+                    self.video_stage(ui, pal, area, &info, false);
+                    ui.add_space(2.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("people_strip")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(Margin::same(PEOPLE_STRIP_PAD as i8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        any_level_active |= self.people(
+                                            ui,
+                                            pal,
+                                            state,
+                                            &info,
+                                            vec2(96.0, PEOPLE_STRIP_TILE_H),
+                                            None,
+                                        );
+                                    });
+                                });
                         });
-                        self.shared
-                            .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
+                                any_level_active |= self.people_board(ui, pal, state, &info);
+                            });
+                        });
+                }
+                if self.show_stats {
+                    let at = Rect::from_min_size(board.min + vec2(8.0, 8.0), vec2(264.0, board.height() - 16.0));
+                    if stats_overlay_area(&ctx, pal, &info, at) {
+                        self.set_show_stats(false);
                     }
                 }
             });
-        });
-        if narrow {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(4.0);
-                status(ui);
-            });
-        }
+
+        // Drive live rings at 20 fps while audio or pending animations are active;
+        // back off to 250 ms during quiet calls (decoded video frames already trigger
+        // their own repaints, and Settings' mic meter schedules its own 50 ms tick).
+        let any_pending = info.peers.iter().any(|p| !p.is_connected());
+        let fast_tick = any_level_active || (any_pending && kit::motion_on(ui));
+        ctx.request_repaint_after(Duration::from_millis(if fast_tick { 50 } else { 250 }));
     }
 
-    fn call_banners(&mut self, ui: &mut egui::Ui, state: &UiState, info: &CallInfo) {
+    /// Title, link quality, timer, pin and settings.
+    fn call_header(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            let right_w = 208.0;
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - right_w).max(110.0));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let title = info.title();
+                ui.add(egui::Label::new(RichText::new(&title).size(19.0).strong().color(pal.text)).truncate().show_tooltip_when_elided(false))
+                    .on_hover_text(&title);
+                let (color, text, tip) = connection_summary(pal, state, info);
+                let reconnecting = matches!(state.phase, Phase::Reconnecting { .. });
+                kit::dot_label_pulsing(ui, color, &text, pal.weak, reconnecting).on_hover_text(tip);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let tip = format!("Settings ({})", shortcut_text(&ctx, &keys::SETTINGS));
+                if kit::round(ui, pal, Icon::Sliders, Tone::Plain, 34.0, &tip, 0.0).clicked() {
+                    self.toggle_settings();
+                }
+                self.pin_button(ui, pal, 34.0);
+                let (tone, verb) = if self.show_stats { (Tone::Accent, "Hide") } else { (Tone::Ghost, "Show") };
+                let tip = format!("{verb} connection details ({})", shortcut_text(&ctx, &keys::STATS));
+                if kit::round(ui, pal, Icon::Stats, tone, 34.0, &tip, 0.0).clicked() {
+                    self.set_show_stats(!self.show_stats);
+                }
+                egui::Frame::new()
+                    .fill(pal.raised)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(call_timer(info)).monospace().size(13.5).color(pal.text));
+                    })
+                    .response
+                    .on_hover_text("Time in this call");
+            });
+        });
+    }
+
+    /// Strips for everything in a call that needs attention.
+    fn call_banners(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) {
+        let ctx = ui.ctx().clone();
         for join in &info.incoming_joins {
             let is_contact = self.shared.config().is_contact(&join.peer_id);
             let sid = short_id(&join.peer_id);
+            let text = if is_contact {
+                format!("{} wants to join", join.peer_name)
+            } else {
+                format!("{} ({sid} · Not in contacts) wants to join", join.peer_name)
+            };
+            let tip = format!("{} · {sid}", join.peer_name);
             ui.push_id(&join.peer_id, |ui| {
-                widgets::banner(ui, theme::ACCENT.linear_multiply(0.22), |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::btn(ui, Kind::Secondary, None, "Decline").clicked() {
-                            self.send(Command::DeclineJoin(join.peer_id.clone()));
-                        }
-                        let add = ui
-                            .add_enabled_ui(!info.is_full(), |ui| {
-                                widgets::btn(
-                                    ui,
-                                    Kind::Success,
-                                    Some(Icon::UserPlus),
-                                    "Add to call",
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text("This call is full");
-                        if add.clicked() {
-                            self.send(Command::AcceptJoin(join.peer_id.clone()));
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            widgets::icon(ui, Icon::Phone, 16.0, theme::ACCENT_HI);
-                            let text = if is_contact {
-                                format!("{} wants to join the call", join.peer_name)
-                            } else {
-                                format!(
-                                    "{} ({sid} · Not in contacts) wants to join the call",
-                                    join.peer_name
-                                )
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&text).strong().color(theme::TEXT),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(format!("{} · {sid}", join.peer_name));
-                        });
-                    });
+                kit::strip_tip(ui, pal, pal.accent_text, Icon::UserPlus, &text, &tip, |ui| {
+                    if kit::button(ui, pal, Tone::Ghost, None, "Decline", vec2(0.0, 26.0)).clicked() {
+                        self.send(Command::DeclineJoin(join.peer_id.clone()));
+                    }
+                    let add = ui
+                        .add_enabled_ui(!info.is_full(), |ui| {
+                            kit::button(ui, pal, Tone::Go, None, "Let in", vec2(0.0, 26.0))
+                        })
+                        .inner
+                        .on_disabled_hover_text("This call is full");
+                    if add.clicked() {
+                        self.send(Command::AcceptJoin(join.peer_id.clone()));
+                    }
                 });
             });
-            ui.add_space(8.0);
         }
         if let Phase::Reconnecting { deadline } = state.phase {
             let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-            widgets::banner(ui, theme::AMBER.linear_multiply(0.22), |ui| {
-                ui.horizontal(|ui| {
-                    widgets::spinner(ui, 16.0, theme::AMBER);
-                    ui.label(
-                        RichText::new("Connection lost. Reconnecting…")
-                            .strong()
-                            .color(theme::TEXT),
-                    );
-                    widgets::hint(ui, &format!("giving up in {left} s"));
-                });
-            });
-            ui.add_space(8.0);
+            kit::strip(ui, pal, pal.warn, Icon::Refresh, &format!("Connection lost. Reconnecting… giving up in {left} s"), |_| {});
         }
         if let Some(src) = &info.sharing {
-            widgets::banner(ui, theme::RED.linear_multiply(0.9), |ui| {
-                // Lay out the right-hand actions first so the truncated title gets
-                // the exact remaining width and never clips buttons on narrow windows.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let ctx = ui.ctx().clone();
-                    let stop = egui::Button::new(
-                        RichText::new("Stop sharing").strong().color(theme::RED),
-                    )
-                    .fill(Color32::WHITE)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(0.0, 28.0));
-                    if ui
-                        .add(stop)
-                        .on_hover_text(shortcut_text(&ctx, &keys::SHARE))
-                        .clicked()
-                    {
-                        self.send(Command::StopShare);
-                    }
-                    let switch = egui::Button::new(
-                        RichText::new("Switch").strong().color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_black_alpha(64))
-                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(80)))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(0.0, 28.0));
-                    if ui
-                        .add(switch)
-                        .on_hover_text("Switch to another screen or window")
-                        .clicked()
-                    {
-                        self.open_source_picker(&ctx, info.sharing_source.clone());
-                    }
-                    let sound_label = if info.sharing_audio {
-                        "Sound on"
-                    } else {
-                        "Sound off"
-                    };
-                    let sound_tip = if info.sharing_audio {
-                        "Stop sharing audio (video keeps running)"
-                    } else {
-                        "Share audio along with your screen (video keeps running)"
-                    };
-                    let sound = egui::Button::new(
-                        RichText::new(sound_label).color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_black_alpha(if info.sharing_audio {
-                        80
-                    } else {
-                        40
-                    }))
-                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(80)))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(0.0, 28.0));
-                    if ui.add(sound).on_hover_text(sound_tip).clicked() {
-                        let next = !info.sharing_audio;
-                        self.shared.edit_config(|c| c.share_audio = next);
-                        self.send(Command::ApplyShareSettings);
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        widgets::icon(ui, Icon::ShareScreen, 18.0, Color32::WHITE);
-                        let mut text = sharing_text(
-                            "You're sharing",
-                            src,
-                            info.sharing_resolution,
-                            info.sharing_fps,
-                            info.sharing_audio,
-                        );
-                        if info.is_group() {
-                            text.push_str(&format!(" · {} watching", info.share_watchers));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&text).strong().color(Color32::WHITE),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(sharing_hover(text, info, self.hide_self()));
-                    });
-                });
+            let mut text = sharing_text(
+                "You're sharing",
+                src,
+                info.sharing_resolution,
+                info.sharing_fps,
+                info.sharing_audio,
+            );
+            if info.is_group() {
+                text.push_str(&format!(" · {} watching", info.share_watchers));
+            }
+            let hover = sharing_hover(text.clone(), info, self.hide_self());
+            kit::strip_tip(ui, pal, pal.accent_text, Icon::ShareScreen, &text, &hover, |ui| {
+                let stop = kit::button(ui, pal, Tone::Stop, None, "Stop", vec2(0.0, 26.0))
+                    .on_hover_text(format!("Stop sharing ({})", shortcut_text(&ctx, &keys::SHARE)));
+                if stop.clicked() {
+                    self.send(Command::StopShare);
+                }
+                if kit::button(ui, pal, Tone::Ghost, Some(Icon::Switch), "Switch", vec2(0.0, 26.0))
+                    .on_hover_text("Share another screen or window")
+                    .clicked()
+                {
+                    self.open_source_picker(&ctx, info.sharing_source.clone());
+                }
+                let (icon, tone, tip) = if info.sharing_audio {
+                    (Icon::Volume, Tone::Ghost, "Stop sharing sound (the picture keeps going)")
+                } else {
+                    (Icon::VolumeOff, Tone::Ghost, "Share sound too (the picture keeps going)")
+                };
+                if kit::round(ui, pal, icon, tone, 26.0, tip, 0.0).clicked() {
+                    let next = !info.sharing_audio;
+                    self.shared.edit_config(|c| c.share_audio = next);
+                    self.send(Command::ApplyShareSettings);
+                }
             });
-            ui.add_space(8.0);
         } else if info.share_starting {
-            widgets::banner(ui, theme::SURFACE_HI, |ui| {
-                ui.horizontal(|ui| {
-                    widgets::spinner(ui, 16.0, theme::ACCENT_HI);
-                    ui.label("Starting screen share…");
-                });
+            kit::strip(ui, pal, pal.weak, Icon::ShareScreen, "Starting your screen share…", |ui| {
+                widgets::spinner(ui, 14.0, pal.accent_text);
             });
-            ui.add_space(8.0);
+        }
+        if info.watched().is_none() {
+            let sharers: Vec<&PeerInfo> = info.sharers().collect();
+            if let Some(first) = sharers.first() {
+                let text = if sharers.len() == 1 {
+                    format!("{} is sharing their screen", first.name)
+                } else {
+                    format!("{} people are sharing their screens", sharers.len())
+                };
+                let id = first.id.clone();
+                kit::strip(ui, pal, pal.accent_text, Icon::Screen, &text, |ui| {
+                    if kit::button(ui, pal, Tone::Accent, None, "Watch", vec2(0.0, 26.0)).clicked() {
+                        self.send(Command::WatchShare(Some(id)));
+                    }
+                });
+            }
         }
         if let Some(e) = &info.audio_error {
-            widgets::banner(ui, theme::RED.linear_multiply(0.18), |ui| {
-                ui.horizontal(|ui| {
-                    widgets::icon(ui, Icon::Warning, 18.0, theme::RED_TEXT);
-                    let retry_w = 120.0;
-                    ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - retry_w).max(160.0));
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Your microphone or speaker couldn't start")
-                                    .color(theme::TEXT),
-                            )
-                            .wrap(),
-                        )
-                        .on_hover_text(e.as_str());
-                        widgets::hint(
-                            ui,
-                            "Try again, or pick another device under Settings below.",
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::btn(ui, Kind::Secondary, None, "Try again")
-                            .on_hover_text("Restart audio with the current devices")
-                            .clicked()
-                        {
-                            self.send(Command::RestartAudio);
-                        }
-                    });
-                });
-            });
-            ui.add_space(8.0);
+            kit::strip_detail(
+                ui,
+                pal,
+                pal.stop_text,
+                Icon::Warning,
+                "Your microphone or speaker couldn't start",
+                "Try again, or pick another device in Settings.",
+                |ui| {
+                    if kit::button(ui, pal, Tone::Plain, None, "Try again", vec2(0.0, 26.0))
+                        .on_hover_text("Restart audio with the current devices")
+                        .clicked()
+                    {
+                        self.send(Command::RestartAudio);
+                    }
+                },
+            )
+            .on_hover_text(e.as_str());
         }
-        self.firewall_banner(ui);
+        self.firewall_strip(ui, pal);
     }
 
     /// Follows how long the call has been relayed and, after a while, reads the
@@ -987,7 +512,7 @@ impl App {
             .is_some_and(|t| t.elapsed() >= FIREWALL_HINT_AFTER)
     }
 
-    fn firewall_banner(&mut self, ui: &mut egui::Ui) {
+    fn firewall_strip(&mut self, ui: &mut Ui, pal: &Palette) {
         let hint = firewall_hint(
             self.relayed_long() && !self.firewall_dismissed,
             self.firewall_check.value.as_ref(),
@@ -1001,14 +526,14 @@ impl App {
                 "So this call goes through a slower relay server. Allowing it needs \
                  administrator approval."
                     .to_string(),
-                Some("Allow in firewall"),
+                Some("Allow"),
             ),
             FirewallHint::Offer { blocked: false } => (
                 "This call is going through a relay server",
                 "That limits screen-share quality. Allowing call-app in Windows Firewall \
                  can help a direct connection form (needs administrator approval)."
                     .to_string(),
-                Some("Allow in firewall"),
+                Some("Allow"),
             ),
             FirewallHint::Fixing => (
                 "Updating Windows Firewall…",
@@ -1034,1880 +559,1238 @@ impl App {
             ),
         };
         let ctx = ui.ctx().clone();
-        widgets::banner(ui, theme::AMBER.linear_multiply(0.22), |ui| {
-            ui.horizontal(|ui| {
-                if hint == FirewallHint::Fixing {
-                    widgets::spinner(ui, 16.0, theme::AMBER);
-                } else {
-                    widgets::icon(ui, Icon::Warning, 18.0, theme::AMBER);
-                }
-                let buttons_w = if action.is_some() { 190.0 } else { 44.0 };
-                ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - buttons_w).max(160.0));
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(
-                        egui::Label::new(RichText::new(title).strong().color(theme::TEXT)).wrap(),
-                    );
-                    widgets::hint(ui, &detail);
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if hint != FirewallHint::Fixing
-                        && widgets::icon_btn(ui, Kind::Ghost, Icon::Close, "Dismiss").clicked()
-                    {
-                        self.firewall_dismissed = true;
-                    }
-                    if let Some(label) = action
-                        && widgets::btn(ui, Kind::Primary, None, label)
-                            .on_hover_text("Adds an inbound UDP rule for this app only")
-                            .clicked()
-                    {
-                        self.firewall_fix.value = None;
-                        self.firewall_fix.start(&ctx, || {
-                            let exe = crate::update::exe_path().map_err(|e| format!("{e:#}"))?;
-                            crate::firewall::request_allow(&exe).map_err(|e| format!("{e:#}"))
-                        });
-                    }
-                });
-            });
-        });
-        ui.add_space(8.0);
-    }
-
-    fn remote_view(&mut self, ui: &mut egui::Ui, info: &CallInfo, fullscreen: bool) {
-        let watched = info.watched().cloned();
-        let sharers: Vec<&PeerInfo> = info.sharers().collect();
-
-        // When watching a share in a group (or when multiple people are sharing), show a
-        // compact 1-click sharer switcher bar above the video stage.
-        if !fullscreen && watched.is_some() && (sharers.len() > 1 || info.is_group()) {
-            self.sharer_switcher_bar(ui, info, &sharers);
-            ui.add_space(6.0);
-        }
-
-        // Reserve space at the bottom for the compact participant strip while watching a
-        // share in a group call (non-fullscreen).
-        let show_strip = !fullscreen && watched.is_some() && info.is_group();
-        let strip_h = if show_strip { 64.0 } else { 0.0 };
-        let stage_size = Vec2::new(
-            ui.available_width(),
-            (ui.available_height() - strip_h).max(120.0),
-        );
-
-        let (rect, resp) = ui.allocate_exact_size(stage_size, Sense::click());
-        let radius = if fullscreen {
-            CornerRadius::ZERO
-        } else {
-            CornerRadius::same(theme::RADIUS)
-        };
-        ui.painter().rect_filled(rect, radius, theme::SURFACE);
-
-        if let Some(watched_peer) = &watched {
-            if let (Some((tex_id, tex_size)), Some((w, h))) =
-                (self.remote_video.texture(), watched_peer.remote_share)
-            {
-                let size = fit_size(
-                    tex_size,
-                    rect.size() - Vec2::splat(if fullscreen { 0.0 } else { 8.0 }),
-                );
-                let img_rect = Rect::from_center_size(rect.center(), size);
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().rect_filled(
-                    rect.shrink(if fullscreen { 0.0 } else { 1.0 }),
-                    radius,
-                    Color32::BLACK,
-                );
-                ui.painter().image(tex_id, img_rect, uv, Color32::WHITE);
-                resp.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Image,
-                        true,
-                        format!("{}'s shared screen", watched_peer.name),
-                    )
-                });
-                if resp.double_clicked() {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-                }
-
-                // Hover toolbar: stream info pill on the left, quick share sound / refresh / pin / full screen on the right.
-                if ui.rect_contains_pointer(rect) {
-                    let ctx = ui.ctx().clone();
-                    if !self.show_stats {
-                        let fps = if info.stats.video_recv_fps > 0 {
-                            info.stats.video_recv_fps
-                        } else {
-                            watched_peer.remote_share_fps
-                        };
-                        let res_text = if fps > 0 {
-                            format!("{w}×{h} · {fps} fps")
-                        } else {
-                            format!("{w}×{h}")
-                        };
-                        let badge = if info.is_group() {
-                            format!("{} · {res_text}", watched_peer.name)
-                        } else {
-                            res_text
-                        };
-                        let badge_rect = Rect::from_min_size(
-                            rect.left_top() + Vec2::new(12.0, 12.0),
-                            Vec2::new(280.0, 32.0),
-                        );
-                        let mut child = ui.new_child(UiBuilder::new().max_rect(badge_rect));
-                        egui::Frame::new()
-                            .fill(theme::SURFACE.gamma_multiply(0.85))
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(&mut child, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(badge)
-                                            .monospace()
-                                            .size(theme::SIZE_SMALL)
-                                            .color(theme::TEXT),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                    }
-
-                    let bar_w = (rect.width() - 24.0).clamp(160.0, 360.0);
-                    let at = Rect::from_min_size(
-                        rect.right_top() + Vec2::new(-bar_w - 12.0, 12.0),
-                        Vec2::new(bar_w, theme::CONTROL_H + 12.0),
-                    );
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(at)
-                            .layout(Layout::right_to_left(Align::Center)),
-                    );
-                    egui::Frame::new()
-                        .fill(theme::SURFACE.gamma_multiply(0.88))
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(8, 5))
-                        .show(&mut child, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                // Quick screen-share sound mute & mini slider.
-                                let mut share_vol = self.shared.config().share_volume;
-                                let muted = share_vol <= 0.001;
-                                let sound_icon = if muted {
-                                    Icon::VolumeOff
-                                } else {
-                                    Icon::Volume
-                                };
-                                let sound_tip = if muted {
-                                    "Unmute screen share sound"
-                                } else {
-                                    "Mute screen share sound"
-                                };
-                                if widgets::icon_btn(ui, Kind::Ghost, sound_icon, sound_tip)
-                                    .clicked()
-                                {
-                                    self.toggle_share_sound_mute();
-                                    share_vol = self.shared.config().share_volume;
-                                }
-                                ui.scope(|ui| {
-                                    ui.spacing_mut().slider_width = 76.0;
-                                    let s = super::home::volume_slider(ui, &mut share_vol)
-                                        .on_hover_text("Screen share sound volume");
-                                    self.apply_volume(&s, |c| c.share_volume = share_vol);
-                                });
-
-                                if widgets::icon_btn(
-                                    ui,
-                                    Kind::Secondary,
-                                    Icon::Refresh,
-                                    "Refresh video stream",
-                                )
-                                .clicked()
-                                {
-                                    self.send(Command::RequestKeyframe);
-                                }
-
-                                let pin_kind = if self.always_on_top {
-                                    Kind::Primary
-                                } else {
-                                    Kind::Secondary
-                                };
-                                let pin_tip = if self.always_on_top {
-                                    "Unpin window"
-                                } else {
-                                    "Keep window on top"
-                                };
-                                if widgets::icon_btn(ui, pin_kind, Icon::Pin, pin_tip).clicked() {
-                                    self.set_always_on_top(&ctx, !self.always_on_top);
-                                }
-
-                                let (icon, label) = if fullscreen {
-                                    (Icon::ExitFullscreen, "Exit full screen (Esc)")
-                                } else {
-                                    (Icon::Fullscreen, "Full screen (F11 or double-click)")
-                                };
-                                if widgets::icon_btn(ui, Kind::Secondary, icon, label).clicked() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                        !fullscreen,
-                                    ));
-                                }
-                            });
-                        });
-                }
-            } else {
-                // Waiting for the first decoded keyframe of the watched share.
-                self.paint_single_peer_placeholder(
-                    ui,
-                    rect,
-                    watched_peer,
-                    info.output_level,
-                    true,
-                    info.sharing.is_some(),
-                );
+        let icon = if hint == FirewallHint::Fixing { Icon::Refresh } else { Icon::Warning };
+        kit::strip_detail(ui, pal, pal.warn, icon, title, &detail, |ui| {
+            if hint == FirewallHint::Fixing {
+                widgets::spinner(ui, 16.0, pal.warn);
+                return;
             }
-        } else if info.is_group() {
-            let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink(12.0)));
-            self.group_participant_grid(&mut child, info);
-        } else if let Some(peer) = info.peers.first() {
-            self.paint_single_peer_placeholder(
-                ui,
-                rect,
-                peer,
-                info.output_level,
-                false,
-                info.sharing.is_some(),
-            );
-            // If the 1:1 peer is sharing while we chose to hide it, offer a quick button to watch again.
-            if peer.remote_share.is_some() {
-                let btn_rect = Rect::from_center_size(
-                    rect.center() + Vec2::new(0.0, (rect.height() * 0.15).clamp(40.0, 96.0) + 56.0),
-                    Vec2::new(220.0, 36.0),
-                );
-                let mut child = ui.new_child(UiBuilder::new().max_rect(btn_rect));
-                child.vertical_centered(|ui| {
-                    if widgets::btn(
-                        ui,
-                        Kind::Primary,
-                        Some(Icon::ShareScreen),
-                        &format!("Watch {}'s screen", peer.name),
-                    )
+            if kit::round(ui, pal, Icon::Close, Tone::Ghost, 26.0, "Dismiss", 0.0).clicked() {
+                self.firewall_dismissed = true;
+            }
+            if let Some(label) = action
+                && kit::button(ui, pal, Tone::Accent, None, label, vec2(0.0, 26.0))
+                    .on_hover_text("Adds an inbound UDP rule in Windows Firewall for this app only")
                     .clicked()
-                    {
-                        self.send(Command::WatchShare(Some(peer.id.clone())));
-                    }
+            {
+                self.firewall_fix.value = None;
+                self.firewall_fix.start(&ctx, || {
+                    let exe = crate::update::exe_path().map_err(|e| format!("{e:#}"))?;
+                    crate::firewall::request_allow(&exe).map_err(|e| format!("{e:#}"))
                 });
             }
-        }
-
-        if !fullscreen {
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0, theme::BORDER),
-                StrokeKind::Inside,
-            );
-        }
-
-        if self.show_stats {
-            let overlay = Rect::from_min_size(
-                rect.left_top() + Vec2::new(12.0, 12.0),
-                Vec2::new(264.0, 0.0),
-            );
-            let mut child =
-                ui.new_child(UiBuilder::new().max_rect(overlay.with_max_y(rect.bottom())));
-            stats_overlay(&mut child, info);
-        }
-
-        if show_strip {
-            ui.add_space(8.0);
-            self.group_participant_strip(ui, info);
-        }
+        });
     }
 
-    fn paint_single_peer_placeholder(
-        &self,
-        ui: &egui::Ui,
-        rect: Rect,
-        peer: &PeerInfo,
-        output_level: f32,
-        waiting_video: bool,
-        local_sharing: bool,
-    ) {
-        let c = rect.center() - Vec2::new(0.0, 20.0);
-        let d = (rect.height() * 0.3).clamp(56.0, 128.0);
-        let p = ui.painter();
-        widgets::paint_avatar(
-            p,
-            c,
-            d,
-            &peer.name,
-            &peer.id,
-            peer.audio_level.max(output_level).sqrt(),
-        );
-        if peer.muted {
-            let b = c + Vec2::splat(d * 0.36);
-            p.circle_filled(b, 15.0, theme::RED);
-            p.circle_stroke(b, 15.0, Stroke::new(3.0, theme::SURFACE));
-            widgets::paint_icon(
-                p,
-                Rect::from_center_size(b, Vec2::splat(16.0)),
-                Icon::MicOff,
-                Color32::WHITE,
-            );
+    pub(super) fn update_remote_texture(&mut self, ctx: &egui::Context, info: &CallInfo) {
+        let watched_id = info.watched().map(|p| p.id.as_str());
+        if watched_id != self.remote_video_peer.as_deref() {
+            self.remote_video.clear();
+            self.remote_video_peer = watched_id.map(str::to_string);
         }
-        p.text(
-            c + Vec2::new(0.0, d / 2.0 + 14.0),
-            Align2::CENTER_TOP,
-            &peer.name,
-            egui::FontId::proportional(17.0),
-            theme::TEXT,
-        );
-        let caption = remote_placeholder_caption(waiting_video, local_sharing);
-        p.text(
-            c + Vec2::new(0.0, d / 2.0 + 40.0),
-            Align2::CENTER_TOP,
-            caption,
-            egui::FontId::proportional(13.0),
-            theme::TEXT_WEAK,
-        );
-    }
-
-    /// 1-click switcher bar above the watched screen share when in a group or with multiple sharers.
-    fn sharer_switcher_bar(&mut self, ui: &mut egui::Ui, info: &CallInfo, sharers: &[&PeerInfo]) {
-        egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    widgets::icon(ui, Icon::ShareScreen, 15.0, theme::ACCENT_HI);
-                    ui.label(
-                        RichText::new("Watching:")
-                            .size(theme::SIZE_SMALL)
-                            .color(theme::TEXT_WEAK),
-                    );
-                    for s in sharers {
-                        ui.push_id(&s.id, |ui| {
-                            let active = info.watched_share.as_deref() == Some(s.id.as_str());
-                            let kind = if active {
-                                Kind::Primary
-                            } else {
-                                Kind::Secondary
-                            };
-                            let label = format!("{}'s screen", s.name);
-                            if widgets::btn(ui, kind, None, &label).clicked() && !active {
-                                self.send(Command::WatchShare(Some(s.id.clone())));
-                            }
-                        });
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::btn(ui, Kind::Ghost, Some(Icon::Close), "Stop watching")
-                            .on_hover_text("Return to participant grid and stop receiving video")
-                            .clicked()
-                        {
-                            self.send(Command::WatchShare(None));
-                        }
-                    });
-                });
-            });
-    }
-
-    /// Responsive participant tile grid for voice-only group calls.
-    fn group_participant_grid(&mut self, ui: &mut egui::Ui, info: &CallInfo) {
-        let count = info.peers.len();
-        if count == 0 {
+        if watched_id.is_none() {
             return;
         }
-        let gap = 12.0;
-        let cols = grid_columns(ui.available_width(), count);
-        let rows = count.div_ceil(cols);
-        let tile_w = ((ui.available_width() - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .max(160.0);
-        let ideal_h = ((ui.available_height() - gap * (rows.saturating_sub(1) as f32))
-            / rows as f32)
-            .clamp(168.0, 260.0);
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Grid::new("group_grid")
-                    .num_columns(cols)
-                    .spacing([gap, gap])
-                    .show(ui, |ui| {
-                        for (i, peer) in info.peers.iter().enumerate() {
-                            self.peer_tile(ui, peer, Vec2::new(tile_w, ideal_h));
-                            if (i + 1) % cols == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
-    }
-
-    fn peer_tile(&mut self, ui: &mut egui::Ui, peer: &PeerInfo, size: Vec2) {
-        if peer.volume > 0.01 {
-            self.saved_peer_volumes
-                .insert(peer.id.clone(), peer.volume);
+        if let Some(frame) = self.shared.frame.take() {
+            self.remote_video.update(ctx, &frame);
         }
-        let speaking = peer.is_connected() && peer.audio_level > 0.04;
-        let border_color = if speaking {
-            theme::GREEN_TEXT.linear_multiply(0.85)
-        } else {
-            theme::BORDER
-        };
-        let is_contact = self.shared.config().is_contact(&peer.id);
-        let status_text = peer_status_label(peer.status);
-
-        ui.push_id(&peer.id, |ui| {
-            egui::Frame::new()
-                .fill(theme::SURFACE_HI)
-                .stroke(Stroke::new(if speaking { 1.5 } else { 1.0 }, border_color))
-                .corner_radius(CornerRadius::same(theme::RADIUS))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                ui.set_min_size(size - Vec2::splat(24.0));
-                ui.set_max_size(size - Vec2::splat(24.0));
-
-                // Top-right corner: Sharing badge or Save contact icon.
-                ui.horizontal(|ui| {
-                    if let Some(status) = &status_text {
-                        widgets::pill(ui, theme::AMBER, status);
-                    } else if peer.remote_share.is_some()
-                        && widgets::btn(ui, Kind::Primary, Some(Icon::ShareScreen), "Sharing")
-                            .on_hover_text(format!("Watch {}'s screen", peer.name))
-                            .clicked()
-                    {
-                        self.send(Command::WatchShare(Some(peer.id.clone())));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !is_contact
-                            && widgets::icon_btn(
-                                ui,
-                                Kind::Ghost,
-                                Icon::UserPlus,
-                                &format!("Save {} to contacts", peer.name),
-                            )
-                            .clicked()
-                        {
-                            let (name, id) = (peer.name.clone(), peer.id.clone());
-                            self.shared.edit_config(|c| {
-                                c.upsert_contact(&name, &id);
-                            });
-                            self.shared
-                                .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
-                        }
-                    });
-                });
-
-                // Center: avatar + speaking ring + muted badge + name.
-                ui.vertical_centered(|ui| {
-                    let d = (size.y * 0.30).clamp(48.0, 76.0);
-                    let (av_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(d + 10.0), Sense::hover());
-                    let p = ui.painter();
-                    let level = if peer.is_connected() {
-                        peer.audio_level.sqrt()
-                    } else {
-                        0.0
-                    };
-                    widgets::paint_avatar(p, av_rect.center(), d, &peer.name, &peer.id, level);
-                    if peer.muted {
-                        let b = av_rect.center() + Vec2::splat(d * 0.36);
-                        p.circle_filled(b, 12.0, theme::RED);
-                        p.circle_stroke(b, 12.0, Stroke::new(2.5, theme::SURFACE_HI));
-                        widgets::paint_icon(
-                            p,
-                            Rect::from_center_size(b, Vec2::splat(13.0)),
-                            Icon::MicOff,
-                            Color32::WHITE,
-                        );
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&peer.name)
-                                .size(15.0)
-                                .strong()
-                                .color(theme::TEXT),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&peer.name);
-                });
-
-                // Bottom row: local mute toggle + compact per-peer volume slider.
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    ui.horizontal(|ui| {
-                        let mut vol = peer.volume;
-                        let muted = vol <= 0.001;
-                        let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
-                        let tip = if muted {
-                            format!("Unmute {} for you", peer.name)
-                        } else {
-                            format!("Mute {} for you", peer.name)
-                        };
-                        if widgets::icon_btn(ui, Kind::Ghost, icon, &tip).clicked() {
-                            let next = if muted {
-                                self.saved_peer_volumes
-                                    .get(&peer.id)
-                                    .copied()
-                                    .unwrap_or(1.0)
-                                    .max(0.1)
-                            } else {
-                                0.0
-                            };
-                            self.send(Command::SetPeerVolume {
-                                peer_id: peer.id.clone(),
-                                volume: next,
-                            });
-                        }
-                        ui.scope(|ui| {
-                            ui.spacing_mut().slider_width =
-                                (ui.available_width() - 48.0).clamp(52.0, 120.0);
-                            let resp = super::home::volume_slider(ui, &mut vol)
-                                .on_hover_text(format!("Volume for {}", peer.name));
-                            if resp.changed() {
-                                self.send(Command::SetPeerVolume {
-                                    peer_id: peer.id.clone(),
-                                    volume: vol,
-                                });
-                            }
-                        });
-                    });
-                });
-            });
-        });
     }
 
-    /// Compact horizontal participant strip shown below the video when watching a share in a group.
-    fn group_participant_strip(&mut self, ui: &mut egui::Ui, info: &CallInfo) {
-        egui::ScrollArea::horizontal()
-            .id_salt("participant_strip")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for peer in &info.peers {
-                        if peer.volume > 0.01 {
-                            self.saved_peer_volumes
-                                .insert(peer.id.clone(), peer.volume);
-                        }
-                        let speaking = peer.is_connected() && peer.audio_level > 0.04;
-                        let watching = info.watched_share.as_deref() == Some(peer.id.as_str());
-                        let border = if speaking {
-                            theme::GREEN_TEXT
-                        } else if watching {
-                            theme::ACCENT_HI
-                        } else {
-                            theme::BORDER
-                        };
-                        ui.push_id(&peer.id, |ui| {
-                            egui::Frame::new()
-                                .fill(theme::SURFACE)
-                                .stroke(Stroke::new(1.0, border))
-                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let (r, _) =
-                                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                    widgets::paint_avatar(
-                                        ui.painter(),
-                                        r.center(),
-                                        26.0,
-                                        &peer.name,
-                                        &peer.id,
-                                        if peer.is_connected() {
-                                            peer.audio_level.sqrt()
-                                        } else {
-                                            0.0
-                                        },
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&peer.name)
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(theme::TEXT),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&peer.name);
-                                        if let Some(st) = peer_status_label(peer.status) {
-                                            ui.label(
-                                                RichText::new(st)
-                                                    .size(11.0)
-                                                    .color(theme::AMBER),
-                                            );
-                                        } else if peer.muted {
-                                            ui.label(
-                                                RichText::new("Muted")
-                                                    .size(11.0)
-                                                    .color(theme::RED_TEXT),
-                                            );
-                                        } else if peer.remote_share.is_some()
-                                            && !watching
-                                            && ui
-                                                .link(
-                                                    RichText::new("Watch share")
-                                                        .size(11.0)
-                                                        .color(theme::ACCENT_HI),
-                                                )
-                                                .clicked()
-                                        {
-                                            self.send(Command::WatchShare(Some(peer.id.clone())));
-                                        }
-                                    });
-                                    let mut vol = peer.volume;
-                                    let muted = vol <= 0.001;
-                                    let icon = if muted { Icon::VolumeOff } else { Icon::Volume };
-                                    if widgets::icon_btn(
-                                        ui,
-                                        Kind::Ghost,
-                                        icon,
-                                        &format!(
-                                            "{} {} for you",
-                                            if muted { "Unmute" } else { "Mute" },
-                                            peer.name
-                                        ),
-                                    )
-                                    .clicked()
-                                    {
-                                        let next = if muted {
-                                            self.saved_peer_volumes
-                                                .get(&peer.id)
-                                                .copied()
-                                                .unwrap_or(1.0)
-                                                .max(0.1)
-                                        } else {
-                                            0.0
-                                        };
-                                        self.send(Command::SetPeerVolume {
-                                            peer_id: peer.id.clone(),
-                                            volume: next,
-                                        });
-                                    }
-                                    ui.scope(|ui| {
-                                        ui.spacing_mut().slider_width = 56.0;
-                                        let resp = super::home::volume_slider(ui, &mut vol)
-                                            .on_hover_text(format!("Volume for {}", peer.name));
-                                            if resp.changed() {
-                                                self.send(Command::SetPeerVolume {
-                                                    peer_id: peer.id.clone(),
-                                                    volume: vol,
-                                                });
-                                            }
-                                        });
-                                    });
-                                });
-                        });
-                    }
-                });
-            });
-    }
-
-    /// In-call "+ Add" invite modal: copy your code, invite by ticket/ID, or quick-invite contacts.
-    fn invite_modal(&mut self, ctx: &egui::Context, state: &UiState, info: &CallInfo) {
-        let mut close = false;
-        let resp = egui::Modal::new(egui::Id::unique("invite_modal")).show(ctx, |ui| {
-            let screen = ctx.content_rect();
-            ui.set_width((screen.width() - 80.0).clamp(320.0, 480.0));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Add people to the call")
-                        .size(20.0)
-                        .strong()
-                        .color(theme::TEXT),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::icon_btn(ui, Kind::Ghost, Icon::Close, "Close (Esc)").clicked() {
-                        close = true;
-                    }
-                    widgets::pill(
-                        ui,
-                        if info.is_full() {
-                            theme::AMBER
-                        } else {
-                            theme::ACCENT_HI
-                        },
-                        &format!("{} / {MAX_ROOM_SIZE}", info.size()),
-                    );
-                });
-            });
-            widgets::hint(
-                ui,
-                "Invite contacts, paste a friend's invite code, or share yours so they can join.",
-            );
-            ui.add_space(10.0);
-
-            // Invite by ticket or ID.
-            ui.label(
-                RichText::new("Invite by code or ID")
-                    .strong()
-                    .color(theme::TEXT),
-            );
-            ui.add_space(4.0);
-            let mut submit = false;
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 96.0).max(120.0);
-                let te = ui.add(
-                    egui::TextEdit::singleline(&mut self.invite_input)
-                        .hint_text("Paste invite code or ID")
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(w)
-                        .margin(Margin::symmetric(10, 7)),
-                );
-                if te.changed() {
-                    self.invite_error = None;
-                }
-                if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    submit = true;
-                }
-                let can_invite = !info.is_full() && !self.invite_input.trim().is_empty();
-                if ui
-                    .add_enabled_ui(can_invite, |ui| {
-                        widgets::btn(ui, Kind::Success, Some(Icon::UserPlus), "Invite")
-                    })
-                    .inner
+    /// Who is sharing, as chips to switch between them, when more than one shares.
+    fn sharer_chips(&mut self, ui: &mut Ui, pal: &Palette, info: &CallInfo) {
+        let sharers: Vec<&PeerInfo> = info.sharers().collect();
+        if sharers.len() < 2 {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(kit::weak(pal, "Watching:"));
+            for s in sharers {
+                let on = info.watched_share.as_deref() == Some(s.id.as_str());
+                if kit::chip(ui, pal, &s.name, on)
+                    .on_hover_text(format!("Watch {}'s screen", s.name))
                     .clicked()
+                    && !on
                 {
-                    submit = true;
+                    self.send(Command::WatchShare(Some(s.id.clone())));
                 }
-            });
-            if submit && !info.is_full() {
-                match normalize_target(&self.invite_input) {
-                    Err(e) => self.invite_error = Some(e.into()),
-                    Ok(t)
-                        if state.ticket.as_deref() == Some(t.as_str())
-                            || state.my_id.as_deref() == Some(t.as_str()) =>
-                    {
-                        self.invite_error = Some("That's your own invite code.".into());
-                    }
-                    Ok(t) => {
-                        let label = call_net::target_id(&t)
-                            .ok()
-                            .and_then(|id| {
-                                self.shared
-                                    .config()
-                                    .contact(&id)
-                                    .map(|c| c.name.clone())
-                            })
-                            .unwrap_or_else(|| "your friend".into());
-                        self.invite_input.clear();
-                        self.invite_error = None;
-                        self.send(Command::InvitePeer { target: t, label });
-                    }
-                }
-            }
-            if let Some(err) = &self.invite_error {
-                widgets::status_line(ui, Icon::Warning, theme::RED_TEXT, err);
-            }
-
-            // Saved contacts quick-invite.
-            let contacts = self.shared.config().contacts.clone();
-            let invitable: Vec<_> = contacts
-                .into_iter()
-                .filter(|c| info.peer(&c.id).is_none())
-                .collect();
-            if !invitable.is_empty() {
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Contacts").strong().color(theme::TEXT));
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for c in &invitable {
-                            ui.push_id(&c.id, |ui| {
-                                ui.horizontal(|ui| {
-                                    widgets::avatar(ui, &c.name, &c.id, 30.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.label(RichText::new(&c.name).strong().color(theme::TEXT));
-                                        ui.label(
-                                            RichText::new(short_id(&c.id))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(theme::TEXT_WEAK),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let btn = ui
-                                            .add_enabled_ui(!info.is_full(), |ui| {
-                                                widgets::btn(
-                                                    ui,
-                                                    Kind::Primary,
-                                                    Some(Icon::UserPlus),
-                                                    "Invite",
-                                                )
-                                            })
-                                            .inner
-                                            .on_disabled_hover_text("This call is full");
-                                        if btn.clicked() {
-                                            self.send(Command::InvitePeer {
-                                                target: c.id.clone(),
-                                                label: c.name.clone(),
-                                            });
-                                        }
-                                    });
-                                });
-                                ui.add_space(4.0);
-                            });
-                        }
-                    });
-            }
-
-            // Copy your invite code so others can call into this call.
-            if let Some(ticket) = &state.ticket {
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Or share your invite code")
-                        .strong()
-                        .color(theme::TEXT),
-                );
-                widgets::hint(
-                    ui,
-                    "Friends who call you while you're in this call can be let right in.",
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let copied = self.flash.active(ctx, "invite-ticket");
-                    let (kind, icon, label) = if copied {
-                        (Kind::Success, Icon::Check, "Copied invite code")
-                    } else {
-                        (Kind::Secondary, Icon::Copy, "Copy your invite code")
-                    };
-                    if widgets::btn(ui, kind, Some(icon), label).clicked() {
-                        ctx.copy_text(ticket.clone());
-                        self.flash.set("invite-ticket");
-                    }
-                });
             }
         });
-        if resp.should_close() || close {
-            self.invite_open = false;
+    }
+
+    /// The share we watch, fitted into `area`. The picture keeps the frame's rounded
+    /// corners (square in full screen). Double-click toggles full screen; hovering
+    /// shows the stream size and quick actions.
+    fn video_stage(&mut self, ui: &mut Ui, pal: &Palette, area: Rect, info: &CallInfo, fullscreen: bool) {
+        let Some(peer) = info.watched().cloned() else {
+            return;
+        };
+        let radius = CornerRadius::same(if fullscreen { 0 } else { pal.radius.min(18) });
+        let tex = self.remote_video.texture();
+        // Hug the picture so its own rounded edge is the frame: no letterbox bars.
+        let rect = match tex {
+            Some((_, size)) => {
+                let fit = fit_size(size, area.size());
+                if fit == Vec2::ZERO { area } else { Rect::from_center_size(area.center(), fit) }
+            }
+            None => area,
+        };
+        let resp = ui.interact(rect, ui.scope_id().with("video_stage"), Sense::click());
+        let label = format!("{}'s shared screen", peer.name);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
+        let p = ui.painter().clone();
+        match tex {
+            Some((id, _)) => {
+                if fullscreen {
+                    p.rect_filled(area, CornerRadius::ZERO, Color32::BLACK);
+                } else {
+                    kit::paint_shadow(&p, rect, radius, 6, 22, 34);
+                }
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                p.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(id, uv));
+                if !fullscreen {
+                    p.rect_stroke(rect, radius, Stroke::new(1.0, pal.border), StrokeKind::Outside);
+                    if resp.has_focus() {
+                        kit::focus_ring(ui, pal, rect, radius);
+                    }
+                }
+                if resp.double_clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                }
+            }
+            None => {
+                // Waiting for the first decoded keyframe of the watched share.
+                if !fullscreen {
+                    kit::paint_shadow(&p, area, radius, 6, 22, 30);
+                }
+                // Stays dark in both themes: it stands in for the (dark-framed) picture.
+                p.rect_filled(area, radius, STAGE_WAIT_FILL);
+                if pal.dark {
+                    // Separate it from the charcoal board it would otherwise melt into.
+                    p.rect_stroke(area, radius, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                }
+                paint_line(
+                    &p,
+                    area.center() + vec2(0.0, 18.0),
+                    &format!("Waiting for {}'s screen…", peer.name),
+                    FontId::proportional(13.0),
+                    Color32::from_gray(200),
+                    area.width() - 24.0,
+                );
+                let spin = Rect::from_center_size(area.center() - vec2(0.0, 12.0), Vec2::splat(22.0));
+                // A child Ui, not `ui.put`: put would move the layout cursor up to the
+                // spinner, and the people strip would then be drawn over the stage.
+                widgets::spinner(&mut ui.new_child(UiBuilder::new().max_rect(spin)), 22.0, Color32::from_gray(220));
+                return;
+            }
         }
-    }
-
-    fn call_controls(
-        &mut self,
-        ui: &mut egui::Ui,
-        info: &CallInfo,
-        reconnecting: bool,
-        compact: bool,
-    ) {
+        if fullscreen {
+            return;
+        }
+        let vol_slider_key = ui.scope_id().with("stage_vol_id");
+        let hud_ids_key = ui.scope_id().with("stage_hud_ids");
+        let last_vol_id = ui.data(|d| d.get_temp::<egui::Id>(vol_slider_key));
+        let dragging_vol = ui.ctx().dragged_id().is_some_and(|d| Some(d) == last_vol_id)
+            || ui.ctx().drag_stopped_id().is_some_and(|d| Some(d) == last_vol_id);
+        let focused = ui.ctx().memory(|m| m.focused());
+        let last_hud_ids = ui.data(|d| d.get_temp::<[Option<egui::Id>; 5]>(hud_ids_key).unwrap_or([None; 5]));
+        let stage_active = video_hud_active(
+            ui.rect_contains_pointer(rect),
+            dragging_vol,
+            resp.has_focus(),
+            focused,
+            &last_hud_ids,
+        );
+        let hud_vis = kit::bool_t(ui, ui.scope_id().with("video_hud"), stage_active, 0.14);
+        if hud_vis <= 0.01 {
+            return;
+        }
+        // Stream size, top-left (capped so it never runs under the top-right toolbar).
+        if !self.show_stats
+            && let Some((w, h)) = peer.remote_share
+            && let Some(max_w) = stream_tag_max_width(rect.width())
+        {
+            let fps = if info.stats.video_recv_fps > 0 {
+                info.stats.video_recv_fps
+            } else {
+                peer.remote_share_fps
+            };
+            let mut text = format!("{}'s screen · {w}×{h}", peer.name);
+            if fps > 0 {
+                text.push_str(&format!(" · {fps} fps"));
+            }
+            let g = p.layout_job(kit::one_line(&text, FontId::proportional(12.0), Color32::WHITE, max_w));
+            let tag = Rect::from_min_size(rect.min + vec2(10.0, 10.0), g.size() + vec2(16.0, 8.0));
+            p.rect_filled(tag, CornerRadius::same(10), Color32::from_black_alpha((165.0 * hud_vis) as u8));
+            p.galley(tag.min + vec2(8.0, 4.0), g, Color32::WHITE.gamma_multiply(hud_vis));
+        }
+        // Quick actions, top-right; the volume slider goes first on a narrow picture.
+        let Some((bar_w, with_slider)) = hover_bar_layout(rect.width()) else {
+            return;
+        };
+        let bar = Rect::from_min_size(rect.right_top() + vec2(-10.0 - bar_w, 10.0), vec2(bar_w, 40.0));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(bar)
+                .layout(Layout::right_to_left(Align::Min)),
+        );
+        child.multiply_opacity(hud_vis);
         let ctx = ui.ctx().clone();
-        let tip =
-            |what: &str, s: &egui::KeyboardShortcut| format!("{what} ({})", shortcut_text(&ctx, s));
-        let tight = ui.available_width() < 660.0;
-        let gap = if tight { 4.0 } else { 8.0 };
-        let hang_gap = if tight { 12.0 } else { 20.0 };
-        let has_video = self.remote_video.texture().is_some();
-        let n = if has_video { 6.0 } else { 5.0 };
-        let total = n * ROUND_SLOT + (n - 1.0) * gap + hang_gap + ROUND_SLOT;
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            if !compact {
-                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-            }
-
-            let (cap, icon) = if info.muted {
-                ("Unmute", Icon::MicOff)
-            } else {
-                ("Mute", Icon::Mic)
-            };
-            let mut mic = RoundBtn::new(icon, cap);
-            mic = if info.muted {
-                mic.kind(Kind::Danger)
-            } else {
-                mic.level(info.input_level)
-            };
-            let mic = mic.show(ui).on_hover_text(if info.muted {
-                tip("Unmute your microphone", &keys::MUTE)
-            } else {
-                tip(
-                    "Mute your microphone. The ring shows your mic level",
-                    &keys::MUTE,
-                )
-            });
-            if mic.clicked() {
-                self.send(Command::SetMuted(!info.muted));
-            }
-
-            let (deaf_cap, deaf_icon) = if info.deafened {
-                ("Undeafen", Icon::HeadphonesOff)
-            } else {
-                ("Deafen", Icon::Headphones)
-            };
-            let mut deaf = RoundBtn::new(deaf_icon, deaf_cap);
-            if info.deafened {
-                deaf = deaf.kind(Kind::Danger);
-            }
-            let deaf = deaf.show(ui).on_hover_text(if info.deafened {
-                tip("Hear the call again and restore your mic", &keys::DEAFEN)
-            } else {
-                tip(
-                    "Mute incoming sound and your microphone at once",
-                    &keys::DEAFEN,
-                )
-            });
-            if deaf.clicked() {
-                self.send(Command::SetDeafened(!info.deafened));
-            }
-
-            let sharing = info.sharing.is_some();
-            let can_share = sharing || (!reconnecting && !info.share_starting);
-            let share = ui
-                .add_enabled_ui(can_share, |ui| {
-                    RoundBtn::new(
-                        Icon::ShareScreen,
-                        if sharing { "Stop share" } else { "Share" },
-                    )
-                    .on(sharing)
-                    .show(ui)
-                })
-                .inner
-                .on_hover_text(tip(
-                    if sharing {
-                        "Stop sharing"
+        let mut hud_ids = [None; 5];
+        egui::Frame::new()
+            .fill(pal.surface.gamma_multiply(0.95))
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(20))
+            .inner_margin(Margin::symmetric(6, 4))
+            .shadow(egui::Shadow {
+                offset: [0, 3],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_black_alpha(32),
+            })
+            .show(&mut child, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut vol = self.shared.config().share_volume;
+                    if ui.ctx().dragged_id().is_none() && vol > 0.01 {
+                        self.saved_share_volume = vol;
+                    }
+                    let muted = vol <= 0.001;
+                    let (icon, tip) = if muted {
+                        (Icon::VolumeOff, "Unmute the sound they share")
                     } else {
-                        "Share a screen or window"
-                    },
-                    &keys::SHARE,
-                ))
-                .on_disabled_hover_text(if reconnecting {
-                    "Wait for the call to reconnect"
-                } else {
-                    "Starting…"
+                        (Icon::Volume, "Mute the sound they share")
+                    };
+                    let mute_r = kit::round(ui, pal, icon, if muted { Tone::Stop } else { Tone::Ghost }, 30.0, tip, 0.0);
+                    hud_ids[0] = Some(mute_r.id);
+                    if stage_active && mute_r.clicked() {
+                        self.toggle_share_sound_mute();
+                        vol = self.shared.config().share_volume;
+                    }
+                    if with_slider {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = 70.0;
+                            let s = ui
+                                .add(egui::Slider::new(&mut vol, 0.0..=2.0).show_value(false).trailing_fill(true))
+                                .on_hover_text(format!("Shared sound volume: {:.0}%", vol * 100.0));
+                            s.widget_info(|| {
+                                egui::WidgetInfo::slider(
+                                    ui.is_enabled(),
+                                    (vol * 100.0).round() as f64,
+                                    "Shared sound volume",
+                                )
+                            });
+                            hud_ids[1] = Some(s.id);
+                            ui.data_mut(|d| d.insert_temp(vol_slider_key, s.id));
+                            if stage_active || s.dragged() || s.drag_stopped() {
+                                self.apply_volume(&s, |c| c.share_volume = vol);
+                                if !s.dragged() && vol > 0.01 {
+                                    self.saved_share_volume = vol;
+                                }
+                            }
+                        });
+                    }
+                    let ref_r = kit::round(ui, pal, Icon::Refresh, Tone::Ghost, 30.0, "Refresh the picture (asks for a fresh frame)", 0.0);
+                    hud_ids[2] = Some(ref_r.id);
+                    if stage_active && ref_r.clicked() {
+                        self.send(Command::RequestKeyframe);
+                    }
+                    let tip = format!("Stop watching {}'s screen", peer.name);
+                    let close_r = kit::round(ui, pal, Icon::Close, Tone::Ghost, 30.0, &tip, 0.0);
+                    hud_ids[3] = Some(close_r.id);
+                    if stage_active && close_r.clicked() {
+                        self.send(Command::WatchShare(None));
+                    }
+                    let fs_r = kit::round(ui, pal, Icon::Fullscreen, Tone::Ghost, 30.0, "Full screen (F11 or double-click)", 0.0);
+                    hud_ids[4] = Some(fs_r.id);
+                    if stage_active && fs_r.clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    }
                 });
-            if share.clicked() {
-                if sharing {
-                    self.send(Command::StopShare);
-                } else {
-                    self.open_source_picker(&ctx, None);
-                }
-            }
-
-            let stats = RoundBtn::new(Icon::Stats, "Stats")
-                .on(self.show_stats)
-                .show(ui)
-                .on_hover_text(tip("Connection details", &keys::STATS));
-            if stats.clicked() {
-                self.set_show_stats(!self.show_stats);
-            }
-
-            if has_video {
-                let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                let (icon, cap) = if fullscreen {
-                    (Icon::ExitFullscreen, "Exit full")
-                } else {
-                    (Icon::Fullscreen, "Full screen")
-                };
-                let fs = RoundBtn::new(icon, cap)
-                    .on(fullscreen)
-                    .show(ui)
-                    .on_hover_text(tip(
-                        if fullscreen {
-                            "Exit full screen"
-                        } else {
-                            "Watch their screen full screen"
-                        },
-                        &keys::FULLSCREEN,
-                    ));
-                if fs.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-                }
-            }
-
-            let settings = RoundBtn::new(Icon::Sliders, "Settings")
-                .on(self.call_settings_open)
-                .show(ui)
-                .on_hover_text(tip(
-                    "Audio, screen sharing and call settings",
-                    &keys::SETTINGS,
-                ));
-            self.settings_btn_rect = Some(settings.rect);
-            if settings.clicked() {
-                self.call_settings_open = !self.call_settings_open;
-                if self.call_settings_open {
-                    self.picker_open = false;
-                    self.invite_open = false;
-                }
-            }
-
-            ui.add_space(hang_gap - gap);
-            let hang = RoundBtn::new(Icon::HangUp, "Hang up")
-                .kind(Kind::Danger)
-                .width(68.0)
-                .show(ui)
-                .on_hover_text(tip("End the call", &keys::HANG_UP));
-            if hang.clicked() {
-                self.send(Command::HangUp);
-            }
-        });
+            });
+        ui.data_mut(|d| d.insert_temp(hud_ids_key, hud_ids));
     }
 
-    /// Tabbed in-call settings panel: Audio, Screen share (live-applied), and Call options.
-    fn call_settings_panel(
-        &mut self,
-        ctx: &egui::Context,
-        state: &UiState,
-        info: &CallInfo,
-        reconnecting: bool,
-        fullscreen: bool,
-    ) {
-        let screen = ctx.content_rect();
-        let panel_w = (screen.width() - 32.0).clamp(320.0, 480.0);
-        let max_body_h = (screen.height() - 220.0).clamp(180.0, 440.0);
-        let lift = if fullscreen { -116.0 } else { -102.0 };
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let mut close = false;
+    /// Full screen: only the picture, with the controls on mouse movement or a key.
+    fn fullscreen(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::BLACK))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                self.video_stage(ui, pal, rect, info, true);
+                if self.show_stats {
+                    let at = Rect::from_min_size(rect.min + vec2(16.0, 16.0), vec2(264.0, rect.height() - 120.0));
+                    if stats_overlay_area(&ctx, pal, info, at) {
+                        self.set_show_stats(false);
+                    }
+                }
+            });
+        let status_rect = self.fullscreen_status(&ctx, pal, state, info);
+        // Controls show on mouse movement or any key, and stay while a keyboard
+        // user has one focused, a popup or sheet is open, or someone wants in.
+        let pointer_idle = ctx.input(|i| i.pointer.time_since_last_movement());
+        let key_idle = self.key_activity.elapsed().as_secs_f32();
+        let keyboard_last = key_idle < pointer_idle;
+        let focused = ctx.memory(|m| m.focused().is_some());
+        let over = ctx.pointer_hover_pos().is_some_and(|p| {
+            self.fs_controls_rect.is_some_and(|r| r.expand(16.0).contains(p))
+                || status_rect.is_some_and(|r| r.expand(16.0).contains(p))
+        });
+        let show = pointer_idle < FS_IDLE_HIDE
+            || key_idle < FS_IDLE_HIDE
+            || over
+            || (keyboard_last && focused)
+            || !info.incoming_joins.is_empty()
+            || egui::Popup::is_any_open(&ctx)
+            || self.settings_open
+            || self.picker_open
+            || self.invite_open
+            || self.rename_contact.is_some();
+        let vis = kit::bool_t(ui, egui::Id::unique("fs_controls_vis"), show, 0.18);
+        if !show && vis <= 0.01 {
+            self.fs_controls_rect = None;
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            // Hidden controls shouldn't keep focus (Space would press an invisible button).
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            if matches!(state.phase, Phase::Reconnecting { .. }) || self.show_stats {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            return;
+        }
+        // Only schedule the 250 ms idle poll when a countdown or live overlay needs it
+        // (not continuously while an open settings/picker/invite sheet holds controls up).
+        let needs_tick = pointer_idle < FS_IDLE_HIDE
+            || key_idle < FS_IDLE_HIDE
+            || matches!(state.phase, Phase::Reconnecting { .. })
+            || self.show_stats;
+        if needs_tick {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let slide_y = -24.0 + 10.0 * (1.0 - vis);
+        let area = egui::Area::new(egui::Id::unique("fs_controls"))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, slide_y))
+            .order(egui::Order::Foreground)
+            .interactable(show)
+            .show(&ctx, |ui| {
+                ui.multiply_opacity(vis);
+                egui::Frame::new()
+                    .fill(pal.surface.gamma_multiply(0.95))
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(30))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(52),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let d = 44.0;
+                            self.mute_button(ui, pal, info, d);
+                            self.deafen_button(ui, pal, info, d);
+                            self.share_button(ui, pal, state, info, d);
+                            let tip = format!("Settings ({})", shortcut_text(&ctx, &keys::SETTINGS));
+                            if kit::round(ui, pal, Icon::Sliders, Tone::Plain, d, &tip, 0.0).clicked() {
+                                self.toggle_settings();
+                            }
+                            if kit::round(ui, pal, Icon::Refresh, Tone::Plain, d, "Refresh the picture (asks for a fresh frame)", 0.0).clicked() {
+                                self.send(Command::RequestKeyframe);
+                            }
+                            if kit::round(ui, pal, Icon::ExitFullscreen, Tone::Plain, d, "Exit full screen (Esc)", 0.0).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            }
+                            let tip = format!("Leave call ({})", shortcut_text(&ctx, &keys::HANG_UP));
+                            if kit::round(ui, pal, Icon::HangUp, Tone::Stop, d, &tip, 0.0).clicked() {
+                                self.send(Command::HangUp);
+                            }
+                        });
+                    });
+            });
+        self.fs_controls_rect = Some(area.response.rect);
+    }
 
-        let area = egui::Area::new(egui::Id::unique("call_settings_panel"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, lift))
+    /// Full screen hides the header and strips, so what needs attention
+    /// (reconnecting, join requests, sharing, audio trouble, mute) floats at the top.
+    fn fullscreen_status(&mut self, ctx: &egui::Context, pal: &Palette, state: &UiState, info: &CallInfo) -> Option<Rect> {
+        let reconnect_left = match state.phase {
+            Phase::Reconnecting { deadline } => Some(deadline.saturating_duration_since(Instant::now()).as_secs()),
+            _ => None,
+        };
+        let peer_muted = (!info.is_group()).then(|| info.peers.first().filter(|p| p.muted)).flatten();
+        let any = reconnect_left.is_some()
+            || !info.incoming_joins.is_empty()
+            || info.sharing.is_some()
+            || info.share_starting
+            || info.audio_error.is_some()
+            || info.deafened
+            || info.muted
+            || peer_muted.is_some();
+        if !any {
+            return None;
+        }
+        let reveal = kit::reveal_t(ctx, egui::Id::unique("fs_status_reveal"), 0.14);
+        let area = egui::Area::new(egui::Id::unique("fs_status"))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 16.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.multiply_opacity(reveal);
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_HI))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::same(16))
-                    .shadow(ui.visuals().window_shadow)
+                    .fill(pal.surface.gamma_multiply(0.95))
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(14, 6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(48),
+                    })
                     .show(ui, |ui| {
-                        ui.set_width(panel_w);
-                        ui.horizontal(|ui| {
-                            for (tab, label) in [
-                                (CallSettingsTab::Audio, "Audio"),
-                                (CallSettingsTab::Share, "Screen share"),
-                                (CallSettingsTab::Call, "Call"),
-                            ] {
-                                if super::tab_button(ui, label, self.call_settings_tab == tab)
-                                    .clicked()
-                                {
-                                    self.call_settings_tab = tab;
-                                }
+                        ui.set_max_width((ctx.content_rect().width() - 64.0).max(240.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if let Some(left) = reconnect_left {
+                                widgets::spinner(ui, 14.0, pal.warn);
+                                ui.label(RichText::new(format!("Reconnecting… {left} s")).strong().color(pal.warn));
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::icon_btn(ui, Kind::Ghost, Icon::Close, "Close (Esc)")
+                            for join in &info.incoming_joins {
+                                let is_contact = self.shared.config().is_contact(&join.peer_id);
+                                let sid = short_id(&join.peer_id);
+                                ui.push_id(&join.peer_id, |ui| {
+                                    let text = if is_contact {
+                                        format!("{} wants to join", join.peer_name)
+                                    } else {
+                                        format!("{} ({sid} · Not in contacts) wants to join", join.peer_name)
+                                    };
+                                    widgets::icon(ui, Icon::UserPlus, 15.0, pal.accent_text);
+                                    ui.add(egui::Label::new(RichText::new(text).strong().color(pal.text)).truncate().show_tooltip_when_elided(false))
+                                        .on_hover_text(format!("{} · {sid}", join.peer_name));
+                                    let add = ui
+                                        .add_enabled_ui(!info.is_full(), |ui| {
+                                            kit::button(ui, pal, Tone::Go, None, "Let in", vec2(0.0, 28.0))
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text("This call is full");
+                                    if add.clicked() {
+                                        self.send(Command::AcceptJoin(join.peer_id.clone()));
+                                    }
+                                    if kit::button(ui, pal, Tone::Ghost, None, "Decline", vec2(0.0, 28.0)).clicked() {
+                                        self.send(Command::DeclineJoin(join.peer_id.clone()));
+                                    }
+                                });
+                            }
+                            if let Some(src) = &info.sharing {
+                                widgets::icon(ui, Icon::ShareScreen, 16.0, pal.accent_text);
+                                let text = sharing_text("Sharing", src, info.sharing_resolution, info.sharing_fps, info.sharing_audio);
+                                ui.add(egui::Label::new(RichText::new(&text).color(pal.text)).truncate().show_tooltip_when_elided(false))
+                                    .on_hover_text(sharing_hover(text.clone(), info, self.hide_self()));
+                                if kit::button(ui, pal, Tone::Ghost, Some(Icon::Switch), "Switch", vec2(0.0, 28.0))
+                                    .on_hover_text("Share another screen or window")
                                     .clicked()
                                 {
-                                    close = true;
+                                    self.open_source_picker(ctx, info.sharing_source.clone());
                                 }
-                            });
+                                if kit::button(ui, pal, Tone::Stop, None, "Stop sharing", vec2(0.0, 28.0))
+                                    .on_hover_text(shortcut_text(ctx, &keys::SHARE))
+                                    .clicked()
+                                {
+                                    self.send(Command::StopShare);
+                                }
+                            } else if info.share_starting {
+                                widgets::spinner(ui, 14.0, pal.accent_text);
+                                ui.label(RichText::new("Starting screen share…").color(pal.text));
+                            }
+                            if let Some(e) = &info.audio_error {
+                                kit::status(ui, pal.stop_text, Icon::Warning, "Audio unavailable")
+                                    .on_hover_text(format!("{e}\nPick another device in Settings."));
+                            }
+                            if info.deafened {
+                                kit::status(ui, pal.stop_text, Icon::HeadphonesOff, "Deafened")
+                                    .on_hover_text(shortcut_text(ctx, &keys::DEAFEN));
+                            } else if info.muted {
+                                kit::status(ui, pal.stop_text, Icon::MicOff, "You're muted")
+                                    .on_hover_text(shortcut_text(ctx, &keys::MUTE));
+                            }
+                            if let Some(peer) = peer_muted {
+                                kit::status(ui, pal.weak, Icon::MicOff, &format!("{} is muted", peer.name));
+                            }
                         });
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-
-                        egui::ScrollArea::vertical()
-                            .max_height(max_body_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| match self.call_settings_tab {
-                                CallSettingsTab::Audio => {
-                                    if info.deafened {
-                                        widgets::status_line(
-                                            ui,
-                                            Icon::HeadphonesOff,
-                                            theme::AMBER,
-                                            "Deafened: incoming audio and mic are muted.",
-                                        );
-                                        ui.add_space(6.0);
-                                    }
-                                    self.audio_settings(ui, Some(info));
-                                }
-                                CallSettingsTab::Share => {
-                                    self.share_settings(ui, Some(info));
-                                    ui.add_space(10.0);
-                                    if let Some(src) = &info.sharing {
-                                        let mut summary = sharing_text(
-                                            "Active:",
-                                            src,
-                                            info.sharing_resolution,
-                                            info.sharing_fps,
-                                            info.sharing_audio,
-                                        );
-                                        if let Some(enc) = &info.stats.video_encoder {
-                                            summary.push_str(&format!(" · {enc}"));
-                                        }
-                                        widgets::status_line(
-                                            ui,
-                                            Icon::Check,
-                                            theme::GREEN_TEXT,
-                                            &summary,
-                                        );
-                                        widgets::hint(
-                                            ui,
-                                            "Changes above apply immediately to your active share.",
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            if widgets::btn(
-                                                ui,
-                                                Kind::Secondary,
-                                                Some(Icon::Switch),
-                                                "Switch screen…",
-                                            )
-                                            .clicked()
-                                            {
-                                                self.open_source_picker(
-                                                    ctx,
-                                                    info.sharing_source.clone(),
-                                                );
-                                            }
-                                            if widgets::btn(ui, Kind::Danger, None, "Stop sharing")
-                                                .clicked()
-                                            {
-                                                self.send(Command::StopShare);
-                                            }
-                                        });
-                                    } else {
-                                        let can_share = !reconnecting && !info.share_starting;
-                                        ui.add_enabled_ui(can_share, |ui| {
-                                            if widgets::btn(
-                                                ui,
-                                                Kind::Primary,
-                                                Some(Icon::ShareScreen),
-                                                "Choose screen to share…",
-                                            )
-                                            .clicked()
-                                            {
-                                                self.open_source_picker(ctx, None);
-                                            }
-                                        });
-                                    }
-                                }
-                                CallSettingsTab::Call => {
-                                    self.call_tab_settings(ui, state, info);
-                                }
-                            });
                     });
             });
-
-        let panel_rect = area.response.rect;
-        self.call_settings_rect = Some(panel_rect);
-
-        // Close on click outside, unless a ComboBox popup was/is open this frame
-        // or the click landed on the Settings toggle button itself.
-        if !close
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input(|i| i.pointer.any_pressed())
-            && let Some(pos) = ctx.input(|i| i.pointer.press_origin())
-            && !panel_rect.contains(pos)
-            && !self.settings_btn_rect.is_some_and(|r| r.contains(pos))
-        {
-            close = true;
-        }
-        if close {
-            self.call_settings_open = false;
-        }
+        Some(area.response.rect)
     }
 
-    fn call_tab_settings(&mut self, ui: &mut egui::Ui, state: &UiState, info: &CallInfo) {
-        let ctx = ui.ctx().clone();
-        if !info.is_group()
-            && let Some(peer) = info.peers.first()
-        {
-            ui.label(RichText::new("Peer").strong().color(theme::TEXT));
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(short_id(&peer.id))
-                        .monospace()
-                        .color(theme::TEXT_WEAK),
-                )
-                .on_hover_text(&peer.id);
-                let copied = self.flash.active(&ctx, "peer-id");
-                let (kind, icon, label) = if copied {
-                    (Kind::Success, Icon::Check, "Copied")
+    /// Everyone as big tiles when nobody's screen is on.
+    /// Returns true while any tile's live audio ring is non-zero.
+    fn people_board(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) -> bool {
+        let count = info.peers.len() + 1;
+        let avail = ui.available_size();
+        let (cols, tile) = board_grid(avail, count);
+        let rows = count.div_ceil(cols) as f32;
+        let used = rows * (tile.y + GAP) - GAP;
+        // Each tile goes in its own cell, so a tall, narrow window can't push the
+        // second person off to the right. The grid sits in the middle of the board.
+        let top = ((avail.y - used) / 2.0).max(0.0).floor();
+        let origin = ui.available_rect_before_wrap().min + vec2(0.0, top);
+        let active = self.people(ui, pal, state, info, tile, Some((origin, cols)));
+        ui.allocate_exact_size(vec2(avail.x, top + used), Sense::hover());
+        active
+    }
+
+    /// "You" first, then everyone else, as tiles of `size`: in a grid of `cols`
+    /// columns from `origin` when given, else one after another in `ui`'s layout.
+    /// Returns true while any tile's smoothed audio level is non-zero.
+    fn people(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        state: &UiState,
+        info: &CallInfo,
+        size: Vec2,
+        grid: Option<(Pos2, usize)>,
+    ) -> bool {
+        let cell = |i: usize| grid.map(|(origin, cols)| grid_cell(origin, cols, size, i));
+        let me_name = self.shared.config().display_name.clone();
+        let me_id = state.my_id.clone().unwrap_or_else(|| "me".into());
+        let level = if info.muted { 0.0 } else { info.input_level };
+        let me_note = if info.deafened { "Deafened" } else { "" };
+        let me = PersonTile {
+            name: &me_name,
+            id: &me_id,
+            note: me_note,
+            level,
+            muted: info.muted,
+            me: true,
+            sharing: info.sharing.is_some(),
+            pending: false,
+        };
+        let (me_resp, mut any_active) = in_cell(ui, cell(0), |ui| person_tile(ui, pal, size, &me));
+        me_resp.on_hover_text("You");
+        // Not mid-drag: unmuting after dragging to 0 % restores the level from before.
+        let settled = ui.ctx().dragged_id().is_none();
+        for (i, peer) in info.peers.iter().enumerate() {
+            if settled && peer.volume > 0.01 {
+                self.saved_peer_volumes.insert(peer.id.clone(), peer.volume);
+            }
+            let level = if peer.muted || !peer.is_connected() { 0.0 } else { peer.audio_level };
+            let note = peer_status_label(peer.status).unwrap_or_else(|| {
+                if peer.remote_share.is_some() {
+                    "Sharing screen".into()
+                } else if peer.volume <= 0.001 {
+                    "Silenced by you".into()
                 } else {
-                    (Kind::Secondary, Icon::Copy, "Copy peer id")
-                };
-                if widgets::btn(ui, kind, Some(icon), label).clicked() {
-                    ctx.copy_text(peer.id.clone());
-                    self.flash.set("peer-id");
+                    String::new()
                 }
             });
+            let tile = PersonTile {
+                name: &peer.name,
+                id: &peer.id,
+                note: &note,
+                level,
+                muted: peer.muted,
+                me: false,
+                sharing: peer.remote_share.is_some(),
+                pending: !peer.is_connected(),
+            };
+            let (resp, active) = in_cell(ui, cell(i + 1), |ui| {
+                ui.push_id(&peer.id, |ui| person_tile(ui, pal, size, &tile)).inner
+            });
+            any_active |= active;
+            let resp = resp.on_hover_text(format!("{} · click or right-click for volume and more", peer.name));
+            self.peer_popup(&resp, pal, peer);
+        }
+        any_active
+    }
 
-            let saved_contact = self.shared.config().contact(&peer.id).cloned();
-            if let Some(contact) = saved_contact {
-                let needs_init = self
-                    .contact_name_edit
-                    .as_ref()
-                    .is_none_or(|(id, _)| id != &peer.id);
-                if needs_init {
-                    self.contact_name_edit = Some((peer.id.clone(), contact.name.clone()));
-                }
-                ui.add_space(4.0);
-                if let Some((_, draft)) = self.contact_name_edit.as_mut() {
-                    let mut save_name = false;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Contact name").color(theme::TEXT_WEAK));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(draft)
-                                .char_limit(48)
-                                .desired_width(180.0),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            save_name = true;
-                        }
-                        let dirty = !draft.trim().is_empty() && draft.trim() != contact.name;
-                        if ui
-                            .add_enabled_ui(dirty, |ui| widgets::btn(ui, Kind::Primary, None, "Save"))
-                            .inner
-                            .clicked()
-                        {
-                            save_name = true;
-                        }
-                    });
-                    if save_name {
-                        let trimmed = draft.trim().to_string();
-                        if !trimmed.is_empty() {
-                            let id = peer.id.clone();
-                            self.shared.edit_config(|c| {
-                                c.upsert_contact(&trimmed, &id);
-                            });
-                            self.shared.update_call(|c| {
-                                if let Some(p) = c.peer_mut(&id) {
-                                    p.name = trimmed.clone();
-                                }
-                            });
-                            *draft = trimmed;
-                            self.flash.set("contact-rename");
-                        }
-                    }
-                    if self.flash.active(&ctx, "contact-rename") {
-                        widgets::status_line(ui, Icon::Check, theme::GREEN_TEXT, "Contact renamed");
-                    }
-                }
-            } else {
-                ui.add_space(4.0);
-                if widgets::btn(ui, Kind::Secondary, Some(Icon::UserPlus), "Save contact").clicked()
-                {
-                    let (name, id) = (peer.name.clone(), peer.id.clone());
-                    self.shared.edit_config(|c| {
-                        c.upsert_contact(&name, &id);
-                    });
-                    self.shared
-                        .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
-                }
-            }
+    /// Mute/unmute one person for us with a click, remembering their volume.
+    pub(super) fn toggle_peer_mute(&mut self, peer: &PeerInfo) {
+        let next = if peer.volume <= 0.001 {
+            self.saved_peer_volumes.get(&peer.id).copied().unwrap_or(1.0).max(0.1)
         } else {
-            ui.label(
-                RichText::new(format!("Participants ({} / {MAX_ROOM_SIZE})", info.size()))
-                    .strong()
-                    .color(theme::TEXT),
-            );
-            ui.add_space(4.0);
-            for peer in &info.peers {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&peer.name).strong().color(theme::TEXT))
-                            .truncate(),
-                    )
-                    .on_hover_text(&peer.name);
-                    ui.label(
-                        RichText::new(short_id(&peer.id))
-                            .monospace()
-                            .size(11.5)
-                            .color(theme::TEXT_WEAK),
-                    )
+            self.saved_peer_volumes.insert(peer.id.clone(), peer.volume);
+            0.0
+        };
+        self.send(Command::SetPeerVolume {
+            peer_id: peer.id.clone(),
+            volume: next,
+        });
+    }
+
+    /// Click or right-click menu on a participant: volume, watch their screen, contact actions.
+    fn peer_popup(&mut self, resp: &Response, pal: &Palette, peer: &PeerInfo) {
+        let contact = self.shared.config().contact(&peer.id).cloned();
+        kit::tile_menu(resp, pal)
+            .width(250.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(240.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let status = peer_status_label(peer.status)
+                    .unwrap_or_else(|| kit::quality(pal, peer.stats.ping_ms, peer.stats.loss_pct).1);
+                kit::menu_person(ui, pal, &peer.name, &peer.id, &format!("{status} · {}", short_id(&peer.id)))
                     .on_hover_text(&peer.id);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::icon_btn(ui, Kind::Ghost, Icon::Copy, "Copy peer id").clicked()
-                        {
-                            ctx.copy_text(peer.id.clone());
-                        }
-                        if self.shared.config().is_contact(&peer.id) {
-                            widgets::status_line(ui, Icon::Check, theme::TEXT_WEAK, "Contact");
-                        } else if widgets::btn(
-                            ui,
-                            Kind::Secondary,
-                            Some(Icon::UserPlus),
-                            "Save",
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let silent = peer.volume <= 0.001;
+                    let (icon, tip) = if silent {
+                        (Icon::VolumeOff, format!("Unmute {} for you", peer.name))
+                    } else {
+                        (Icon::Volume, format!("Mute {} for you", peer.name))
+                    };
+                    let tone = if silent { Tone::Stop } else { Tone::Ghost };
+                    if kit::round(ui, pal, icon, tone, 30.0, &tip, 0.0).clicked() {
+                        self.toggle_peer_mute(peer);
+                    }
+                    let mut v = peer.volume;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
+                    let s = ui
+                        .add(egui::Slider::new(&mut v, 0.0..=2.0).show_value(false).trailing_fill(true))
+                        .on_hover_text(format!("Volume for {} (only for you)", peer.name));
+                    s.widget_info(|| {
+                        egui::WidgetInfo::slider(
+                            ui.is_enabled(),
+                            (v * 100.0).round() as f64,
+                            format!("{} volume", peer.name),
                         )
-                        .clicked()
+                    });
+                    if s.changed() {
+                        self.send(Command::SetPeerVolume {
+                            peer_id: peer.id.clone(),
+                            volume: v,
+                        });
+                    }
+                    ui.label(
+                        RichText::new(format!("{:>3.0}%", v * 100.0))
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.weak),
+                    );
+                });
+                kit::menu_separator(ui, pal);
+                if peer.remote_share.is_some() {
+                    let watching = self.remote_video_peer.as_deref() == Some(peer.id.as_str());
+                    let (label, cmd) = if watching {
+                        ("Stop watching", Command::WatchShare(None))
+                    } else {
+                        ("Watch their screen", Command::WatchShare(Some(peer.id.clone())))
+                    };
+                    if kit::menu_item(ui, pal, Some(Icon::Screen), label, pal.text).clicked() {
+                        self.send(cmd);
+                        ui.close();
+                    }
+                }
+                match &contact {
+                    Some(c) => {
+                        if kit::menu_item(ui, pal, Some(Icon::Edit), "Rename contact", pal.text).clicked() {
+                            self.rename_contact = Some((c.id.clone(), c.name.clone()));
+                            self.rename_focus = true;
+                            ui.close();
+                        }
+                    }
+                    None => {
+                        if kit::menu_item(ui, pal, Some(Icon::UserPlus), "Save contact", pal.text)
+                            .on_hover_text("Call them later without an invite code")
+                            .clicked()
                         {
                             let (name, id) = (peer.name.clone(), peer.id.clone());
                             self.shared.edit_config(|c| {
                                 c.upsert_contact(&name, &id);
                             });
-                            self.shared
-                                .notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                            self.shared.notify(NoticeKind::Info, format!("Saved {name} to your contacts"));
+                            ui.close();
+                        }
+                    }
+                }
+                if kit::menu_item(ui, pal, Some(Icon::Copy), "Copy ID", pal.text).clicked() {
+                    ui.ctx().copy_text(peer.id.clone());
+                    self.shared.notify(NoticeKind::Info, format!("Copied {}'s ID", peer.name));
+                    ui.close();
+                }
+            });
+    }
+
+    fn mute_button(&mut self, ui: &mut Ui, pal: &Palette, info: &CallInfo, d: f32) -> Response {
+        let key = shortcut_text(ui.ctx(), &keys::MUTE);
+        let (icon, tone, tip) = if info.muted {
+            (Icon::MicOff, Tone::Stop, format!("Unmute ({key})"))
+        } else {
+            (Icon::Mic, Tone::Plain, format!("Mute ({key})"))
+        };
+        let level = if info.muted { 0.0 } else { info.input_level };
+        let tip = format!("{tip} · right-click to pick a microphone");
+        let r = kit::round(ui, pal, icon, tone, d, &tip, level);
+        if r.clicked() {
+            self.send(Command::SetMuted(!info.muted));
+        }
+        self.device_menu(&r, pal, true);
+        r
+    }
+
+    /// Right-click menu on the mic (`input`) or headphones button: pick the device.
+    fn device_menu(&mut self, resp: &Response, pal: &Palette, input: bool) {
+        let devices = self.devices.clone();
+        kit::context_menu(resp, pal)
+            .width(280.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(270.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                kit::menu_title(ui, pal, if input { "Microphone" } else { "Speaker" });
+                let current = {
+                    let c = self.shared.config();
+                    if input { c.input_device.clone() } else { c.output_device.clone() }
+                };
+                let (list, default) = if input {
+                    (&devices.inputs, devices.default_input.as_deref())
+                } else {
+                    (&devices.outputs, devices.default_output.as_deref())
+                };
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (value, label) in device_entries(list, default, current.as_ref()) {
+                            let on = value == current;
+                            let icon = on.then_some(Icon::Check);
+                            let color = if on { pal.accent_text } else { pal.text };
+                            if kit::menu_item(ui, pal, icon, &label, color).clicked() {
+                                if !on {
+                                    self.shared.edit_config(|c| {
+                                        if input {
+                                            c.input_device = value;
+                                        } else {
+                                            c.output_device = value;
+                                        }
+                                    });
+                                    self.send(Command::RestartAudio);
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                kit::menu_separator(ui, pal);
+                if kit::menu_item(ui, pal, Some(Icon::Sliders), "Sound settings", pal.text).clicked() {
+                    self.open_settings(super::settings::SettingsTab::Audio);
+                    ui.close();
+                }
+            });
+    }
+
+    fn deafen_button(&mut self, ui: &mut Ui, pal: &Palette, info: &CallInfo, d: f32) -> Response {
+        let key = shortcut_text(ui.ctx(), &keys::DEAFEN);
+        let (icon, tone, tip) = if info.deafened {
+            (Icon::HeadphonesOff, Tone::Stop, format!("Undeafen ({key})"))
+        } else {
+            (Icon::Headphones, Tone::Plain, format!("Deafen: hear nobody ({key})"))
+        };
+        let tip = format!("{tip} · right-click to pick a speaker");
+        let r = kit::round(ui, pal, icon, tone, d, &tip, 0.0);
+        if r.clicked() {
+            self.send(Command::SetDeafened(!info.deafened));
+        }
+        self.device_menu(&r, pal, false);
+        r
+    }
+
+    fn share_button(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo, d: f32) -> Response {
+        let key = shortcut_text(ui.ctx(), &keys::SHARE);
+        let sharing = info.sharing.is_some();
+        let (tone, tip) = if sharing {
+            (Tone::Accent, format!("Stop sharing ({key})"))
+        } else if info.share_starting {
+            (Tone::Plain, "Starting your screen share…".to_string())
+        } else {
+            (Tone::Plain, format!("Share your screen ({key})"))
+        };
+        let can = state.phase == Phase::InCall && !info.share_starting;
+        let r = ui
+            .add_enabled_ui(can || sharing, |ui| kit::round(ui, pal, Icon::ShareScreen, tone, d, &tip, 0.0))
+            .inner
+            .on_disabled_hover_text(if info.share_starting { "Starting your screen share…" } else { "Wait for the call to reconnect" });
+        if info.share_starting {
+            let spin = Rect::from_center_size(r.rect.center(), Vec2::splat(d - 6.0));
+            widgets::spinner(&mut ui.new_child(UiBuilder::new().max_rect(spin)), d - 6.0, pal.accent_text);
+        }
+        if r.clicked() {
+            if sharing {
+                self.send(Command::StopShare);
+            } else {
+                let ctx = ui.ctx().clone();
+                self.open_source_picker(&ctx, None);
+            }
+        }
+        r
+    }
+
+    fn add_button(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo, d: f32) -> Response {
+        let reconnecting = matches!(state.phase, Phase::Reconnecting { .. });
+        let tip = format!("Add people ({} / {MAX_ROOM_SIZE})", info.size());
+        let r = ui
+            .add_enabled_ui(!info.is_full() && !reconnecting, |ui| {
+                kit::round(ui, pal, Icon::UserPlus, Tone::Plain, d, &tip, 0.0)
+            })
+            .inner
+            .on_disabled_hover_text(if info.is_full() {
+                format!("This call is full ({MAX_ROOM_SIZE} people)")
+            } else {
+                "Wait for the call to reconnect".to_string()
+            });
+        if r.clicked() {
+            self.open_invite_modal();
+        }
+        r
+    }
+
+    /// The floating controls, centered under the board.
+    /// Returns true when the mic button has a non-zero live input level.
+    fn control_pill(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo) -> bool {
+        let d = 42.0;
+        let gap = 8.0;
+        let sep_w = 1.0 + 2.0 * gap;
+        let leave_w = 104.0;
+        let pad = 8.0;
+        let w = 4.0 * d + 3.0 * gap + sep_w + leave_w + 2.0 * pad;
+        let mut mic_active = false;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(((d + 2.0 * pad) / 2.0) as u8))
+                .inner_margin(Margin::same(pad as i8))
+                .shadow(egui::Shadow {
+                    offset: [0, 5],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(32),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let mic_r = self.mute_button(ui, pal, info, d);
+                        mic_active = (!info.muted && info.input_level >= 0.02)
+                            || kit::level_active(ui, mic_r.id);
+                        self.deafen_button(ui, pal, info, d);
+                        self.share_button(ui, pal, state, info, d);
+                        self.add_button(ui, pal, state, info, d);
+                        // Visual separator before the destructive Leave button.
+                        let (sep_r, _) = ui.allocate_exact_size(vec2(1.0, d - 14.0), Sense::hover());
+                        ui.painter().vline(
+                            sep_r.center().x,
+                            sep_r.top()..=sep_r.bottom(),
+                            Stroke::new(1.0, pal.border),
+                        );
+                        let tip = format!("Leave call ({})", shortcut_text(ui.ctx(), &keys::HANG_UP));
+                        if kit::button(ui, pal, Tone::Stop, Some(Icon::HangUp), "Leave", vec2(leave_w, d))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.send(Command::HangUp);
                         }
                     });
                 });
-                ui.add_space(2.0);
-            }
-        }
-
-        if let Some(my_id) = &state.my_id {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Your id").color(theme::TEXT_WEAK));
-                ui.label(
-                    RichText::new(short_id(my_id))
-                        .monospace()
-                        .color(theme::TEXT_WEAK),
-                )
-                .on_hover_text(my_id);
-                let copied = self.flash.active(&ctx, "my-id-call");
-                let (kind, icon, label) = if copied {
-                    (Kind::Success, Icon::Check, "Copied")
-                } else {
-                    (Kind::Secondary, Icon::Copy, "Copy")
-                };
-                if widgets::btn(ui, kind, Some(icon), label).clicked() {
-                    ctx.copy_text(my_id.clone());
-                    self.flash.set("my-id-call");
-                }
-            });
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(RichText::new("Preferences").strong().color(theme::TEXT));
-        ui.add_space(2.0);
-        let mut pin = self.always_on_top;
-        if ui
-            .checkbox(&mut pin, "Always on top")
-            .on_hover_text("Keep the call window floating above other windows.")
-            .changed()
-        {
-            self.set_always_on_top(&ctx, pin);
-        }
-        let mut stats = self.show_stats;
-        if ui
-            .checkbox(&mut stats, "Show connection stats")
-            .on_hover_text("Display ping, loss, bitrate and FPS over the call view.")
-            .changed()
-        {
-            self.set_show_stats(stats);
-        }
-        let mut reduce = self.shared.config().reduce_motion;
-        if ui.checkbox(&mut reduce, "Reduce motion").changed() {
-            self.shared.edit_config(|c| c.reduce_motion = reduce);
-        }
-        let mut cues = self.shared.config().sounds_enabled;
-        if ui
-            .checkbox(&mut cues, "Sound effects")
-            .on_hover_text("Sounds for screen sharing, mute and deafen, and the call ending.")
-            .changed()
-        {
-            self.shared.edit_config(|c| c.sounds_enabled = cues);
-        }
-        let mut hide = self.hide_self();
-        if super::home::hide_self_checkbox(ui, &mut hide).changed() {
-            self.shared.edit_config(|c| c.hide_self_from_share = hide);
-        }
-        let mut only = self.shared.config().only_contacts_can_call;
-        if ui.checkbox(&mut only, "Only contacts can call me").changed() {
-            self.shared
-                .edit_config(|c| c.only_contacts_can_call = only);
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(RichText::new("Shortcuts").strong().color(theme::TEXT));
-        ui.add_space(4.0);
-        egui::Grid::new("in_call_shortcuts")
-            .num_columns(2)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
-                let rows = [
-                    (shortcut_text(&ctx, &keys::MUTE), "Mute / unmute"),
-                    (shortcut_text(&ctx, &keys::DEAFEN), "Deafen / undeafen"),
-                    (shortcut_text(&ctx, &keys::SHARE), "Share / stop sharing"),
-                    (shortcut_text(&ctx, &keys::STATS), "Toggle stats"),
-                    (shortcut_text(&ctx, &keys::SETTINGS), "Toggle this panel"),
-                    (shortcut_text(&ctx, &keys::FULLSCREEN), "Full screen"),
-                    (shortcut_text(&ctx, &keys::HANG_UP), "Hang up"),
-                ];
-                for (k, what) in rows {
-                    widgets::kbd(ui, &k);
-                    ui.label(RichText::new(what).size(theme::SIZE_SMALL).color(theme::TEXT));
-                    ui.end_row();
-                }
-            });
-    }
-
-    fn source_picker(&mut self, ctx: &egui::Context, info: &CallInfo) {
-        let mut chosen: Option<CaptureSource> = None;
-        let mut close = false;
-        let enter = ctx.input(|i| i.key_pressed(Key::Enter));
-        // Sample focus before widgets run: TextEdit::singleline surrenders focus on
-        // Enter, so checking afterwards would mistake Enter-in-filter for "nothing focused".
-        let nothing_focused_before = ctx.memory(|m| m.focused().is_none());
-        let switching = info.sharing.is_some();
-        let resp = egui::Modal::new(egui::Id::unique("source_picker")).show(ctx, |ui| {
-            // Fit small windows: the list gives up height first so the quality
-            // controls and Share/Cancel row always stay visible.
-            let screen = ctx.content_rect();
-            ui.set_width((screen.width() - 80.0).clamp(320.0, 520.0));
-            let list_h = (screen.height() - 370.0).clamp(110.0, 320.0);
-            let title = if switching {
-                "Switch shared screen"
-            } else {
-                "Share your screen"
-            };
-            ui.label(RichText::new(title).size(20.0).strong().color(theme::TEXT));
-            widgets::hint(
-                ui,
-                "Pick a screen or window and choose your quality settings below.",
-            );
-            ui.add_space(8.0);
-            match &self.sources.value {
-                None => {
-                    ui.horizontal(|ui| {
-                        widgets::spinner(ui, 16.0, theme::ACCENT_HI);
-                        ui.label(
-                            RichText::new("Looking for screens and windows…")
-                                .color(theme::TEXT_WEAK),
-                        );
-                    });
-                }
-                Some(Err(e)) => {
-                    widgets::status_line(
-                        ui,
-                        Icon::Warning,
-                        theme::RED_TEXT,
-                        "Couldn't list your screens and windows. Try Refresh list.",
-                    )
-                    .on_hover_text(e.to_string());
-                }
-                Some(Ok(list)) if list.is_empty() => {
-                    widgets::hint(
-                        ui,
-                        "Nothing to share was found. Open the window you want to share, then Refresh.",
-                    );
-                }
-                Some(Ok(list)) => {
-                    if list.len() >= 6 || !self.source_filter.is_empty() {
-                        ui.horizontal(|ui| {
-                            widgets::icon(ui, Icon::Search, 16.0, theme::TEXT_WEAK);
-                            let has_query = !self.source_filter.is_empty();
-                            let clear_w = if has_query {
-                                theme::CONTROL_H + ui.spacing().item_spacing.x
-                            } else {
-                                0.0
-                            };
-                            let filter_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.source_filter)
-                                    .hint_text("Filter screens and windows")
-                                    .desired_width(ui.available_width() - clear_w),
-                            );
-                            if filter_resp.has_focus()
-                                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                            {
-                                self.source_filter.clear();
-                            }
-                            if has_query
-                                && widgets::icon_btn(
-                                    ui,
-                                    Kind::Ghost,
-                                    Icon::Close,
-                                    "Clear filter (Esc)",
-                                )
-                                .clicked()
-                            {
-                                self.source_filter.clear();
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-
-                    let filter = self.source_filter.clone();
-                    let mut matched_any = false;
-                    egui::ScrollArea::vertical()
-                        .max_height(list_h)
-                        .show(ui, |ui| {
-                            for (kind, heading) in [
-                                (SourceKind::Monitor, "Screens"),
-                                (SourceKind::Window, "Windows"),
-                            ] {
-                                let items: Vec<&CaptureSource> = list
-                                    .iter()
-                                    .filter(|s| {
-                                        s.kind == kind && source_matches_filter(&s.name, &filter)
-                                    })
-                                    .collect();
-                                if items.is_empty() {
-                                    continue;
-                                }
-                                matched_any = true;
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(heading.to_uppercase())
-                                        .size(11.5)
-                                        .strong()
-                                        .color(theme::TEXT_WEAK),
-                                );
-                                let icon = if kind == SourceKind::Monitor {
-                                    Icon::Screen
-                                } else {
-                                    Icon::Window
-                                };
-                                for s in items {
-                                    let selected = self.picker_selected.as_ref() == Some(s);
-                                    let row = source_row(ui, icon, &s.name, selected);
-                                    if row.clicked() || row.gained_focus() {
-                                        self.picker_selected = Some(s.clone());
-                                    }
-                                    if row.gained_focus() {
-                                        row.scroll_to_me(None);
-                                    }
-                                    if row.double_clicked() || (row.has_focus() && enter) {
-                                        chosen = Some(s.clone());
-                                    }
-                                }
-                            }
-                            if !matched_any {
-                                widgets::hint(
-                                    ui,
-                                    &format!(
-                                        "No screen or window matches \"{}\".",
-                                        self.source_filter.trim()
-                                    ),
-                                );
-                            }
-                        });
-                }
-            }
-
-            ui.add_space(10.0);
-            self.picker_quality_bar(ui, info);
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if !self.sources.loading
-                    && widgets::btn(ui, Kind::Ghost, None, "Refresh list").clicked()
-                {
-                    self.picker_selected = info.sharing_source.clone();
-                    self.sources.value = None;
-                    let ctx = ui.ctx().clone();
-                    self.refresh_sources(&ctx);
-                }
-                super::home::share_audio_checkbox(ui, &mut self.picker_draft.audio);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let pick = match &self.sources.value {
-                        Some(Ok(list)) => visible_picker_selection(
-                            self.picker_selected.as_ref(),
-                            list,
-                            &self.source_filter,
-                        )
-                        .cloned(),
-                        _ => None,
-                    };
-                    let action_label = if switching { "Switch" } else { "Share" };
-                    let share = ui
-                        .add_enabled_ui(pick.is_some(), |ui| {
-                            widgets::btn(
-                                ui,
-                                Kind::Primary,
-                                Some(Icon::ShareScreen),
-                                action_label,
-                            )
-                        })
-                        .inner
-                        .on_hover_text("Enter")
-                        .on_disabled_hover_text("Pick a screen or window first");
-                    // Enter on a focused control activates/unfocuses that control; with
-                    // nothing focused before this frame it submits the visible selection.
-                    if share.clicked() || (enter && nothing_focused_before && pick.is_some()) {
-                        chosen = pick;
-                    }
-                    if widgets::btn(ui, Kind::Secondary, None, "Cancel")
-                        .on_hover_text("Esc")
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
-            });
         });
-        if resp.should_close() {
-            close = true;
-        }
-        if close {
-            chosen = None;
-        }
-        if let Some(src) = chosen {
-            let draft = self.picker_draft;
-            self.shared.edit_config(|c| draft.apply_to(c));
-            self.send(Command::StartShare(src));
-            close = true;
-        }
-        if close {
-            self.picker_open = false;
-        }
-    }
-
-    /// Compact quality selectors inside the screen-share source picker.
-    /// Edits `self.picker_draft`; committed only when the user presses Share/Switch.
-    fn picker_quality_bar(&mut self, ui: &mut egui::Ui, info: &CallInfo) {
-        let draft = &mut self.picker_draft;
-        let encodable = call_video::encodable_codecs();
-        egui::Frame::new()
-            .fill(theme::SURFACE_HI)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    ui.label(
-                        RichText::new("Resolution")
-                            .size(theme::SIZE_SMALL)
-                            .color(theme::TEXT_WEAK),
-                    );
-                    egui::ComboBox::from_id_salt("picker_res")
-                        .width(76.0)
-                        .selected_text(draft.resolution.label())
-                        .show_ui(ui, |ui| {
-                            for r in ShareResolution::ALL {
-                                ui.selectable_value(&mut draft.resolution, r, r.label());
-                            }
-                        });
-
-                    ui.label(
-                        RichText::new("FPS")
-                            .size(theme::SIZE_SMALL)
-                            .color(theme::TEXT_WEAK),
-                    );
-                    egui::ComboBox::from_id_salt("picker_fps")
-                        .width(78.0)
-                        .selected_text(format!("{} fps", draft.fps))
-                        .show_ui(ui, |ui| {
-                            for f in SHARE_FPS_CHOICES {
-                                ui.selectable_value(&mut draft.fps, f, format!("{f} fps"));
-                            }
-                        });
-
-                    ui.label(
-                        RichText::new("Bitrate")
-                            .size(theme::SIZE_SMALL)
-                            .color(theme::TEXT_WEAK),
-                    )
-                    .on_hover_text(share_bitrate_hint());
-                    egui::ComboBox::from_id_salt("picker_br")
-                        .width(86.0)
-                        .selected_text(share_bitrate_label(draft.max_bitrate_kbps))
-                        .show_ui(ui, |ui| {
-                            for choice in SHARE_BITRATE_CHOICES {
-                                ui.selectable_value(
-                                    &mut draft.max_bitrate_kbps,
-                                    choice,
-                                    share_bitrate_label(choice),
-                                );
-                            }
-                            if let Some(cur) = draft.max_bitrate_kbps
-                                && !SHARE_BITRATE_CHOICES.contains(&Some(cur))
-                            {
-                                ui.selectable_value(
-                                    &mut draft.max_bitrate_kbps,
-                                    Some(cur),
-                                    share_bitrate_label(Some(cur)),
-                                );
-                            }
-                        });
-
-                    ui.label(
-                        RichText::new("Codec")
-                            .size(theme::SIZE_SMALL)
-                            .color(theme::TEXT_WEAK),
-                    );
-                    let common = info.common_decoders();
-                    egui::ComboBox::from_id_salt("picker_codec")
-                        .width(96.0)
-                        .selected_text(draft.codec.label())
-                        .show_ui(ui, |ui| {
-                            for c in ShareCodec::ALL {
-                                let label = super::home::codec_choice_label(
-                                    c,
-                                    &encodable,
-                                    Some(&common),
-                                );
-                                ui.selectable_value(&mut draft.codec, c, label);
-                            }
-                        });
-                });
-            });
+        mic_active
     }
 }
 
-fn source_matches_filter(name: &str, filter: &str) -> bool {
-    let needle = filter.trim().to_lowercase();
-    needle.is_empty() || name.to_lowercase().contains(&needle)
-}
-
-/// Returns `selected` only if it is present in `list` and matches `filter`.
-fn visible_picker_selection<'a>(
-    selected: Option<&'a CaptureSource>,
-    list: &[CaptureSource],
-    filter: &str,
-) -> Option<&'a CaptureSource> {
-    let sel = selected?;
-    list.iter()
-        .any(|s| s == sel && source_matches_filter(&s.name, filter))
-        .then_some(sel)
-}
-
-/// "You're sharing Firefox · 1920×1080 · 60 fps with sound".
-fn sharing_text(
-    prefix: &str,
-    src: &str,
-    resolution: Option<(u32, u32)>,
-    fps: u32,
-    audio: bool,
-) -> String {
-    let mut text = format!("{prefix} {src}");
-    if let Some((w, h)) = resolution {
-        text.push_str(&format!(" · {w}×{h}"));
-    }
-    if fps > 0 {
-        text.push_str(&format!(" · {fps} fps"));
-    }
-    if audio {
-        text.push_str(" with sound");
-    }
-    text
-}
-
-/// A full-width clickable row with an icon, for the source picker.
-fn source_row(ui: &mut egui::Ui, icon: Icon, name: &str, selected: bool) -> egui::Response {
-    let size = Vec2::new(ui.available_width(), 40.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, selected, name));
-    let hot = resp.hovered() || resp.has_focus();
-    let p = ui.painter();
-    let radius = CornerRadius::same(theme::RADIUS_SM);
-    let fill = if selected {
-        theme::ACCENT.linear_multiply(0.28)
-    } else if hot {
-        theme::SURFACE_HOVER
+/// Link quality, path and size as one dim line, with an explanation for hover.
+fn connection_summary(pal: &Palette, state: &UiState, info: &CallInfo) -> (Color32, String, String) {
+    let s = &info.stats;
+    let size = if info.is_group() {
+        format!(" · {} / {MAX_ROOM_SIZE}", info.size())
     } else {
-        theme::SURFACE_HI
+        String::new()
     };
-    p.rect_filled(rect, radius, fill);
-    if selected {
-        p.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.5, theme::ACCENT_HI),
+    if matches!(state.phase, Phase::Reconnecting { .. }) {
+        return (
+            pal.warn,
+            format!("Reconnecting…{size}"),
+            "The connection dropped. Trying to restore it.".into(),
+        );
+    }
+    let people = if info.is_group() {
+        format!("\n{} of {MAX_ROOM_SIZE} people in this call", info.size())
+    } else {
+        String::new()
+    };
+    let ping = s.ping_ms.or((s.rtt_ms > 0).then_some(s.rtt_ms));
+    let (color, q) = kit::quality(pal, ping, s.loss_pct);
+    let (path, why) = match s.path {
+        PathKind::Direct => (" · Direct", "Direct peer-to-peer connection."),
+        PathKind::Relay => (
+            " · Relay",
+            "Going through a relay server. Still end-to-end encrypted, but slower and with \
+             limited bandwidth.",
+        ),
+        PathKind::Unknown => ("", "Finding the best path…"),
+    };
+    (
+        color,
+        format!("{q}{path}{size}"),
+        format!("{why}\nPacket loss: {:.1} %{people}", s.loss_pct),
+    )
+}
+
+/// "12:03" since the call started.
+pub fn call_timer(info: &CallInfo) -> String {
+    format_duration(info.started.elapsed())
+}
+
+/// Smallest tile on the people board: the name and a status note still fit.
+const BOARD_TILE_MIN: Vec2 = vec2(118.0, 110.0);
+
+/// Columns and tile size that fill a board of `avail` with `count` people. One
+/// rule for every call size, so someone joining or leaving resizes the tiles a
+/// little instead of swapping to a different look. When they can't all fit, the
+/// tiles keep their smallest height and the board scrolls.
+fn board_grid(avail: Vec2, count: usize) -> (usize, Vec2) {
+    // A tile wider than this for its height only adds empty sides, so it
+    // doesn't count as better filled.
+    const MAX_ASPECT: f32 = 2.4;
+    let tile = |cols: usize| {
+        let rows = count.div_ceil(cols) as f32;
+        let w = ((avail.x - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+        // 2 px spare, so rounding can't bring up a scrollbar.
+        let h = ((avail.y - 2.0 - GAP * (rows - 1.0)) / rows).floor();
+        vec2(w, h.min(w))
+    };
+    let widest = (1..=count.clamp(1, 4)).rev().find(|&c| tile(c).x >= BOARD_TILE_MIN.x).unwrap_or(1);
+    let area = |t: Vec2| t.x.min(t.y * MAX_ASPECT) * t.y;
+    (1..=widest)
+        .map(|c| (c, tile(c)))
+        .filter(|(_, t)| t.y >= BOARD_TILE_MIN.y)
+        .max_by(|a, b| area(a.1).total_cmp(&area(b.1)))
+        .unwrap_or_else(|| (widest, vec2(tile(widest).x, BOARD_TILE_MIN.y)))
+}
+
+/// Cell `i` of a grid of `size` tiles, `cols` wide, starting at `origin`.
+fn grid_cell(origin: Pos2, cols: usize, size: Vec2, i: usize) -> Rect {
+    let (row, col) = (i / cols.max(1), i % cols.max(1));
+    Rect::from_min_size(origin + vec2(col as f32 * (size.x + GAP), row as f32 * (size.y + GAP)), size)
+}
+
+/// Run `add` in `cell` (without moving `ui`'s cursor) or, with no cell, in `ui`.
+fn in_cell<R>(ui: &mut Ui, cell: Option<Rect>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    match cell {
+        Some(r) => add(&mut ui.new_child(UiBuilder::new().max_rect(r))),
+        None => add(ui),
+    }
+}
+
+/// The shared screen's hover toolbar for a picture this wide: `(width, with
+/// volume slider)`, or `None` when even the buttons alone wouldn't fit.
+fn hover_bar_layout(stage_w: f32) -> Option<(f32, bool)> {
+    if stage_w >= HOVER_BAR_W + 80.0 {
+        Some((HOVER_BAR_W, true))
+    } else if stage_w >= HOVER_BAR_W - 74.0 + 20.0 {
+        Some((HOVER_BAR_W - 74.0, false))
+    } else {
+        None
+    }
+}
+
+/// Max text width for the top-left stream tag so it never overlaps the top-right
+/// hover toolbar; returns `None` when too little horizontal room remains.
+fn stream_tag_max_width(stage_w: f32) -> Option<f32> {
+    let bar_reserve = hover_bar_layout(stage_w).map_or(0.0, |(w, _)| w + 16.0);
+    // 10 px left inset + 16 px tag horizontal padding + 10 px right inset.
+    let avail = stage_w - 36.0 - bar_reserve;
+    (avail >= 80.0).then_some(avail)
+}
+
+/// Bare `Enter` answers an incoming call only after `ACCEPT_KEY_DELAY` and when no
+/// specific button (such as "Decline") currently holds keyboard focus.
+fn incoming_enter_accepts(elapsed_ready: bool, nothing_focused: bool) -> bool {
+    elapsed_ready && nothing_focused
+}
+
+/// True when the windowed video-stage hover toolbar should stay visible & interactive.
+fn video_hud_active(
+    pointer_in_stage: bool,
+    dragging_vol: bool,
+    stage_focused: bool,
+    focused_id: Option<egui::Id>,
+    hud_ids: &[Option<egui::Id>],
+) -> bool {
+    let hud_focused = focused_id.is_some_and(|f| hud_ids.contains(&Some(f)));
+    pointer_in_stage || dragging_vol || stage_focused || hud_focused
+}
+
+/// One line of text centered on `center`, cut with an ellipsis past `max_w`.
+fn paint_line(p: &egui::Painter, center: Pos2, text: &str, font: FontId, color: Color32, max_w: f32) {
+    let g = p.layout_job(kit::one_line(text, font, color, max_w.max(20.0)));
+    p.galley(center - g.size() / 2.0, g, color);
+}
+
+/// A big centered card for the ringing screens, with buttons under it.
+/// Returns the index of the clicked button.
+fn big_tile(
+    ui: &mut Ui,
+    pal: &Palette,
+    tile: &BigTile,
+    t: Option<f32>,
+    ringing: bool,
+    buttons: &[(&str, Icon, Tone, &str)],
+) -> Option<usize> {
+    let reveal = kit::reveal_t(ui.ctx(), ui.scope_id().with("big_tile_reveal"), 0.18);
+    let area = ui.available_rect_before_wrap();
+    let w = (area.width() - 8.0).min(320.0);
+    let h = (area.height() - 130.0).clamp(200.0, 330.0);
+    let top = area.top() + ((area.height() - 100.0 - h) / 2.0).max(0.0) + 8.0 * (1.0 - reveal);
+    let card = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
+    if let Some(tip) = tile.tip {
+        ui.interact(card, ui.scope_id().with("big_tile"), Sense::hover())
+            .on_hover_text(tip);
+    }
+    ui.scope(|ui| {
+        ui.multiply_opacity(reveal);
+        let p = ui.painter();
+        let tint = widgets::avatar_color(tile.id);
+        let r = CornerRadius::same(pal.radius);
+        kit::paint_shadow(p, card, r, 8, 28, 34);
+        p.rect(
+            card,
+            r,
+            kit::mix(pal.surface, tint, 0.16),
+            Stroke::new(1.0, pal.border),
             StrokeKind::Inside,
         );
-    }
-    let ir = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(18.0));
-    widgets::paint_icon(
-        p,
-        ir,
-        icon,
-        if hot || selected {
-            theme::TEXT
+        let d = (h * 0.3).clamp(72.0, 100.0);
+        let c = pos2(card.center().x, card.top() + h * 0.4);
+        let ring_c = kit::mix(tint, pal.text, 0.2);
+        if ringing {
+            widgets::paint_ripples(p, c, d / 2.0, t, ring_c);
         } else {
-            theme::TEXT_WEAK
-        },
-    );
-    if selected {
-        let cr = Rect::from_center_size(
-            pos2(rect.right() - 20.0, rect.center().y),
-            Vec2::splat(16.0),
-        );
-        widgets::paint_icon(p, cr, Icon::Check, theme::ACCENT_HI);
-    }
-    let max_w = rect.width() - 76.0;
-    // Long window titles stay on one line.
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        name.to_string(),
-        egui::FontId::proportional(14.5),
-        theme::TEXT,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
-    let galley = p.layout_job(job);
-    p.galley(
-        pos2(rect.left() + 42.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        theme::TEXT,
-    );
-    if resp.has_focus() {
-        widgets::focus_ring(ui, rect, radius);
-    }
-    resp.on_hover_text(name)
+            widgets::paint_pulse_halo(p, c, d / 2.0, t, ring_c);
+        }
+        kit::paint_avatar(p, c, d, tile.name, tile.id, 0.0, pal.go_text);
+        paint_line(p, pos2(c.x, card.bottom() - 62.0), tile.name, FontId::proportional(22.0), pal.text, w - 32.0);
+        paint_line(p, pos2(c.x, card.bottom() - 34.0), &tile.sub, FontId::proportional(13.0), pal.weak, w - 32.0);
+
+        let bw = 128.0;
+        let total = buttons.len() as f32 * bw + (buttons.len().saturating_sub(1)) as f32 * GAP;
+        let mut x = card.center().x - total / 2.0;
+        let mut clicked = None;
+        for (i, (label, icon, tone, key)) in buttons.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, card.bottom() + 18.0), vec2(bw, 44.0));
+            let resp = ui.put(r, |ui: &mut Ui| kit::button(ui, pal, *tone, Some(*icon), label, vec2(bw, 44.0)));
+            if resp.on_hover_text(*key).clicked() {
+                clicked = Some(i);
+            }
+            x += bw + GAP;
+        }
+        if let Some((note, color)) = &tile.note {
+            let y = card.bottom() + 18.0 + 44.0 + 20.0;
+            paint_line(ui.painter(), pos2(card.center().x, y), note, FontId::proportional(12.5), *color, area.width() - 16.0);
+        }
+        clicked
+    })
+    .inner
 }
 
-fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
+/// What a person tile shows.
+struct PersonTile<'a> {
+    name: &'a str,
+    id: &'a str,
+    note: &'a str,
+    level: f32,
+    muted: bool,
+    me: bool,
+    sharing: bool,
+    pending: bool,
+}
+
+/// Vertical geometry of a [`person_tile`]: avatar center & diameter, name center Y,
+/// and note center Y (`None`: no room for one) — all strictly inside `rect`.
+/// It never depends on whether there is a note: the note hangs below the
+/// centered avatar and name, so a tile doesn't jump when a status such as
+/// "Inviting…" comes or goes, and tiles side by side line up.
+#[derive(Debug, Clone, Copy)]
+struct PersonTileLayout {
+    avatar_center: Pos2,
+    avatar_d: f32,
+    name_y: f32,
+    name_font: f32,
+    note_y: Option<f32>,
+    small: bool,
+}
+
+fn person_tile_layout(rect: Rect) -> PersonTileLayout {
+    let h = rect.height();
+    let small = h < 100.0;
+    let name_font = if small { 11.5 } else if h < 126.0 { 13.5 } else { 14.5 };
+    let note_gap = if h < 126.0 { 15.0 } else { 19.0 };
+    let name_gap = if small { 10.0 } else if h < 126.0 { 12.0 } else { 17.0 };
+    let pad_y = if small { 8.0 } else { 10.0 };
+    let max_d = (h - 2.0 * pad_y - name_gap - name_font).max(24.0);
+    let avatar_d = (h * if small { 0.42 } else { 0.38 }).clamp(26.0, 108.0).min(max_d);
+    let total_h = avatar_d + name_gap + name_font;
+    let top = rect.center().y - total_h / 2.0;
+    let avatar_center = pos2(rect.center().x, top + avatar_d / 2.0);
+    let name_y = top + avatar_d + name_gap + name_font / 2.0;
+    let note_y = (!small).then_some(name_y + note_gap);
+    PersonTileLayout {
+        avatar_center,
+        avatar_d,
+        name_y,
+        name_font,
+        note_y,
+        small,
+    }
+}
+
+/// A person in the call, glowing smoothly while they speak.
+/// Returns `(response, level_active)` so `in_call` knows when to back off its tick rate.
+fn person_tile(ui: &mut Ui, pal: &Palette, size: Vec2, t: &PersonTile) -> (Response, bool) {
+    let sense = if t.me { Sense::hover() } else { Sense::click() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let label = if t.me { format!("{} (you)", t.name) } else { t.name.to_string() };
+    resp.widget_info(|| {
+        let role = if t.me { egui::Role::Label } else { egui::Role::Button };
+        egui::WidgetInfo::labeled(role, true, &label)
+    });
+    if !t.me {
+        kit::cursor_hand(ui, &resp);
+    }
+    let hov = if t.me {
+        0.0
+    } else {
+        kit::hover_t(ui, resp.id, resp.hovered() || resp.has_focus())
+    };
+    let press = if t.me {
+        0.0
+    } else {
+        kit::press_t(ui, resp.id, resp.is_pointer_button_down_on())
+    };
+    let shift = if kit::motion_on(ui) { press * 1.0 - hov * 0.6 } else { 0.0 };
+    let draw_rect = rect.translate(vec2(0.0, shift));
+
+    let smooth_lvl = kit::smooth_level(ui, resp.id, t.level);
+    let speak_amt = ((smooth_lvl - 0.025) / 0.975).clamp(0.0, 1.0).sqrt();
+
+    let p = ui.painter();
+    let r = CornerRadius::same(pal.radius.min(20));
+    let tint = widgets::avatar_color(t.id);
+    if hov > 0.01 {
+        kit::paint_shadow(p, draw_rect, r, 4, 14, (20.0 * hov * (1.0 - 0.5 * press)) as u8);
+    }
+    let base_tint = if t.pending { 0.06 } else { 0.12 };
+    let fill = kit::mix(pal.surface, tint, base_tint + 0.10 * hov + 0.03 * press);
+    let border_c = kit::mix(
+        kit::mix(pal.border, kit::mix(tint, pal.text, 0.2), hov),
+        pal.go,
+        speak_amt,
+    );
+    let stroke_w = 1.0 + 0.5 * hov + 2.0 * speak_amt;
+    p.rect(draw_rect, r, fill, Stroke::new(stroke_w, border_c), StrokeKind::Inside);
+
+    let lay = person_tile_layout(draw_rect);
+    let (c, d) = (lay.avatar_center, lay.avatar_d);
+    if t.pending {
+        let anim = kit::motion_on(ui).then(|| ui.input(|i| i.time) as f32);
+        widgets::paint_pulse_halo(p, c, d / 2.0, anim, pal.weak);
+    }
+    kit::paint_avatar(p, c, d, t.name, t.id, smooth_lvl, pal.go);
+    if t.muted {
+        kit::badge(p, pal, c + Vec2::splat(d * 0.36), (d * 0.36).max(16.0), Icon::MicOff, pal.stop);
+    }
+    if t.sharing {
+        let bd = if lay.small { 18.0 } else { 24.0 };
+        let bc = pos2(draw_rect.right() - bd / 2.0 - 8.0, draw_rect.top() + bd / 2.0 + 8.0);
+        kit::badge(p, pal, bc, bd, Icon::Screen, pal.accent);
+    }
+    paint_line(
+        p,
+        pos2(draw_rect.center().x, lay.name_y),
+        &label,
+        FontId::proportional(lay.name_font),
+        pal.text,
+        draw_rect.width() - 16.0,
+    );
+    if let Some(ny) = lay.note_y.filter(|_| !t.note.is_empty()) {
+        paint_line(p, pos2(draw_rect.center().x, ny), t.note, FontId::proportional(11.5), pal.weak, draw_rect.width() - 16.0);
+    }
+    if resp.has_focus() {
+        kit::focus_ring(ui, pal, draw_rect, r);
+    }
+    (resp, smooth_lvl > 0.0 || t.level >= 0.02)
+}
+
+/// Renders [`stats_overlay`] inside its own foreground `Area` so clicks, double-clicks,
+/// and hover tooltips never bleed through to the video stage or tiles behind it.
+fn stats_overlay_area(ctx: &egui::Context, pal: &Palette, info: &CallInfo, at: Rect) -> bool {
+    egui::Area::new(egui::Id::unique("stats_overlay"))
+        .fixed_pos(at.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| stats_overlay(ui, pal, info, at.height()))
+        .inner
+}
+
+/// Returns true when its close button was clicked.
+fn stats_overlay(ui: &mut Ui, pal: &Palette, info: &CallInfo, max_h: f32) -> bool {
+    let reveal = kit::reveal_t(ui.ctx(), egui::Id::unique("stats_overlay_reveal"), 0.14);
+    ui.multiply_opacity(reveal);
     let s = &info.stats;
+    let mut close = false;
     egui::Frame::new()
-        .fill(theme::SURFACE_HI.gamma_multiply(0.97))
-        .stroke(Stroke::new(1.0, theme::BORDER_HI))
-        .corner_radius(CornerRadius::same(theme::RADIUS))
-        .inner_margin(Margin::same(14))
+        .fill(pal.surface.gamma_multiply(0.97))
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(12))
         .shadow(ui.visuals().popup_shadow)
         .show(ui, |ui| {
-            ui.set_width(250.0);
+            ui.set_width(240.0);
             ui.horizontal(|ui| {
-                widgets::icon(ui, Icon::Stats, 16.0, theme::ACCENT_HI);
-                ui.label(
-                    RichText::new("Connection details")
-                        .size(theme::SIZE_H2)
-                        .strong()
-                        .color(theme::TEXT),
-                );
+                widgets::icon(ui, Icon::Stats, 16.0, pal.accent_text);
+                ui.label(RichText::new("Connection details").size(14.0).strong().color(pal.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tip = format!("Hide ({})", shortcut_text(ui.ctx(), &keys::STATS));
+                    close = kit::round(ui, pal, Icon::Close, Tone::Ghost, 24.0, &tip, 0.0).clicked();
+                });
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             let (path, path_color) = match s.path {
-                PathKind::Direct => ("Direct (P2P)", theme::GREEN_TEXT),
-                PathKind::Relay => ("Relay server", theme::AMBER),
-                PathKind::Unknown => ("Detecting…", theme::TEXT_WEAK),
+                PathKind::Direct => ("Direct (P2P)", pal.go_text),
+                PathKind::Relay => ("Relay server", pal.warn),
+                PathKind::Unknown => ("Detecting…", pal.weak),
             };
             let sections = stats_sections(info);
-            // Short windows: scroll instead of spilling past the video area.
-            let max_h = (ui.available_height() - 28.0).max(80.0);
+            // Short windows: scroll instead of spilling past the board.
+            let scroll_h = (max_h - 56.0).max(80.0);
             egui::ScrollArea::vertical()
-                .max_height(max_h)
+                .max_height(scroll_h)
                 .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
                     for (i, (title, rows)) in sections.into_iter().enumerate() {
                         if let Some(title) = title {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(title).size(12.0).strong().color(theme::TEXT));
+                            kit::divider(ui, pal);
+                            ui.label(RichText::new(title).size(12.0).strong().color(pal.text));
                         }
                         egui::Grid::new(("stats_grid", i))
                             .num_columns(2)
-                            .min_col_width(96.0)
+                            .min_col_width(90.0)
                             .spacing([10.0, 3.0])
                             .show(ui, |ui| {
                                 if i == 0 {
-                                    ui.label(
-                                        RichText::new("Path").size(12.0).color(theme::TEXT_WEAK),
-                                    );
-                                    ui.label(
-                                        RichText::new(path)
-                                            .size(12.0)
-                                            .monospace()
-                                            .strong()
-                                            .color(path_color),
-                                    );
+                                    ui.label(RichText::new("Path").size(12.0).color(pal.weak));
+                                    ui.label(RichText::new(path).size(12.0).monospace().strong().color(path_color));
                                     ui.end_row();
                                 }
                                 for (k, v) in rows {
-                                    ui.label(RichText::new(k).size(12.0).color(theme::TEXT_WEAK));
-                                    ui.label(
-                                        RichText::new(v).size(12.0).monospace().color(theme::TEXT),
+                                    ui.add_sized(
+                                        vec2(96.0, 16.0),
+                                        egui::Label::new(RichText::new(k).size(12.0).color(pal.weak)).truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(v).size(12.0).monospace().color(pal.text)).truncate(),
                                     );
                                     ui.end_row();
                                 }
@@ -2915,6 +1798,7 @@ fn stats_overlay(ui: &mut egui::Ui, info: &CallInfo) {
                     }
                 });
         });
+    close
 }
 
 type StatsRows = Vec<(String, String)>;
@@ -3010,15 +1894,42 @@ fn stats_sections(info: &CallInfo) -> Vec<(Option<&'static str>, StatsRows)> {
     sections
 }
 
-/// Number of columns in the voice-only group grid for `avail_w` and `count` remote peers.
-fn grid_columns(avail_w: f32, count: usize) -> usize {
-    if count <= 1 || avail_w < 420.0 {
-        1
-    } else if count <= 4 || avail_w < 720.0 {
-        2
-    } else {
-        3
+pub(super) fn source_matches_filter(name: &str, filter: &str) -> bool {
+    let needle = filter.trim().to_lowercase();
+    needle.is_empty() || name.to_lowercase().contains(&needle)
+}
+
+/// Returns `selected` only if it is present in `list` and matches `filter`.
+pub(super) fn visible_picker_selection<'a>(
+    selected: Option<&'a CaptureSource>,
+    list: &[CaptureSource],
+    filter: &str,
+) -> Option<&'a CaptureSource> {
+    let sel = selected?;
+    list.iter()
+        .any(|s| s == sel && source_matches_filter(&s.name, filter))
+        .then_some(sel)
+}
+
+/// "You're sharing Firefox · 1920×1080 · 60 fps with sound".
+fn sharing_text(
+    prefix: &str,
+    src: &str,
+    resolution: Option<(u32, u32)>,
+    fps: u32,
+    audio: bool,
+) -> String {
+    let mut text = format!("{prefix} {src}");
+    if let Some((w, h)) = resolution {
+        text.push_str(&format!(" · {w}×{h}"));
     }
+    if fps > 0 {
+        text.push_str(&format!(" · {fps} fps"));
+    }
+    if audio {
+        text.push_str(" with sound");
+    }
+    text
 }
 
 /// Short status text for a peer that is not yet connected (or reconnecting).
@@ -3047,18 +1958,10 @@ fn sharing_hover(text: String, info: &CallInfo, enabled: bool) -> String {
     }
 }
 
-/// Caption under the peer's avatar while no picture of theirs is on screen.
-fn remote_placeholder_caption(remote_share: bool, sharing: bool) -> &'static str {
-    match (remote_share, sharing) {
-        (true, _) => "Their screen share is starting…",
-        (false, true) => "You're sharing. Their screen appears here if they share too",
-        (false, false) => "Their screen appears here when they share it",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use call_video::SourceKind;
 
     #[test]
     fn firewall_hint_states() {
@@ -3107,6 +2010,237 @@ mod tests {
     }
 
     #[test]
+    fn hover_bar_drops_the_slider_then_hides_on_small_pictures() {
+        assert_eq!(hover_bar_layout(432.0), Some((HOVER_BAR_W, true)));
+        let (w, slider) = hover_bar_layout(220.0).unwrap();
+        assert!(!slider && w + 20.0 <= 220.0);
+        assert_eq!(hover_bar_layout(120.0), None);
+    }
+
+    #[test]
+    fn stream_tag_leaves_room_for_hover_toolbar() {
+        // Default 468 px window (~436 px stage): both toolbar and tag fit cleanly without overlap.
+        let tag_w = stream_tag_max_width(436.0).expect("tag fits at default width");
+        assert!(tag_w + 36.0 + HOVER_BAR_W + 16.0 <= 436.0 + 0.1);
+        // Min 380 px window (~348 px stage): tag fits or yields cleanly, never overlaps toolbar.
+        if let Some(w) = stream_tag_max_width(348.0) {
+            let bar_w = hover_bar_layout(348.0).unwrap().0;
+            assert!(w + 36.0 + bar_w + 16.0 <= 348.0 + 0.1);
+        }
+        // Very narrow stage where toolbar takes almost all space: tag hides.
+        assert_eq!(stream_tag_max_width(240.0), None);
+        // Tiny stage where toolbar itself is hidden: tag uses remaining width.
+        assert!(stream_tag_max_width(140.0).is_some());
+    }
+
+    #[test]
+    fn person_tile_layout_keeps_avatar_name_and_note_inside_rect() {
+        for h in [76.0_f32, 100.0, 110.0, 116.0, 130.0, 200.0] {
+            let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(140.0, h));
+            let lay = person_tile_layout(rect);
+            let avatar_top = lay.avatar_center.y - lay.avatar_d / 2.0;
+            let avatar_bot = lay.avatar_center.y + lay.avatar_d / 2.0;
+            assert!(avatar_top >= rect.top() + 4.0, "h={h} avatar top clipped");
+            assert!(lay.name_y - lay.name_font / 2.0 > avatar_bot, "h={h} name overlaps avatar");
+            assert!(lay.name_y + lay.name_font / 2.0 <= rect.bottom() - 4.0, "h={h} name clipped");
+            assert_eq!(lay.note_y.is_some(), h >= 100.0, "h={h}");
+            if let Some(ny) = lay.note_y {
+                assert!(ny > lay.name_y, "h={h} note above name");
+                assert!(ny + 6.0 <= rect.bottom() - 4.0, "h={h} note spills past bottom: ny={ny} bot={}", rect.bottom());
+            }
+        }
+    }
+
+    #[test]
+    fn incoming_enter_does_not_steal_focus_from_decline_button() {
+        assert!(incoming_enter_accepts(true, true));
+        assert!(!incoming_enter_accepts(false, true));
+        // Focused "Decline" button: bare Enter must NOT fire Accept.
+        assert!(!incoming_enter_accepts(true, false));
+    }
+
+    #[test]
+    fn video_hud_stays_visible_on_tab_into_toolbar_under_reduce_motion() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let stage_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(420.0, 240.0));
+        let hud_ids_key = egui::Id::unique("test_video_hud_ids");
+
+        let run_step = |raw: egui::RawInput| -> (egui::Id, Option<egui::Id>, bool) {
+            let mut stage_id = egui::Id::NULL;
+            let mut mute_id = None;
+            let mut active = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(stage_rect, ui.scope_id().with("stage"), Sense::click());
+                stage_id = resp.id;
+                let focused = ui.ctx().memory(|m| m.focused());
+                let last_ids = ui.data(|d| d.get_temp::<[Option<egui::Id>; 5]>(hud_ids_key).unwrap_or([None; 5]));
+                active = video_hud_active(false, false, resp.has_focus(), focused, &last_ids);
+                let hud_vis = kit::bool_t(ui, ui.scope_id().with("hud"), active, 0.14);
+                if hud_vis > 0.01 {
+                    let r = kit::round(ui, &kit::LIGHT, Icon::Volume, Tone::Ghost, 30.0, "Mute", 0.0);
+                    mute_id = Some(r.id);
+                    ui.data_mut(|d| d.insert_temp(hud_ids_key, [Some(r.id), None, None, None, None]));
+                }
+            });
+            out.textures_delta.clear();
+            (stage_id, mute_id, active)
+        };
+
+        // Pass 1: focus stage -> HUD renders and records mute button's ID.
+        let (stage_id, _, _) = run_step(egui::RawInput { time: Some(1.0), ..Default::default() });
+        ctx.memory_mut(|m| m.request_focus(stage_id));
+        let (_, mute_id, active) = run_step(egui::RawInput { time: Some(1.1), ..Default::default() });
+        assert!(active);
+        let mute_id = mute_id.expect("HUD should render while stage has focus");
+
+        // Pass 2: Tab moves focus from stage to mute button under reduce_motion (0 s anim).
+        // HUD MUST remain active immediately with zero 1-frame disappearance!
+        ctx.memory_mut(|m| m.request_focus(mute_id));
+        let (_, mute_after, active_after) = run_step(egui::RawInput { time: Some(1.2), ..Default::default() });
+        assert!(active_after, "HUD disappeared on Tab-in under reduce_motion");
+        assert_eq!(mute_after, Some(mute_id));
+    }
+
+    #[test]
+    fn video_hud_stays_active_on_slider_release_outside_stage() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let stage_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(420.0, 240.0));
+        let slider_key = egui::Id::unique("test_stage_vol_id");
+        let mut vol = 1.0_f32;
+
+        let run_pass = |raw: egui::RawInput, vol: &mut f32| -> (Rect, bool, bool) {
+            let mut slider_rect = Rect::NOTHING;
+            let mut active = false;
+            let mut stopped = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let last_id = ui.data(|d| d.get_temp::<egui::Id>(slider_key));
+                let dragging_vol = ui.ctx().dragged_id().is_some_and(|d| Some(d) == last_id)
+                    || ui.ctx().drag_stopped_id().is_some_and(|d| Some(d) == last_id);
+                active = video_hud_active(ui.rect_contains_pointer(stage_rect), dragging_vol, false, None, &[None; 5]);
+                let hud_vis = kit::bool_t(ui, ui.scope_id().with("hud_drag"), active, 0.14);
+                if hud_vis > 0.01 {
+                    let s = ui.put(
+                        Rect::from_min_size(pos2(300.0, 20.0), vec2(80.0, 24.0)),
+                        egui::Slider::new(vol, 0.0..=2.0).show_value(false),
+                    );
+                    slider_rect = s.rect;
+                    stopped = s.drag_stopped();
+                    ui.data_mut(|d| d.insert_temp(slider_key, s.id));
+                }
+            });
+            out.textures_delta.clear();
+            (slider_rect, active, stopped)
+        };
+
+        // Hover stage so HUD appears and we learn slider rect.
+        let (slider_rect, active, _) = run_pass(
+            egui::RawInput {
+                time: Some(1.0),
+                events: vec![egui::Event::PointerMoved(stage_rect.center())],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        assert!(active);
+        let grab = slider_rect.center();
+
+        // Press slider, then drag outside stage_rect.
+        let _ = run_pass(
+            egui::RawInput {
+                time: Some(1.1),
+                events: vec![
+                    egui::Event::PointerMoved(grab),
+                    egui::Event::PointerButton {
+                        pos: grab,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        let outside = pos2(stage_rect.right() + 60.0, stage_rect.top() - 20.0);
+        let (_, active_drag, _) = run_pass(
+            egui::RawInput {
+                time: Some(1.2),
+                events: vec![egui::Event::PointerMoved(outside)],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        assert!(active_drag);
+
+        // Release outside stage_rect under reduce_motion: HUD must stay alive for the release
+        // frame so `s.drag_stopped()` runs and persists the new volume.
+        let (_, active_release, stopped) = run_pass(
+            egui::RawInput {
+                time: Some(1.3),
+                events: vec![egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            &mut vol,
+        );
+        assert!(active_release, "HUD vanished on release outside stage under reduce_motion");
+        assert!(stopped, "slider drag_stopped() must fire on release frame to persist volume");
+    }
+
+    #[test]
+    fn people_strip_budget_fits_tile_padding_and_scrollbar() {
+        let strip_no_bar = 6.0 + 2.0 + 2.0 * PEOPLE_STRIP_PAD + PEOPLE_STRIP_TILE_H;
+        assert!(PEOPLE_STRIP_H >= strip_no_bar + 12.0, "PEOPLE_STRIP_H={PEOPLE_STRIP_H} clips strip/scrollbar");
+        // Typical 480 px tall window with header + pill (~340 px avail): stage + full strip fit without clipping.
+        let avail_y = 340.0;
+        let max_h = watched_stage_max_height(avail_y);
+        assert!(max_h + PEOPLE_STRIP_H <= avail_y + 0.1);
+        // Tight height clamps video gracefully at 80 px.
+        assert_eq!(watched_stage_max_height(140.0), 80.0);
+    }
+
+    #[test]
+    fn board_fills_the_window_for_any_number_of_people() {
+        // The board in a default window, a tall one, a wide one and the smallest.
+        for avail in [vec2(426.0, 440.0), vec2(391.0, 720.0), vec2(1200.0, 600.0), vec2(338.0, 300.0)] {
+            for count in 2..=MAX_ROOM_SIZE {
+                let (cols, t) = board_grid(avail, count);
+                let rows = count.div_ceil(cols) as f32;
+                assert!(t.x >= BOARD_TILE_MIN.x && t.y >= BOARD_TILE_MIN.y, "{count} at {avail:?}: {t:?}");
+                assert!(cols as f32 * (t.x + GAP) - GAP <= avail.x, "{count} at {avail:?}: too wide");
+                let used = rows * (t.y + GAP) - GAP;
+                assert!(used <= avail.y || t.y == BOARD_TILE_MIN.y, "{count} at {avail:?}: scrolls for no reason");
+            }
+        }
+        // Two people: stacked in a tall window, side by side in a wide one.
+        let default = vec2(426.0, 440.0);
+        assert_eq!(board_grid(default, 2).0, 1);
+        assert_eq!(board_grid(vec2(1200.0, 600.0), 2).0, 2);
+        // Inviting a third keeps the column and the board full, not tiny tiles on top.
+        let (cols, t) = board_grid(default, 3);
+        assert_eq!(cols, 1);
+        assert!(3.0 * t.y + 2.0 * GAP > default.y - 8.0, "{t:?}");
+        assert_eq!(board_grid(default, 4).0, 2);
+    }
+
+    #[test]
+    fn grid_cells_wrap_into_rows() {
+        let size = vec2(100.0, 80.0);
+        let o = pos2(10.0, 20.0);
+        // One column (a tall window): the second person goes under the first.
+        assert_eq!(grid_cell(o, 1, size, 1).min, pos2(10.0, 20.0 + 80.0 + GAP));
+        // Two columns: side by side, then a new row.
+        assert_eq!(grid_cell(o, 2, size, 1).min, pos2(10.0 + 100.0 + GAP, 20.0));
+        assert_eq!(grid_cell(o, 2, size, 2).min, pos2(10.0, 20.0 + 80.0 + GAP));
+    }
+
+    #[test]
     fn fit_keeps_aspect() {
         let s = fit_size(Vec2::new(1920.0, 1080.0), Vec2::new(960.0, 960.0));
         assert_eq!(s, Vec2::new(960.0, 540.0));
@@ -3130,6 +2264,29 @@ mod tests {
         assert_eq!(quality(Some(200), 0.0), Quality::Fair);
         assert_eq!(quality(Some(400), 0.0), Quality::Poor);
         assert_eq!(quality(Some(40), 12.0), Quality::Poor);
+    }
+
+    #[test]
+    fn connection_line_names_path_and_group_size() {
+        let pal = &kit::LIGHT;
+        let in_call = UiState { phase: Phase::InCall, ..Default::default() };
+        let mut info = CallInfo::new("Bob".into(), "peer".into(), false);
+        info.stats.ping_ms = Some(40);
+        info.stats.path = PathKind::Relay;
+        let (_, text, tip) = connection_summary(pal, &in_call, &info);
+        assert_eq!(text, "Good · 40 ms · Relay");
+        assert!(tip.contains("relay server"));
+        info.peers.push(PeerInfo::new("carol".into(), "Carol".into(), PeerStatus::Ringing));
+        let (_, text, tip) = connection_summary(pal, &in_call, &info);
+        assert!(text.ends_with(&format!("· 3 / {MAX_ROOM_SIZE}")), "{text}");
+        assert!(tip.contains(&format!("3 of {MAX_ROOM_SIZE} people")), "{tip}");
+        let reconnecting = UiState {
+            phase: Phase::Reconnecting { deadline: Instant::now() },
+            ..Default::default()
+        };
+        let (color, text, _) = connection_summary(pal, &reconnecting, &info);
+        assert_eq!(color, pal.warn);
+        assert!(text.starts_with("Reconnecting"));
     }
 
     #[test]
@@ -3188,27 +2345,6 @@ mod tests {
     }
 
     #[test]
-    fn group_grid_columns_are_responsive() {
-        assert_eq!(grid_columns(900.0, 1), 1);
-        assert_eq!(grid_columns(360.0, 4), 1);
-        assert_eq!(grid_columns(600.0, 2), 2);
-        assert_eq!(grid_columns(600.0, 6), 2);
-        assert_eq!(grid_columns(900.0, 4), 2);
-        assert_eq!(grid_columns(900.0, 5), 3);
-        assert_eq!(grid_columns(900.0, 7), 3);
-    }
-
-    #[test]
-    fn placeholder_caption_follows_both_shares() {
-        assert_eq!(
-            remote_placeholder_caption(false, false),
-            "Their screen appears here when they share it"
-        );
-        assert!(remote_placeholder_caption(false, true).starts_with("You're sharing"));
-        assert!(remote_placeholder_caption(true, true).contains("starting"));
-    }
-
-    #[test]
     fn picker_hides_filtered_out_selection() {
         let mon = CaptureSource {
             id: 1,
@@ -3233,6 +2369,7 @@ mod tests {
 
     #[test]
     fn picker_draft_only_commits_when_applied() {
+        use crate::config::ShareResolution;
         let mut cfg = crate::config::Config::default();
         let mut draft = super::super::PickerDraft::from_config(&cfg);
         draft.fps = 60;
