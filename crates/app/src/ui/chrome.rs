@@ -8,9 +8,8 @@
 //! tray keeps working.
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Id, Margin, Order, PointerButton, Rect,
-    ResizeDirection, Response, Role, Sense, Stroke, Ui, ViewportCommand, WidgetInfo, pos2,
-    vec2,
+    self, Color32, CursorIcon, FontId, Id, Margin, Order, PointerButton, Rect, ResizeDirection,
+    Response, Role, Sense, Stroke, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
 
 use super::kit::{self, Palette};
@@ -64,7 +63,8 @@ pub fn title_bar(ui: &mut Ui, pal: &Palette, title: &str) {
         .show(&ctx, |ui| {
             ui.painter().rect_filled(bar, 0.0, pal.bg);
             // Registered first, so the buttons drawn after it win the hit test.
-            let drag = ui.interact(bar, Id::unique("title_bar_drag"), Sense::click_and_drag());
+            // Non-focusable so Tab stays in app content, like a native title bar.
+            let drag = ui.interact(bar, Id::unique("title_bar_drag"), Sense::CLICK | Sense::DRAG);
             if drag.double_clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             } else if drag.is_pointer_button_down_on()
@@ -79,14 +79,17 @@ pub fn title_bar(ui: &mut Ui, pal: &Palette, title: &str) {
             let close = Rect::from_min_size(pos2(bar.right() - BUTTON_W, bar.top()), vec2(BUTTON_W, BAR_H));
             let min = close.translate(vec2(-BUTTON_W, 0.0));
             let fg = if focused { pal.weak } else { kit::mix(pal.weak, pal.bg, 0.45) };
-            let text_clip = Rect::from_min_max(bar.min, pos2(min.left() - 8.0, bar.bottom()));
-            ui.painter().with_clip_rect(text_clip).text(
-                pos2(bar.left() + 14.0, bar.center().y),
-                Align2::LEFT_CENTER,
-                title,
-                FontId::proportional(12.5),
-                fg,
-            );
+            let text_left = bar.left() + 14.0;
+            let text_w = min.left() - 8.0 - text_left;
+            if text_w >= 10.0 {
+                let text_clip = Rect::from_min_max(bar.min, pos2(min.left() - 8.0, bar.bottom()));
+                let g = ui.painter().layout_job(kit::one_line(title, FontId::proportional(12.5), fg, text_w));
+                ui.painter().with_clip_rect(text_clip).galley(
+                    pos2(text_left, bar.center().y - g.size().y / 2.0),
+                    g,
+                    fg,
+                );
+            }
 
             if caption_button(ui, pal, min, Glyph::Minimize, focused).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -107,7 +110,8 @@ fn caption_button(ui: &mut Ui, pal: &Palette, rect: Rect, glyph: Glyph, focused:
     let id = Id::unique(("caption_button", glyph as u8));
     // Sensing drags too makes the button, not the bar under it, own a press
     // that starts on it: egui routes clicks and drags to separate widgets.
-    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    // Non-focusable so Tab stays in app content, like native caption buttons.
+    let resp = ui.interact(rect, id, Sense::CLICK | Sense::DRAG);
     let label = match glyph {
         Glyph::Minimize => "Minimize",
         Glyph::Close => "Close",
@@ -197,8 +201,10 @@ pub fn resize_edges(ctx: &egui::Context) {
         let v = i.viewport();
         (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false))
     });
-    let active = !(maximized || fullscreen);
     let screen = ctx.content_rect();
+    let active = !(maximized || fullscreen)
+        && screen.width() >= 2.0 * CORNER
+        && screen.height() >= 2.0 * CORNER;
     egui::Area::new(Id::unique("resize_edges"))
         .order(Order::Tooltip)
         .fixed_pos(screen.min)
@@ -209,7 +215,8 @@ pub fn resize_edges(ctx: &egui::Context) {
             }
             for (i, (dir, rect)) in handles(screen).into_iter().enumerate() {
                 // Click too, so the press can't also click a button underneath.
-                let resp = ui.interact(rect, Id::unique(("resize_handle", i)), Sense::click_and_drag());
+                // Non-focusable so the 12 edge handles don't enter keyboard Tab order.
+                let resp = ui.interact(rect, Id::unique(("resize_handle", i)), Sense::CLICK | Sense::DRAG);
                 if resp.hovered() || resp.is_pointer_button_down_on() {
                     ctx.set_cursor_icon(cursor_for(dir));
                 }
@@ -388,5 +395,102 @@ mod tests {
         assert_eq!(cursor_for(ResizeDirection::West), CursorIcon::ResizeHorizontal);
         assert_eq!(cursor_for(ResizeDirection::SouthEast), CursorIcon::ResizeNwSe);
         assert_eq!(cursor_for(ResizeDirection::SouthWest), CursorIcon::ResizeNeSw);
+    }
+
+    #[test]
+    fn chrome_and_resize_handles_do_not_enter_tab_order() {
+        let ctx = egui::Context::default();
+        let pass = |t: f64, events: Vec<egui::Event>| -> (Id, Id) {
+            let mut ids = (Id::NULL, Id::NULL);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen()),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    title_bar(ui, &kit::LIGHT, "call-app");
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ids.0 = ui.button("First").id;
+                        ids.1 = ui.button("Second").id;
+                    });
+                    resize_edges(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            ids
+        };
+        pass(0.1, Vec::new());
+        let (a, b) = pass(0.2, Vec::new());
+        let tab = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]
+        };
+        let mut seen = Vec::new();
+        for step in 0..4 {
+            pass(0.3 + step as f64 * 0.1, tab());
+            let f = ctx.memory(|m| m.focused());
+            assert!(
+                f.is_none() || f == Some(a) || f == Some(b),
+                "step {step} landed on chrome: {f:?}"
+            );
+            seen.push(f);
+        }
+        assert!(seen.contains(&Some(a)) && seen.contains(&Some(b)), "{seen:?}");
+    }
+
+    #[test]
+    fn long_title_ellipsizes_and_tiny_window_stays_valid() {
+        let ctx = egui::Context::default();
+        let long = "In call with Maximiliana Wolfeschlegelsteinhausen, Ardeshir — call-app";
+        let mut last_shapes = Vec::new();
+        for t in [0.1, 0.2, 0.3] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(380.0, 480.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    title_bar(ui, &kit::LIGHT, long);
+                    egui::CentralPanel::default().show(ui, |_| {});
+                    resize_edges(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        let max_x = 380.0 - 2.0 * BUTTON_W - 8.0;
+        let mut saw_title = false;
+        for clipped in &last_shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                saw_title = true;
+                assert!(t.galley.elided, "long title should ellipsize: {:?}", t.galley.text());
+                let r = t.galley.rect.translate(t.pos.to_vec2());
+                assert!(r.right() <= max_x + 0.5, "title ran past caption buttons: {r:?} > {max_x}");
+            }
+        }
+        assert!(saw_title);
+
+        // Zero-size / minimized window must not panic or send resize commands.
+        let mut tiny = ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.4),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::Vec2::ZERO)),
+                ..Default::default()
+            },
+            |ui| {
+                title_bar(ui, &kit::LIGHT, long);
+                egui::CentralPanel::default().show(ui, |_| {});
+                resize_edges(ui.ctx());
+            },
+        );
+        tiny.textures_delta.clear();
     }
 }

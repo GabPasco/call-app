@@ -1575,7 +1575,7 @@ const SHEET_MARGIN: i8 = 18;
 /// title bar, which stays above (and usable over) every sheet.
 pub fn sheet_bounds(ctx: &egui::Context) -> Rect {
     let mut r = ctx.content_rect();
-    r.min.y += super::chrome::top_inset(ctx);
+    r.min.y = (r.min.y + super::chrome::top_inset(ctx)).min(r.max.y);
     r
 }
 
@@ -1708,6 +1708,20 @@ mod tests {
         let mid = (inset + screen.bottom()) / 2.0;
         assert!((sheet_rect.center().y - mid).abs() <= 1.0, "sheet {sheet_rect:?}, room center {mid}");
         assert_eq!(sheet_bounds(&ctx).top(), inset);
+
+        // Tiny / minimized window: sheet_bounds stays non-inverted.
+        let mut tiny = ctx.run_ui(
+            egui::RawInput {
+                time: Some(5.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(0.0, 10.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let b = sheet_bounds(ui.ctx());
+                assert!(b.min.y <= b.max.y && b.height() >= 0.0, "inverted bounds {b:?}");
+            },
+        );
+        tiny.textures_delta.clear();
     }
 
     #[test]

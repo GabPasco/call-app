@@ -125,7 +125,7 @@ impl Rig {
                 let ctx = ui.ctx().clone();
                 let state = app.shared.snapshot();
                 if chrome::CUSTOM_TITLE_BAR {
-                    chrome::title_bar(ui, kit::palette(&ctx), "In call — call-app");
+                    chrome::title_bar(ui, kit::palette(&ctx), &super::status_title("call-app", &state));
                 }
                 app.in_call(ui, &state, false);
                 let info = state.call.as_ref().unwrap();
