@@ -13,6 +13,9 @@ use crate::ui::widgets::Icon;
 const SHEET_MARGIN: i8 = 18;
 /// Vertical backdrop breathing room around a sheet (16 px top + 16 px bottom).
 const SHEET_BACKDROP_Y: f32 = 32.0;
+/// First-frame height estimate for a sheet footer (divider ~37 px + ~36 px action row)
+/// so sheets with footers never overflow `sheet_bounds` before the footer is measured.
+const DEFAULT_FOOTER_ESTIMATE: f32 = 76.0;
 
 /// The part of the window sheets are laid out in: all of it but the custom
 /// title bar, which stays above (and usable over) every sheet.
@@ -191,6 +194,7 @@ pub struct Sheet<'a> {
     max_width: f32,
     scroll_salt: Option<&'a str>,
     body_spacing: f32,
+    has_footer: bool,
 }
 
 impl<'a> Sheet<'a> {
@@ -202,6 +206,7 @@ impl<'a> Sheet<'a> {
             max_width: 460.0,
             scroll_salt: None,
             body_spacing: 8.0,
+            has_footer: false,
         }
     }
 
@@ -225,6 +230,13 @@ impl<'a> Sheet<'a> {
         self
     }
 
+    /// Hint that this sheet renders a [`SheetSections::footer`], so frame 0 reserves
+    /// space for it instead of waiting one repaint for the measured footer height.
+    pub fn with_footer(mut self) -> Self {
+        self.has_footer = true;
+        self
+    }
+
     /// Render a sheet using sequential [`SheetSections`] calls (`s.top`, `s.body`, `s.footer`),
     /// avoiding simultaneous `&mut self` borrows across slots.
     pub fn show_sections<R>(
@@ -240,7 +252,8 @@ impl<'a> Sheet<'a> {
         let modal_id = egui::Id::unique(self.id);
         let footer_key = modal_id.with("footer_h");
         let cached_footer_h = ctx.data(|d| d.get_temp::<f32>(footer_key));
-        let footer_reserve = cached_footer_h.unwrap_or(0.0);
+        let footer_reserve = cached_footer_h
+            .unwrap_or(if self.has_footer { DEFAULT_FOOTER_ESTIMATE } else { 0.0 });
 
         let mut header_closed = false;
         let resp = sheet(ctx, pal, self.id, width, |ui| {
@@ -439,6 +452,61 @@ mod tests {
         assert!(
             footer_rect.top() >= sheet_rect.top() && footer_rect.bottom() <= sheet_rect.bottom(),
             "footer must remain visible inside sheet: footer={footer_rect:?}, sheet={sheet_rect:?}"
+        );
+    }
+
+    #[test]
+    fn sheet_with_footer_fits_inside_bounds_on_first_frame() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(380.0, 480.0));
+        let run_once = |t: f64| -> (Rect, Rect, Rect) {
+            let mut sheet_rect = Rect::NOTHING;
+            let mut footer_rect = Rect::NOTHING;
+            let mut bounds = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    bounds = sheet_bounds(ui.ctx());
+                    let r = Sheet::new("first_frame_footer_test", "Share your screen")
+                        .max_width(460.0)
+                        .with_footer()
+                        .show_sections(ui.ctx(), &LIGHT, |s| {
+                            s.body(|ui| {
+                                ui.allocate_exact_size(vec2(ui.available_width(), 900.0), egui::Sense::hover());
+                            });
+                            s.footer(|ui| {
+                                footer_rect = button(ui, &LIGHT, Tone::Accent, None, "Share", vec2(108.0, 36.0)).rect;
+                            });
+                        });
+                    sheet_rect = r.rect;
+                },
+            );
+            out.textures_delta.clear();
+            (sheet_rect, footer_rect, bounds)
+        };
+        // Pass 0 is egui's invisible Area sizing pass: its measured height must already fit `bounds`.
+        let (sheet_rect, _, bounds) = run_once(1.0);
+        assert!(
+            sheet_rect.height() <= bounds.height() - 16.0,
+            "sizing pass sheet height {} exceeds bounds height {}",
+            sheet_rect.height(),
+            bounds.height()
+        );
+        // Pass 1 is the first visible frame: centered cleanly with footer inside `bounds`.
+        let (sheet_rect, footer_rect, bounds) = run_once(1.016);
+        assert!(
+            sheet_rect.top() >= bounds.top() && sheet_rect.bottom() <= bounds.bottom() + 0.5,
+            "first visible frame sheet overflowed bounds: sheet={sheet_rect:?}, bounds={bounds:?}"
+        );
+        assert!(
+            footer_rect.top() >= sheet_rect.top() && footer_rect.bottom() <= bounds.bottom() + 0.5,
+            "first visible frame footer overflowed bounds: footer={footer_rect:?}, bounds={bounds:?}"
         );
     }
 

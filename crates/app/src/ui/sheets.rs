@@ -46,6 +46,7 @@ impl App {
         let title = if switching { "Switch what you share" } else { "Share your screen" };
         let resp = kit::Sheet::new("share_picker", title)
             .max_width(460.0)
+            .with_footer()
             .show_sections(ctx, pal, |s| {
                 let width = s.width();
                 s.body(|ui| {
@@ -303,6 +304,7 @@ impl App {
         let resp = kit::Sheet::new("invite", "Add people")
             .subtitle(&count)
             .max_width(420.0)
+            .with_footer()
             .show_sections(ctx, pal, |s| {
                 s.body(|ui| {
                     if info.is_full() {
@@ -432,6 +434,7 @@ impl App {
         let mut save = false;
         let resp = kit::Sheet::new("rename_contact", "Rename contact")
             .max_width(360.0)
+            .with_footer()
             .show_sections(ctx, pal, |s| {
                 s.body(|ui| {
                     ui.horizontal(|ui| {
