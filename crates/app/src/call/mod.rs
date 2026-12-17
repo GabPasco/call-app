@@ -47,7 +47,7 @@ pub enum Phase {
         ringing: bool,
         since: Instant,
     },
-    /// Someone is calling us and waits for Accept / Decline.
+    /// Someone is calling us and waits for Answer / Decline.
     Incoming {
         peer_name: String,
         peer_id: String,
@@ -154,8 +154,6 @@ pub struct PeerInfo {
     pub remote_share: Option<(u32, u32)>,
     /// Target frame rate announced for their share.
     pub remote_share_fps: u32,
-    /// Whether they announced audio along with their share.
-    pub remote_share_audio: bool,
     /// Codecs they can decode (H.264 until announced).
     pub decoders: Vec<VideoCodec>,
     pub stats: PeerStats,
@@ -172,7 +170,6 @@ impl PeerInfo {
             volume: 1.0,
             remote_share: None,
             remote_share_fps: 0,
-            remote_share_audio: false,
             decoders: vec![VideoCodec::H264],
             stats: PeerStats::default(),
         }
@@ -188,7 +185,6 @@ impl PeerInfo {
         self.audio_level = 0.0;
         self.remote_share = None;
         self.remote_share_fps = 0;
-        self.remote_share_audio = false;
         self.stats = PeerStats::default();
     }
 }
@@ -198,7 +194,6 @@ impl PeerInfo {
 pub struct IncomingJoinInfo {
     pub peer_id: String,
     pub peer_name: String,
-    pub since: Instant,
 }
 
 /// Everything the UI shows about the current call.

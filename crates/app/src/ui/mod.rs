@@ -33,7 +33,7 @@ use crate::update::Updater;
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 const ERROR_TTL: Duration = Duration::from_secs(12);
 
-/// The last person we dialed or talked to, for "Call again" after a failure.
+/// The last person we dialed or talked to, for "Again" after a failure.
 struct LastPeer {
     target: String,
     label: String,
@@ -286,7 +286,7 @@ pub struct App {
     picker_draft: PickerDraft,
     /// Filter query inside the source picker modal.
     source_filter: String,
-    /// In-call "+ Add" invite modal.
+    /// In-call "Add people" sheet.
     invite_open: bool,
     invite_focus: bool,
     invite_input: String,
@@ -307,7 +307,7 @@ pub struct App {
     relay_since: Option<Instant>,
     /// Windows Firewall status for this exe, read once per relayed stretch.
     firewall_check: Loader<crate::firewall::Status>,
-    /// The elevated "Allow in firewall" fix, while it runs and after.
+    /// The elevated firewall fix ("Allow"), while it runs and after.
     firewall_fix: Loader<crate::firewall::FixOutcome>,
     /// The firewall hint was closed; stays hidden until the app restarts.
     firewall_dismissed: bool,
@@ -520,7 +520,7 @@ impl App {
         self.ctl.send(cmd);
     }
 
-    /// Start a call, remembering the peer so a failure can offer "Call again".
+    /// Start a call, remembering the peer so a failure can offer "Again".
     fn dial(&mut self, target: String, label: String) {
         // A fresh attempt replaces whatever the last one reported.
         self.dismissed_notice = self.shared.snapshot().notice.map(|n| n.at);
