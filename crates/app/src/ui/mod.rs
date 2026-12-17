@@ -570,6 +570,7 @@ impl App {
     ) {
         self.settings_open = false;
         self.invite_open = false;
+        self.rename_contact = None;
         self.picker_open = true;
         self.picker_selected = preselect;
         self.picker_draft = PickerDraft::from_config(&self.shared.config());
@@ -581,6 +582,7 @@ impl App {
     pub fn open_invite_modal(&mut self) {
         self.settings_open = false;
         self.picker_open = false;
+        self.rename_contact = None;
         self.invite_open = true;
         self.invite_focus = true;
         self.invite_error = None;
@@ -704,6 +706,11 @@ impl App {
             self.last_title = title;
         }
     }
+}
+
+/// True when returning to Home after a call should focus the dial box.
+fn should_focus_home_query(was_busy: bool, busy: bool, settings_open: bool, rename_open: bool) -> bool {
+    was_busy && !busy && !settings_open && !rename_open
 }
 
 /// True when pressing `Esc` should exit full screen rather than closing an overlay.
@@ -914,9 +921,10 @@ impl eframe::App for App {
         ));
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let in_call = state.phase.is_in_call();
-        // Back home after a call: ready to dial again from the keyboard.
+        // Back home after a call: ready to dial again from the keyboard, unless
+        // a sheet is open over Home (which must keep focus).
         let busy = in_call || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
-        if self.was_busy && !busy {
+        if should_focus_home_query(self.was_busy, busy, self.settings_open, self.rename_contact.is_some()) {
             self.focus_query = true;
         }
         self.was_busy = busy;
@@ -925,6 +933,7 @@ impl eframe::App for App {
         }
 
         let focused_before = ctx.memory(|m| m.focused());
+        let popup_open_before = egui::Popup::is_any_open(&ctx);
         let video_fullscreen = fullscreen
             && state.call.as_ref().is_some_and(|c| c.watched().is_some())
             && self.remote_video.texture().is_some();
@@ -981,7 +990,7 @@ impl eframe::App for App {
             self.settings_sheet(&ctx, &state);
         }
         let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
-        self.toast(&ctx, &state, lift, focused_before.is_none());
+        self.toast(&ctx, &state, lift, focused_before.is_none() && !popup_open_before);
         if chrome::CUSTOM_TITLE_BAR {
             chrome::resize_edges(&ctx);
         }
@@ -1118,5 +1127,14 @@ mod tests {
         assert_eq!(toast_lift(true, true, true), -92.0);
         // Video fullscreen with controls auto-hidden: low near bottom edge.
         assert_eq!(toast_lift(true, true, false), -18.0);
+    }
+
+    #[test]
+    fn home_query_focus_waits_when_a_sheet_is_open() {
+        assert!(should_focus_home_query(true, false, false, false));
+        assert!(!should_focus_home_query(false, false, false, false));
+        assert!(!should_focus_home_query(true, true, false, false));
+        assert!(!should_focus_home_query(true, false, true, false));
+        assert!(!should_focus_home_query(true, false, false, true));
     }
 }

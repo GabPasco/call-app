@@ -72,6 +72,9 @@ impl App {
             if let Some(i) = kit::tabs(ui, pal, "Settings section", &labels, current) {
                 let next = SettingsTab::ALL[i];
                 if next != self.settings_tab {
+                    if self.settings_tab == SettingsTab::General {
+                        self.commit_name();
+                    }
                     self.settings_tab = next;
                     self.settings_tab_switched_at = Some(ctx.input(|i| i.time));
                 }

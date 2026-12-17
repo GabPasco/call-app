@@ -544,7 +544,7 @@ impl App {
     }
 
     /// The latest notice as a small card near the bottom. Hover or focus keeps it open.
-    pub(super) fn toast(&mut self, ctx: &egui::Context, state: &UiState, lift: f32, nothing_focused_before: bool) {
+    pub(super) fn toast(&mut self, ctx: &egui::Context, state: &UiState, lift: f32, can_esc_before: bool) {
         let pal = kit::palette(ctx);
         let Some(n) = &state.notice else { return };
         let busy = state.phase.is_in_call() || matches!(state.phase, Phase::Outgoing { .. } | Phase::Incoming { .. });
@@ -698,9 +698,9 @@ impl App {
                         });
                     });
             });
-        // Esc dismisses a sticky error only when nothing (sheet, field, or menu) had focus.
+        // Esc dismisses a sticky error only when nothing (sheet, field, or menu) was open or focused.
         if sticky
-            && nothing_focused_before
+            && can_esc_before
             && self.dismissed_notice != Some(n.at)
             && ctx.memory(|m| m.focused().is_none())
             && !egui::Popup::is_any_open(ctx)

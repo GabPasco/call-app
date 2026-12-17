@@ -212,7 +212,7 @@ impl App {
     pub(super) fn incoming_keys(&mut self, ctx: &egui::Context) {
         let ready = self
             .incoming_since
-            .is_none_or(|t| t.elapsed() > ACCEPT_KEY_DELAY);
+            .is_some_and(|t| t.elapsed() > ACCEPT_KEY_DELAY);
         let nothing_focused = ctx.memory(|m| m.focused().is_none());
         if incoming_enter_accepts(ready, nothing_focused)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
@@ -845,7 +845,8 @@ impl App {
             || egui::Popup::is_any_open(&ctx)
             || self.settings_open
             || self.picker_open
-            || self.invite_open;
+            || self.invite_open
+            || self.rename_contact.is_some();
         let vis = kit::bool_t(ui, egui::Id::unique("fs_controls_vis"), show, 0.18);
         if !show && vis <= 0.01 {
             self.fs_controls_rect = None;

@@ -314,3 +314,147 @@ fn watched_share_all_settings_tabs_and_stats_stay_inside_window() {
         }
     }
 }
+
+#[test]
+fn esc_closing_contact_menu_keeps_sticky_error_toast() {
+    use crate::config::Contact;
+
+    let mut rig = Rig::new(one_to_one());
+    rig.app.shared.state().phase = Phase::Idle;
+    rig.app.shared.state().call = None;
+    rig.app.shared.edit_config(|c| {
+        c.contacts.push(Contact { name: "Bob".into(), id: "peer-bob".into() });
+    });
+    let at = Instant::now();
+    rig.app.shared.state().notice = Some(Notice {
+        text: "Couldn't reach Bob.".into(),
+        detail: None,
+        kind: NoticeKind::Error,
+        at,
+    });
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y) + chrome_extra());
+    let run_home = |rig: &mut Rig, events: Vec<egui::Event>| -> Vec<(String, Rect, Rect)> {
+        rig.time += 0.1;
+        let state = rig.app.shared.snapshot();
+        let mut texts = Vec::new();
+        let mut out = rig.ctx.run_ui(
+            egui::RawInput { time: Some(rig.time), screen_rect: Some(screen), events, ..Default::default() },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                let focused_before = ctx.memory(|m| m.focused());
+                let popup_open_before = egui::Popup::is_any_open(&ctx);
+                egui::CentralPanel::default().show(ui, |ui| rig.app.home(ui, &state));
+                rig.app.toast(&ctx, &state, -18.0, focused_before.is_none() && !popup_open_before);
+            },
+        );
+        out.textures_delta.clear();
+        for s in &out.shapes {
+            collect_texts(&s.shape, s.clip_rect, &mut texts);
+        }
+        texts
+    };
+    let texts = run_home(&mut rig, Vec::new());
+    let bob_pos = texts.iter().find(|(t, ..)| t == "Bob").unwrap().1.center();
+    // Right-click Bob to open contact context menu.
+    for pressed in [true, false] {
+        run_home(&mut rig, vec![
+            egui::Event::PointerMoved(bob_pos),
+            egui::Event::PointerButton {
+                pos: bob_pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(egui::Popup::is_any_open(&rig.ctx));
+    let esc = || {
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    // First Esc closes the menu only; sticky error toast stays.
+    run_home(&mut rig, esc());
+    assert!(!egui::Popup::is_any_open(&rig.ctx));
+    assert_ne!(rig.app.dismissed_notice, Some(at));
+    // Second Esc dismisses the sticky error toast.
+    run_home(&mut rig, esc());
+    assert_eq!(rig.app.dismissed_notice, Some(at));
+}
+
+#[test]
+fn sheet_transitions_close_rename_commit_name_and_guard_incoming_enter() {
+    use super::settings::SettingsTab;
+
+    let mut rig = Rig::new(one_to_one());
+    // Opening Share or Invite closes an open Rename sheet so modals never stack.
+    rig.app.rename_contact = Some(("peer-a".into(), "Alice".into()));
+    rig.app.open_source_picker(&rig.ctx, None);
+    assert!(rig.app.rename_contact.is_none() && rig.app.picker_open);
+    rig.app.rename_contact = Some(("peer-a".into(), "Alice".into()));
+    rig.app.open_invite_modal();
+    assert!(rig.app.rename_contact.is_none() && rig.app.invite_open);
+
+    // Switching Settings tabs away from General commits an in-progress name edit.
+    rig.app.settings_open = true;
+    rig.app.settings_tab = SettingsTab::General;
+    rig.app.name_edit = "UpdatedName".into();
+    let p = rig.paint(vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y), Sheet::Settings);
+    let audio_pos = p.find("Audio").center();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(kit::WINDOW_SIZE.x, kit::WINDOW_SIZE.y) + chrome_extra());
+    for pressed in [true, false] {
+        rig.time += 0.1;
+        let state = rig.app.shared.snapshot();
+        let mut out = rig.ctx.run_ui(
+            egui::RawInput {
+                time: Some(rig.time),
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(audio_pos),
+                    egui::Event::PointerButton {
+                        pos: audio_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                rig.app.settings_sheet(ui.ctx(), &state);
+            },
+        );
+        out.textures_delta.clear();
+    }
+    assert_eq!(rig.app.settings_tab, SettingsTab::Audio);
+    assert_eq!(rig.app.shared.config().display_name, "UpdatedName");
+
+    // Incoming Enter must NOT bypass ACCEPT_KEY_DELAY when incoming_since is None.
+    rig.app.incoming_since = None;
+    let mut enter_consumed = false;
+    rig.time += 0.1;
+    let mut out = rig.ctx.run_ui(
+        egui::RawInput {
+            time: Some(rig.time),
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            rig.app.incoming_keys(ui.ctx());
+            enter_consumed = !ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+        },
+    );
+    out.textures_delta.clear();
+    assert!(!enter_consumed, "Enter accepted incoming call before incoming_since was set");
+}
