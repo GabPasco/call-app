@@ -2,21 +2,31 @@
 
 All notable changes to `call-app` are documented in this file.
 
-## [v0.4.0-beta.5] - 2026-12-19
+## [v0.4.0] - 2026-12-19
 
-Calls work with `v0.4.0-beta.4`: the wire protocol didn't change.
+### Breaking / Protocol
+- Bumped wire `PROTOCOL_VERSION` from `3` to `4` for group calls. Everyone in a call must update to `v0.4.0`: calls with older versions (`v0.3.0`, `v0.4.0-beta.1`, `v0.4.0-beta.2`) are declined with an incompatible-version message. (#17)
+
+### Added
+- **Small-group calls (up to 8 people):** invite contacts or share invite codes, accept or decline joiners, control each person's volume and mute, and switch between several shared screens while decoding only the one you watch. (#17)
+- **Redesigned UI with light and dark themes:** theme-aware window, taskbar/tray icons and custom title bar on Windows, compact contact and call tiles, and new settings, sharing and invite sheets. (#20, #23)
+- **Two-way screen sharing and sound cues:** both peers can share at once, your own window is hidden from capture while sharing a screen you are viewing, and synthesized ringtone, ringback, connect/end and share cues have independent toggles. (#13)
+- **Windows desktop integration:** launch at sign-in, close to tray, and single-instance focus. (#16)
+- **Connection diagnostics and firewall helper:** direct vs relay path indicator and one-click Windows Firewall allow after a relayed call. (#9, #10)
 
 ### Changed
-- **Modal sheets fit their content:** Settings, Share Picker, Invite and Rename now shrink to the height of their controls instead of stretching to nearly the full window, and keep their header and footer visible on short windows. (#23)
-- The README now showcases the redesigned app with light and dark theme screenshots and hero banners. (#22)
+- **Calls stay under 1.5 Mbps:** per-connection cap with screen shares budgeted up to 1.3 Mbps at 60/30/15/10 fps, manual bitrate choices Auto/500 kbps/750 kbps/1 Mbps/1.3 Mbps, 96 kbps stereo shared audio, and frame rates above 60 fps removed. (#11)
+- **Smoother screen sharing on constrained links:** tighter pacing, backlog handling and keyframe rules under the cap. (#11)
+- **Modal sheets fit their content:** Settings, Share Picker, Invite and Rename shrink to their controls instead of stretching to nearly the full window. (#23)
+- On Windows the window is drawn with DirectX 12 when available, then Vulkan or OpenGL. (#20)
 
 ### Fixed
-- Text fields and buttons line up vertically again, including the search and contact-name fields. (#23)
-- Connection details labels in the call overlay are left-aligned. (#23)
-- The toast notification background is opaque instead of letting content behind it show through. (#23)
-- Modal sheet footers no longer shift on the first frame. (#23)
+- **Decoder hangs and freezes:** GPU decoder watchdog with replacement and CPU fallback, 4K HEVC fallback recovery, and late packets no longer stalling the frames behind them. (#14, #18)
+- **Audio device hot-plug:** plugging or unplugging microphones and speakers updates device lists and active calls without restarting the app. (#13)
+- **Window, firewall and updater glitches:** fixed a stale picture after resizing a shared screen, relay time left over from earlier calls, and the update restart notice after clicking **Later**. (#20)
+- **UI polish:** aligned text fields, buttons and connection-details labels, opaque toast background, and modal sheet footers that no longer shift on the first frame. (#23)
 
-**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.4.0-beta.4...v0.4.0-beta.5
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.3.0...v0.4.0
 
 ## [v0.4.0-beta.4] - 2026-12-17
 
