@@ -2,6 +2,22 @@
 
 All notable changes to `call-app` are documented in this file.
 
+## [v0.4.0-beta.5] - 2026-12-19
+
+Calls work with `v0.4.0-beta.4`: the wire protocol didn't change.
+
+### Changed
+- **Modal sheets fit their content:** Settings, Share Picker, Invite and Rename now shrink to the height of their controls instead of stretching to nearly the full window, and keep their header and footer visible on short windows. (#23)
+- The README now showcases the redesigned app with light and dark theme screenshots and hero banners. (#22)
+
+### Fixed
+- Text fields and buttons line up vertically again, including the search and contact-name fields. (#23)
+- Connection details labels in the call overlay are left-aligned. (#23)
+- The toast notification background is opaque instead of letting content behind it show through. (#23)
+- Modal sheet footers no longer shift on the first frame. (#23)
+
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.4.0-beta.4...v0.4.0-beta.5
+
 ## [v0.4.0-beta.4] - 2026-12-17
 
 Calls work with `v0.4.0-beta.3`: the wire protocol didn't change.
