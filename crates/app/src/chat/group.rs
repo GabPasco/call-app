@@ -47,6 +47,28 @@ impl Version {
     }
 }
 
+/// What is kept of a group that we left and then deleted. Someone who was away meanwhile
+/// may still send its old state, which must not pass for an invitation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Departed {
+    pub id: [u8; 16],
+    version: Version,
+    /// Who was in it after us.
+    members: Vec<String>,
+}
+
+impl Departed {
+    /// Whether `info`, which has us in it, was made by someone who knew that we left.
+    pub fn is_invitation(&self, info: &GroupInfo) -> bool {
+        let new = Version::of(info);
+        // Others may have left without knowing of us, which outranks our leaving. But then
+        // more people are gone than have left since we did.
+        let gone = self.members.iter().filter(|m| !has(info, m)).count() as u64;
+        new > self.version
+            && gone <= new.departures().saturating_sub(self.version.departures())
+    }
+}
+
 /// A change we made.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Edit {
@@ -151,6 +173,12 @@ impl Group {
 
     pub fn version(&self) -> Version {
         Version::of(&self.info)
+    }
+
+    /// What to remember once this is deleted.
+    pub fn departed(&self) -> Departed {
+        let members = self.info.members.iter().map(|m| m.id.clone()).collect();
+        Departed { id: self.info.id, version: self.version(), members }
     }
 
     /// `peer` is known to have our current version (or a newer one).
@@ -579,6 +607,43 @@ mod tests {
         net.settle();
         assert_eq!(net.ids(), ["a", "b"]);
         assert!(!net.group("b").left);
+    }
+
+    #[test]
+    fn a_forgotten_group_only_comes_back_by_invitation() {
+        // `a` left and forgot the group. What the others may send `a` after that:
+        let forgotten = |net: &mut Net| {
+            net.edit("a", Edit::Leave);
+            net.send("a", "b");
+            net.group("a").departed()
+        };
+        let team = ["a", "b", "c", "d"];
+        // The state from before.
+        let mut net = Net::new(&team, &team);
+        let departed = forgotten(&mut net);
+        assert!(!departed.is_invitation(&net.group("c").info));
+        // Changed without knowing, up to people leaving at the same time.
+        let r = rename(net.group("c"), "Friends");
+        net.edit("c", r);
+        assert!(!departed.is_invitation(&net.group("c").info));
+        net.edit("d", Edit::Leave);
+        net.send("d", "c");
+        assert!(has(&net.group("c").info, "a"));
+        assert!(!departed.is_invitation(&net.group("c").info));
+        net.edit("c", add(&["e"]));
+        assert!(!departed.is_invitation(&net.group("c").info));
+        // Added again by someone who knew, also after others left.
+        let mut net = Net::new(&team, &team);
+        let departed = forgotten(&mut net);
+        net.edit("b", add(&["a"]));
+        assert!(departed.is_invitation(&net.group("b").info));
+        let mut net = Net::new(&team, &team);
+        let departed = forgotten(&mut net);
+        net.send("b", "c");
+        net.edit("c", Edit::Leave);
+        net.send("c", "b");
+        net.edit("b", add(&["a"]));
+        assert!(departed.is_invitation(&net.group("b").info));
     }
 
     #[test]

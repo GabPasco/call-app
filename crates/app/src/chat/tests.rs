@@ -996,7 +996,13 @@ async fn strangers_can_only_leave_so_much() {
     let count = |n: usize| {
         move |s: &ChatState| s.conversation(&direct(DAN)).is_some_and(|c| c.messages.len() == n)
     };
-    ana.until("some", count(logic::MAX_UNANSWERED)).await;
+    // And a line that says so.
+    ana.until("some", count(logic::MAX_UNANSWERED + 1)).await;
+    let said = |s: &ChatState| {
+        let c = s.conversation(&direct(DAN)).unwrap();
+        c.messages.iter().any(|m| matches!(m.body, MessageBody::System(_)))
+    };
+    assert!(said(&ana.state()));
 
     // People.
     let ids = (0u32..).map(|n| format!("{n:08x}{}", "1".repeat(56)));
@@ -1013,7 +1019,7 @@ async fn strangers_can_only_leave_so_much() {
     ana.until("some of them", |s| chats(s) == logic::MAX_UNANSWERED_CHATS).await;
     a_while().await;
     assert_eq!(chats(&ana.state()), logic::MAX_UNANSWERED_CHATS);
-    assert!(count(logic::MAX_UNANSWERED)(&ana.state()));
+    assert!(count(logic::MAX_UNANSWERED + 1)(&ana.state()));
 
     // None of it keeps a friend out.
     let bob = App::start(&net, BOB, &[ANA]);
@@ -1029,12 +1035,77 @@ async fn strangers_can_only_leave_so_much() {
     ignore_events(&link);
     link.send(&text(5000)).unwrap();
     ana.until("more", count(logic::MAX_UNANSWERED + 2)).await;
+    assert!(!said(&ana.state()));
     ana.say(&group, "nice");
     ana.until("it sent", |_| ana.lines(&group).contains(&"Ana: nice".into())).await;
     let mut m = wire(2, ChatTarget::Group([1; 16]), "another");
     m.attachments = vec![image(2, 5)];
     link.send(&ChatFrame::Message(m)).unwrap();
     ana.until("a wanted file", |_| ana.file(&group) == Some(FileState::Waiting)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn someone_who_only_reads_gets_everything() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let (_, team) = make_group(&bob, &[&ana]).await;
+    for (to, seen_as, most) in [
+        (team.clone(), team.clone(), logic::MAX_UNANSWERED_IN_GROUP),
+        (direct(ANA), direct(BOB), logic::MAX_UNANSWERED),
+    ] {
+        let total = most + 30;
+        for n in 0..total {
+            bob.say(&to, &n.to_string());
+        }
+        let full = |s: &ChatState| {
+            let last = s.conversation(&seen_as).and_then(|c| c.messages.last().cloned());
+            last.is_some_and(|m| {
+                matches!(&m.body, MessageBody::System(t) if t.starts_with("More messages"))
+            })
+        };
+        ana.until("that there is more", full).await;
+        a_while().await;
+        assert!(full(&ana.state()));
+        let waiting = bob.last(&to).delivery;
+        assert_eq!(waiting, Delivery::Waiting);
+
+        // Looking at it is enough, and as long as she does there is no limit.
+        ana.cmd(ChatCommand::SetViewing(Some(seen_as.clone())));
+        bob.until("delivered", delivered(&to)).await;
+        for n in total..2 * total {
+            bob.say(&to, &n.to_string());
+        }
+        bob.until("delivered", |s| {
+            bob.lines(&to).ends_with(&[format!("Bob: {}", 2 * total - 1)]) && delivered(&to)(s)
+        })
+        .await;
+        let lines = ana.lines(&seen_as);
+        assert!(!lines.iter().any(|l| l.starts_with("More messages")));
+        let want: Vec<String> = (0..2 * total).map(|n| format!("Bob: {n}")).collect();
+        assert!(lines.ends_with(&want[2 * total - 90..]), "{lines:?}");
+        ana.cmd(ChatCommand::SetViewing(None));
+        bob.say(&to, "one more");
+        ana.until("it", |_| ana.lines(&seen_as).ends_with(&["Bob: one more".into()])).await;
+    }
+    assert!(ana.state().error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_strangers_chat_does_not_call_them_back() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[]);
+    let dan = net.node(IDS[DAN]);
+    let link = dan.dial(IDS[ANA]).await.unwrap();
+    ignore_events(&link);
+    for n in 0..60 {
+        link.send(&ChatFrame::Message(wire(n, ChatTarget::Direct, "buy"))).unwrap();
+    }
+    ana.until("the limit", |_| ana.lines(&direct(DAN)).len() == logic::MAX_UNANSWERED + 1).await;
+    ana.cmd(ChatCommand::DeleteConversation(direct(DAN)));
+    ana.until("nothing", |s| s.conversations.is_empty()).await;
+    let call = tokio::time::timeout(Duration::from_secs(1), dan.accept()).await;
+    assert!(call.is_err() && !link.is_closed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1263,6 +1334,49 @@ async fn concurrent_group_changes_converge() {
     carol.until("no error", |s| s.error.is_none()).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_group_is_not_revived_by_someone_who_was_away() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, CAROL]);
+    let bob = App::start(&net, BOB, &[ANA, CAROL]);
+    let carol = App::start(&net, CAROL, &[ANA, BOB]);
+    let (id, team) = make_group(&bob, &[&ana, &carol]).await;
+    bob.say(&team, "x");
+    bob.until("delivered", delivered(&team)).await;
+    // Ana, who only ever read, leaves and forgets it while Carol is away.
+    carol.go_offline();
+    ana.cmd(ChatCommand::LeaveGroup(id));
+    ana.cmd(ChatCommand::DeleteConversation(team.clone()));
+    bob.until("her gone", |s| s.conversation(&team).unwrap().members.len() == 1).await;
+    let state = ana.dir.0.join("chat/state.json");
+    ana.until("it forgotten", |_| {
+        std::fs::read_to_string(&state).is_ok_and(|s| !s.contains(r#""name":"Team""#))
+    })
+    .await;
+    let ana = App::offline(&net, ANA, &[BOB, CAROL], ana.stop().await);
+    ana.go_online();
+
+    // Carol comes back before she could hear of it.
+    bob.go_offline();
+    carol.go_online();
+    carol.say(&team, "anyone?");
+    carol.say(&direct(ANA), "hi");
+    ana.reads(&direct(CAROL), &["Carol: hi"]).await;
+    a_while().await;
+    assert!(ana.state().conversation(&team).is_none());
+    bob.go_online();
+    bob.until("her message", |_| bob.lines(&team).contains(&"Carol: anyone?".into())).await;
+    carol.until("delivered", delivered(&team)).await;
+    assert_eq!(carol.state().conversation(&team).unwrap().members.len(), 1);
+
+    // A real invitation still works, for everyone.
+    bob.cmd(ChatCommand::AddMembers { id, members: vec![IDS[ANA].into()] });
+    ana.reads(&team, &["Bob added you"]).await;
+    carol.until("her back", |s| s.conversation(&team).unwrap().members.len() == 2).await;
+    carol.say(&team, "welcome back");
+    ana.reads(&team, &["Bob added you", "Carol: welcome back"]).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_last_words_before_leaving_arrive() {
     let net = Net::default();
@@ -1446,6 +1560,49 @@ async fn another_member_cannot_spoil_a_file() {
     ana.until("the image", |_| matches!(ana.file(&team), Some(FileState::Ready(_)))).await;
     let Some(FileState::Ready(path)) = ana.file(&team) else { unreachable!() };
     assert_eq!(std::fs::read(path).unwrap(), b"meow");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn someone_silent_cannot_hold_up_a_file() {
+    for click in [true, false] {
+        let net = Net::default();
+        let ana = App::start(&net, ANA, &[BOB, DAN]);
+        let bob = App::start(&net, BOB, &[ANA]);
+        let dan = net.node(IDS[DAN]);
+        let id = new_group_id();
+        let team = ConversationId::Group(id);
+        let members = vec![IDS[BOB].into(), IDS[DAN].into()];
+        ana.cmd(ChatCommand::CreateGroup { id, name: "Team".into(), members });
+        bob.until("the group", |s| s.conversation(&team).is_some()).await;
+        let link = dan.accept().await.unwrap().unwrap();
+        // Dan takes requests and never answers.
+        let (asked, silent) = (Arc::new(AtomicUsize::new(0)), link.clone());
+        let count = asked.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(ev) = silent.next_event().await {
+                if matches!(ev, Event::BlobRequest(_)) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                held.push(ev);
+            }
+        });
+        let hash: BlobHash = Sha256::digest(b"meow").into();
+        let mut m = wire(1, ChatTarget::Group(id), "");
+        m.attachments = vec![Attachment { hash, ..image(0, 1) }];
+        link.send(&ChatFrame::Message(m)).unwrap();
+        ana.until("Dan asked", |_| asked.load(Ordering::Relaxed) == 1).await;
+        bob.send(&team, "", &[bob.put("cat.png", b"meow")]);
+        ana.until("Bob's message", |_| ana.lines(&team).len() == 3).await;
+        let start = Instant::now();
+        if click {
+            ana.cmd(ChatCommand::Download(hash));
+        }
+        ana.until("the image", |_| matches!(ana.file(&team), Some(FileState::Ready(_)))).await;
+        // By itself after a while, at once when asked to.
+        assert_eq!(start.elapsed() < Duration::from_secs(1), click);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

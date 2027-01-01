@@ -25,7 +25,7 @@ use call_proto::chat::{
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use super::group::{self, Edit, Group, Receipt, Version, has};
+use super::group::{self, Departed, Edit, Group, Receipt, Version, has};
 use super::logic::{
     AUTO_BYTES_PER_DAY, AUTO_DOWNLOAD_BYTES, DIAL_TIMEOUT, MAX_UNANSWERED, MAX_UNANSWERED_BYTES,
     MAX_UNANSWERED_CHATS, MAX_UNANSWERED_GROUPS, MAX_UNANSWERED_IN_GROUP, clean_file_name,
@@ -64,6 +64,12 @@ const MAX_EXTRA_SOURCES: usize = 3;
 /// A file is given up after each of its authors failed to send it this often, or after we
 /// failed to write it this often.
 const MAX_STRIKES: u32 = 3;
+/// A transfer that has been silent for this long makes way for another one.
+const STALL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+/// Groups we left and deleted that are remembered.
+const MAX_DEPARTED: usize = 200;
+/// Shown in place of messages there was no room for.
+const MORE_WAITING: &str = "More messages are waiting. Open this chat or reply to get them.";
 /// Least time between two rounds of updating names everywhere.
 const NAMES_INTERVAL: Duration = Duration::from_secs(1);
 /// How long closing waits for files being attached and messages being saved.
@@ -284,8 +290,11 @@ struct Conv {
     hidden: bool,
     /// We wrote in it, made the group, or a contact added us: we want to hear from it.
     wrote: bool,
-    /// Messages from people we don't know while that isn't so.
+    /// Messages from people we don't know while that isn't so, since we last looked.
     unanswered: usize,
+    unanswered_bytes: u64,
+    /// The line saying that there is no room for more of them.
+    notice: Option<MessageId>,
     /// By time, then by when they were stored.
     entries: Vec<Entry>,
     /// The log from here on is in `entries`.
@@ -346,6 +355,10 @@ struct Running {
     run: u64,
     source: Source,
     task: AbortHandle,
+    /// Bytes that were there before. Unknown (the largest number) until it gets going.
+    from: Arc<AtomicU64>,
+    /// When something last arrived.
+    moved_at: Instant,
 }
 
 /// Someone who may have a file, and its size according to one of its authors.
@@ -381,6 +394,7 @@ struct Service<T: Transport> {
     people: HashMap<String, Person<T::Link>>,
     convs: HashMap<ConversationId, Conv>,
     groups: HashMap<GroupId, Group>,
+    departed: Vec<Departed>,
     outbox: Vec<Outgoing>,
     /// Received, not known to be on disk yet.
     unsaved: HashSet<(String, MessageId)>,
@@ -390,6 +404,8 @@ struct Service<T: Transport> {
     blobs: HashMap<BlobHash, SavedBlob>,
     files: HashMap<BlobHash, PathBuf>,
     downloads: HashMap<BlobHash, Download>,
+    /// Who was asked for a file and stayed silent: others go first.
+    silent: HashMap<BlobHash, Vec<String>>,
     /// Held while writing a partial file: a cancelled transfer takes a moment to be gone.
     parts: HashMap<BlobHash, Arc<tokio::sync::Mutex<()>>>,
 
@@ -463,6 +479,7 @@ impl<T: Transport> Service<T> {
             people: HashMap::new(),
             convs: HashMap::new(),
             groups: loaded.saved.groups.into_iter().map(|g| (g.info.id, g)).collect(),
+            departed: loaded.saved.departed,
             outbox: Vec::new(),
             unsaved: HashSet::new(),
             sends: Vec::new(),
@@ -470,6 +487,7 @@ impl<T: Transport> Service<T> {
             blobs: loaded.blobs,
             files: loaded.files,
             downloads: HashMap::new(),
+            silent: HashMap::new(),
             parts: HashMap::new(),
             viewing: None,
             opened: None,
@@ -526,6 +544,8 @@ impl<T: Transport> Service<T> {
                 conv.hidden = i.hidden;
                 conv.wrote = i.wrote;
                 conv.unanswered = i.unanswered;
+                conv.unanswered_bytes = i.unanswered_bytes;
+                conv.notice = i.notice;
                 conv.last_activity_ms = i.last_activity_ms;
             }
             conv.last_activity_ms = conv.last_activity_ms.max(latest.unwrap_or(0));
@@ -601,6 +621,7 @@ impl<T: Transport> Service<T> {
                     b.wanted = None;
                     self.blobs_dirty = true;
                 }
+                self.drop_if_silent(&hash);
                 self.drop_download(&hash);
                 self.refresh_file(&hash);
             }
@@ -692,6 +713,9 @@ impl<T: Transport> Service<T> {
         if let Some(n) = &self.node {
             n.set_transfer_limit(limit);
         }
+        for r in self.downloads.values_mut().filter_map(|d| d.running.as_mut()) {
+            r.moved_at = Instant::now();
+        }
         // Running downloads show as waiting while paused.
         let hashes: Vec<BlobHash> = self.downloads.keys().copied().collect();
         for h in hashes {
@@ -711,6 +735,15 @@ impl<T: Transport> Service<T> {
         let renamed = new.display_name != self.settings.display_name;
         self.settings = new;
         self.refresh_names();
+        let welcome: Vec<ConversationId> = self
+            .convs
+            .keys()
+            .filter(|id| matches!(id, ConversationId::Direct(p) if self.settings.contacts.contains_key(p)))
+            .cloned()
+            .collect();
+        for id in welcome {
+            self.make_room(&id);
+        }
         self.retry_refused();
         if renamed {
             let hello = self.hello();
@@ -803,6 +836,7 @@ impl<T: Transport> Service<T> {
     fn drive(&mut self) {
         self.now = Instant::now();
         if self.node.is_some() {
+            self.drop_stalled();
             self.start_downloads();
             let needed = self.needed_people();
             self.dial(&needed);
@@ -929,9 +963,12 @@ impl<T: Transport> Service<T> {
                     hidden: c.hidden,
                     wrote: c.wrote,
                     unanswered: c.unanswered,
+                    unanswered_bytes: c.unanswered_bytes,
+                    notice: c.notice,
                 })
                 .collect(),
             groups: self.groups.values().cloned().collect(),
+            departed: self.departed.clone(),
             people: self
                 .people
                 .iter()
@@ -1051,9 +1088,9 @@ impl<T: Transport> Service<T> {
     }
 
     /// Whether `peer` may leave something more with us in `id`. People we don't know can
-    /// only leave so much until we answer.
+    /// only leave so much until we look or answer.
     fn has_room(&self, peer: &str, id: &ConversationId) -> bool {
-        if self.settings.contacts.contains_key(peer) {
+        if self.settings.contacts.contains_key(peer) || self.viewing.as_ref() == Some(id) {
             return true;
         }
         let (most, most_chats) = match id {
@@ -1061,10 +1098,12 @@ impl<T: Transport> Service<T> {
             ConversationId::Group(_) => (MAX_UNANSWERED_IN_GROUP, MAX_UNANSWERED_GROUPS),
         };
         if let Some(c) = self.convs.get(id) {
-            return c.wrote || (c.unanswered < most && c.end < MAX_UNANSWERED_BYTES);
+            return c.wrote
+                || (c.unanswered < most && c.unanswered_bytes < MAX_UNANSWERED_BYTES);
         }
         let unanswered = self.convs.iter().filter(|(other, c)| {
             !c.wrote
+                && c.unanswered > 0
                 && match (id, other) {
                     (ConversationId::Direct(_), ConversationId::Direct(p)) => {
                         !self.settings.contacts.contains_key(p)
@@ -1076,13 +1115,40 @@ impl<T: Transport> Service<T> {
         unanswered.count() < most_chats
     }
 
-    /// Count something `peer` left with us.
-    fn count_unanswered(&mut self, peer: &str, id: &ConversationId) {
-        let known = self.settings.contacts.contains_key(peer);
+    /// Count something `peer` left with us since the log was `end` long.
+    fn count_unanswered(&mut self, peer: &str, id: &ConversationId, end: u64) {
+        let known = self.settings.contacts.contains_key(peer) || self.viewing.as_ref() == Some(id);
         let conv = self.conversation(id);
         if !known && !conv.wrote {
             conv.unanswered += 1;
+            conv.unanswered_bytes += conv.end.saturating_sub(end);
         }
+    }
+
+    /// There was no room for something in `id`: say so there, once.
+    fn note_more(&mut self, id: &ConversationId) {
+        if self.convs.get(id).is_some_and(|c| c.notice.is_none()) {
+            let me = self.me.clone();
+            let notice = self.append_system(id, &me, MORE_WAITING.into());
+            let conv = self.conversation(id);
+            (conv.notice, conv.hidden) = (Some(notice), false);
+        }
+    }
+
+    /// Someone looked at `id`, or answered: whoever writes there may go on. `false` if
+    /// nothing was held against them.
+    fn make_room(&mut self, id: &ConversationId) -> bool {
+        let Some(c) = self.convs.get_mut(id) else { return false };
+        let notice = c.notice.take();
+        if c.unanswered == 0 && notice.is_none() {
+            return false;
+        }
+        (c.unanswered, c.unanswered_bytes) = (0, 0);
+        if let Some(n) = notice {
+            self.delete_message(id, n);
+        }
+        self.mark_dirty();
+        true
     }
 
     /// We didn't take something from `peer`.
@@ -1115,6 +1181,7 @@ impl<T: Transport> Service<T> {
     /// We answered in `id`, or showed otherwise that we want to hear from it.
     fn welcome(&mut self, id: &ConversationId) {
         if !std::mem::replace(&mut self.conversation(id).wrote, true) {
+            self.make_room(id);
             self.retry_refused();
         }
     }
@@ -1377,9 +1444,9 @@ impl<T: Transport> Service<T> {
             return;
         };
         if !self.has_room(peer, &id) {
+            self.note_more(&id);
             return self.refused(peer, "another message");
         }
-        self.count_unanswered(peer, &id);
         let Some(person) = self.people.get_mut(peer) else { return };
         person.seen.push_back(m.id);
         if person.seen.len() > MAX_SEEN {
@@ -1408,7 +1475,9 @@ impl<T: Transport> Service<T> {
         };
         self.fetch_automatically(&id, &msg);
         self.unsaved.insert(key.clone());
+        let end = self.conversation(&id).end;
         self.append(&id, msg, Some(key));
+        self.count_unanswered(peer, &id, end);
         self.noticed(&id, now);
     }
 
@@ -1486,9 +1555,14 @@ impl<T: Transport> Service<T> {
         let conv = ConversationId::Group(id);
         let joined = self.groups.get(&id).is_some_and(|g| !g.left);
         let invited = !joined && has(&info, &self.me);
+        if self.departed.iter().any(|d| d.id == id && !d.is_invitation(&info)) {
+            // Whoever told them about the group also hears that we left, and tells them.
+            return self.refused(peer, "a group we left");
+        }
         if (joined || invited) && !self.has_room(peer, &conv)
             || invited && self.groups.values().filter(|g| !g.left).count() >= MAX_GROUPS
         {
+            self.note_more(&conv);
             return self.refused(peer, "a group");
         }
         let may_add = self.may_contact(peer);
@@ -1511,10 +1585,12 @@ impl<T: Transport> Service<T> {
             Receipt::Updated { old } => {
                 if old.is_none() {
                     self.conversation(&conv).wrote = self.settings.contacts.contains_key(peer);
+                    self.departed.retain(|d| d.id != id);
                 }
-                self.count_unanswered(peer, &conv);
+                let end = self.conversation(&conv).end;
                 // This saves it; only then do we say that we have it.
                 self.group_changed(id, old.as_ref());
+                self.count_unanswered(peer, &conv, end);
                 self.store.push(stored);
                 self.flush_group_again(peer, id);
             }
@@ -1605,11 +1681,18 @@ impl<T: Transport> Service<T> {
     /// Drop groups that we left and deleted, once everyone who counted us in knows.
     fn forget_groups(&mut self) {
         self.groups.retain(|id, g| {
-            !g.left
+            let keep = !g.left
                 || self.convs.contains_key(&ConversationId::Group(*id))
                 || (g.info.editor == self.me
-                    && g.others(&self.me).any(|p| g.synced.contains_key(p) && !g.is_synced(p)))
+                    && g.others(&self.me).any(|p| g.synced.contains_key(p) && !g.is_synced(p)));
+            if !keep {
+                self.departed.retain(|d| d.id != *id);
+                self.departed.push(g.departed());
+            }
+            keep
         });
+        let extra = self.departed.len().saturating_sub(MAX_DEPARTED);
+        self.departed.drain(..extra);
     }
 
     fn member(&self, id: &str) -> GroupMember {
@@ -1953,6 +2036,8 @@ impl<T: Transport> Service<T> {
             hidden: false,
             wrote: false,
             unanswered: 0,
+            unanswered_bytes: 0,
+            notice: None,
             entries: Vec::new(),
             from: LOG_START,
             end: LOG_START,
@@ -2023,6 +2108,9 @@ impl<T: Transport> Service<T> {
             c.dirty = true;
             self.mark_dirty();
         }
+        if self.make_room(&id) {
+            self.retry_refused();
+        }
         self.greet_people(&id);
     }
 
@@ -2067,19 +2155,21 @@ impl<T: Transport> Service<T> {
         self.mark_dirty();
     }
 
-    fn append_system(&mut self, id: &ConversationId, author: &str, text: String) {
+    fn append_system(&mut self, id: &ConversationId, author: &str, text: String) -> MessageId {
         let now = (self.host.now_ms)();
         let conv = self.conversation(id);
         conv.last_activity_ms = now;
         let at_ms = conv.entries.last().map_or(now, |e| e.msg.sent_at_ms.max(now));
+        let message = random_id();
         let msg = StoredMessage {
-            id: random_id(),
+            id: message,
             author: author.to_string(),
             mine: false,
             at_ms,
             body: StoredBody::System(text),
         };
         self.append(id, msg, None);
+        message
     }
 
     fn insert_records(&mut self, id: &ConversationId, records: Vec<Record>) {
@@ -2097,13 +2187,17 @@ impl<T: Transport> Service<T> {
         let Some(i) = c.entries.iter().position(|e| e.msg.id == message) else { return };
         let Entry { pos, len, msg } = c.entries.remove(i);
         c.dirty = true;
-        self.outbox.retain(|o| o.wire.id != message);
+        if msg.mine {
+            self.outbox.retain(|o| o.wire.id != message);
+        }
         self.push_state();
         self.store.push(Op::Erase { conversation: id.clone(), pos, len });
         if let MessageBody::User { attachments, .. } = &msg.body {
             for a in attachments {
                 if let Some(b) = self.blobs.get_mut(&a.meta.hash) {
-                    b.refs.retain(|r| r.message != message || r.conversation != *id);
+                    b.refs.retain(|r| {
+                        r.message != message || r.author != msg.author || r.conversation != *id
+                    });
                     self.blobs_dirty = true;
                 }
                 self.drop_unused_file(&a.meta.hash);
@@ -2113,12 +2207,18 @@ impl<T: Transport> Service<T> {
 
     fn delete_conversation(&mut self, id: &ConversationId) {
         let Some(old) = self.convs.remove(id) else { return };
+        // What they have left can come with their next link, but don't go and get it.
+        for p in others(&self.groups, &self.me, id) {
+            if let Some(l) = self.people.get_mut(&p).and_then(|p| p.link.as_mut()) {
+                l.refused = false;
+            }
+        }
         if let ConversationId::Group(g) = id
             && self.groups.get(g).is_some_and(|g| !g.left)
         {
             // Still a member: it comes back with the next message.
             let c = self.conversation(id);
-            (c.hidden, c.wrote, c.unanswered) = (true, old.wrote, old.unanswered);
+            (c.hidden, c.wrote) = (true, old.wrote);
         }
         drop(old);
         for v in [&mut self.viewing, &mut self.opened] {
@@ -2163,13 +2263,104 @@ impl<T: Transport> Service<T> {
                 out.push(s);
             }
         }
+        if let Some(silent) = self.silent.get(&blob.hash) {
+            out.sort_by_key(|s| silent.contains(&s.peer));
+        }
         out
+    }
+
+    /// Who to ask for a file now.
+    fn pick_source(&self, blob: &SavedBlob) -> Option<(Source, T::Link)> {
+        self.pick_source_but(blob, None)
+    }
+
+    /// The same, other than `not`.
+    fn pick_source_but(&self, blob: &SavedBlob, not: Option<&Source>) -> Option<(Source, T::Link)> {
+        let d = self.downloads.get(&blob.hash);
+        let largest = blob.wanted.unwrap_or(0);
+        self.sources(blob)
+            .into_iter()
+            .filter(|s| s.size <= largest && Some(s) != not)
+            .filter(|s| {
+                d.is_none_or(|d| {
+                    !d.tried.contains(s)
+                        && d.strikes.get(&s.peer).is_none_or(|n| *n < MAX_STRIKES)
+                })
+            })
+            .find_map(|s| {
+                let l = self.people.get(&s.peer)?.link.as_ref()?;
+                Some((s, l.link.clone()))
+            })
+    }
+
+    /// Stop a transfer that has brought nothing so far, and ask others first from now on.
+    fn drop_if_silent(&mut self, hash: &BlobHash) {
+        let Some(d) = self.downloads.get_mut(hash) else { return };
+        let progress = d.progress.load(Ordering::Relaxed);
+        let silent = |r: &mut Running| progress <= r.from.load(Ordering::Relaxed);
+        if let Some(r) = d.running.take_if(silent) {
+            r.task.abort();
+            let silent = self.silent.entry(*hash).or_default();
+            if !silent.contains(&r.source.peer) {
+                silent.push(r.source.peer);
+            }
+        }
+    }
+
+    /// Someone may have a reason to be silent for minutes (a call of theirs), so a
+    /// transfer only ends for that when there is something better to do.
+    fn drop_stalled(&mut self) {
+        if self.paused() {
+            return;
+        }
+        let running = self.downloads.values().filter(|d| d.running.is_some()).count();
+        let waiting = running >= MAX_DOWNLOADS
+            && self.blobs.values().any(|b| {
+                let idle = self.downloads.get(&b.hash).is_none_or(|d| {
+                    d.running.is_none() && !d.adopting && d.retry_at.is_none_or(|t| t <= self.now)
+                });
+                b.wanted.is_some()
+                    && idle
+                    && !self.files.contains_key(&b.hash)
+                    && self.pick_source(b).is_some()
+            });
+        let stalled: Vec<BlobHash> = self
+            .downloads
+            .iter()
+            .filter(|(_, d)| {
+                d.running.as_ref().is_some_and(|r| r.moved_at + STALL <= self.now)
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for hash in stalled {
+            let Some(blob) = self.blobs.get(&hash) else { continue };
+            let current = self.downloads[&hash].running.as_ref().map(|r| r.source.clone());
+            let other = self.pick_source_but(blob, current.as_ref()).is_some();
+            let Some(d) = self.downloads.get_mut(&hash) else { continue };
+            if !other && !waiting {
+                continue;
+            }
+            let Some(r) = d.running.take() else { continue };
+            tracing::debug!("{} sends nothing", short_id(&r.source.peer));
+            r.task.abort();
+            if other {
+                d.tried.push(r.source.clone());
+            } else {
+                d.retry_at = Some(self.now + STALL);
+            }
+            let silent = self.silent.entry(hash).or_default();
+            if !silent.contains(&r.source.peer) {
+                silent.push(r.source.peer);
+            }
+            self.refresh_file(&hash);
+        }
     }
 
     fn download(&mut self, hash: BlobHash) {
         if self.files.contains_key(&hash) {
             return;
         }
+        self.drop_if_silent(&hash);
         let Some(blob) = self.blobs.get_mut(&hash) else { return };
         blob.wanted = Some(u64::MAX);
         self.blobs_dirty = true;
@@ -2199,9 +2390,7 @@ impl<T: Transport> Service<T> {
             if free == 0 {
                 return;
             }
-            let blob = &self.blobs[&hash];
-            let sources = self.sources(blob);
-            let largest = blob.wanted.unwrap_or(0);
+            let source = self.pick_source(&self.blobs[&hash]);
             let run = self.new_key();
             let d = self.downloads.entry(hash).or_default();
             if d.running.is_some()
@@ -2212,14 +2401,6 @@ impl<T: Transport> Service<T> {
                 continue;
             }
             d.retry_at = None;
-            let source = sources
-                .into_iter()
-                .filter(|s| s.size <= largest && !d.tried.contains(s))
-                .filter(|s| d.strikes.get(&s.peer).is_none_or(|n| *n < MAX_STRIKES))
-                .find_map(|s| {
-                    let l = self.people.get(&s.peer)?.link.as_ref()?;
-                    Some((s, l.link.clone()))
-                });
             let Some((source, link)) = source else {
                 if !d.tried.is_empty() {
                     // Nobody here has it right now.
@@ -2235,12 +2416,17 @@ impl<T: Transport> Service<T> {
             self.parts.retain(|_, p| Arc::strong_count(p) > 1);
             let size = source.size;
             let writing = self.parts.entry(hash).or_default().clone();
+            let from = Arc::new(AtomicU64::new(u64::MAX));
+            let before = from.clone();
             let task = tokio::spawn(async move {
                 let _writing = writing.lock().await;
+                let there = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+                before.store(if there > size { 0 } else { there }, Ordering::Relaxed);
                 let result = link.fetch_blob(hash, size, &part, &progress).await;
                 let _ = tx.send(Internal::Fetched { hash, run, result });
             });
-            d.running = Some(Running { run, source, task: task.abort_handle() });
+            let (task, moved_at) = (task.abort_handle(), self.now);
+            d.running = Some(Running { run, source, task, from, moved_at });
             self.refresh_file(&hash);
         }
     }
@@ -2327,6 +2513,7 @@ impl<T: Transport> Service<T> {
         };
         blob.wanted = None;
         self.blobs_dirty = true;
+        self.silent.remove(&hash);
         match result {
             Ok(()) => {
                 self.files.insert(hash, path);
@@ -2354,6 +2541,7 @@ impl<T: Transport> Service<T> {
         }
         self.drop_download(hash);
         self.blobs.remove(hash);
+        self.silent.remove(hash);
         self.store.push(Op::DeleteFile(self.layout.part(hash)));
         if let Some(path) = self.files.remove(hash) {
             self.store.push(Op::DeleteFile(path));
@@ -2406,6 +2594,9 @@ impl<T: Transport> Service<T> {
         for (hash, d) in self.downloads.iter_mut().filter(|(_, d)| d.running.is_some()) {
             let received = d.progress.load(Ordering::Relaxed);
             if std::mem::replace(&mut d.shown, received) != received {
+                if let Some(r) = &mut d.running {
+                    r.moved_at = self.now;
+                }
                 moved.push(*hash);
             }
         }

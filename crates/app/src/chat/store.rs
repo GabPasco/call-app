@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::ConversationId;
-use super::group::Group;
+use super::group::{Departed, Group};
 use crate::attach::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
 use crate::config::{hex_decode, hex_encode};
 
@@ -91,6 +91,8 @@ pub struct Saved {
     pub me: String,
     pub conversations: Vec<SavedConversation>,
     pub groups: Vec<Group>,
+    /// Groups we left and deleted, oldest first.
+    pub departed: Vec<Departed>,
     pub people: Vec<SavedPerson>,
     pub outbox: Vec<SavedOutgoing>,
     /// Bytes downloaded without being asked to on `auto_day` (days since 1970).
@@ -111,9 +113,14 @@ pub struct SavedConversation {
     /// We wrote in it, made the group, or a contact added us: we want to hear from it.
     #[serde(default)]
     pub wrote: bool,
-    /// Messages from people we don't know while that isn't so.
+    /// Messages from people we don't know while that isn't so, since we last looked.
     #[serde(default)]
     pub unanswered: usize,
+    #[serde(default)]
+    pub unanswered_bytes: u64,
+    /// The line saying that there is no room for more of them.
+    #[serde(default)]
+    pub notice: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -556,7 +563,11 @@ pub fn add_blob_ref<'a>(
         wanted: None,
         refs: Vec::new(),
     });
-    if !blob.refs.iter().any(|r| r.message == msg.id && r.conversation == *conversation) {
+    // Someone else can send a message with the same id.
+    let known = |r: &BlobRef| {
+        r.message == msg.id && r.author == msg.author && r.conversation == *conversation
+    };
+    if !blob.refs.iter().any(known) {
         blob.refs.push(BlobRef {
             conversation: conversation.clone(),
             message: msg.id,
@@ -668,8 +679,12 @@ impl Store {
                     let loaded = Loaded { error: Some(error.clone()), ..Default::default() };
                     report(Done::Loaded(Box::new(loaded)));
                     for op in rx {
-                        if let Op::Adopt { job, .. } = op {
-                            report(Done::Adopted { job, result: Err(error.clone()) });
+                        match op {
+                            Op::Adopt { job, .. } => {
+                                report(Done::Adopted { job, result: Err(error.clone()) });
+                            }
+                            Op::Find { job, .. } => report(Done::Found { job, msg: None }),
+                            _ => {}
                         }
                     }
                 }
@@ -721,6 +736,7 @@ impl<F: Fn(Done)> Worker<F> {
         coalesce(queue);
         // What was written to each log and isn't known to be safe yet, oldest first.
         let mut written: HashMap<ConversationId, Vec<Op>> = HashMap::new();
+        let mut acks = Vec::new();
         let mut logs: HashMap<ConversationId, File> = HashMap::new();
         let mut result = Ok(());
         while let Some(op) = queue.front() {
@@ -737,19 +753,18 @@ impl<F: Fn(Done)> Worker<F> {
                     };
                     written.entry(id.clone()).or_default().push(op);
                 }
-                Some(Op::DeleteLog(id)) => drop(written.remove(&id)),
+                // Deleted for good: nobody needs to send those again.
+                Some(Op::DeleteLog(id)) => {
+                    acks.extend(written.remove(&id).into_iter().flatten().filter_map(ack_of));
+                }
                 _ => {}
             }
         }
-        let mut acks = Vec::new();
         for (id, ops) in written {
             // No longer open only if deleting the log just failed.
             let file = logs.get(&id).ok_or_else(|| io::Error::other("the log is closed"));
             match file.and_then(|f| (self.sync)(f)) {
-                Ok(()) => acks.extend(ops.into_iter().filter_map(|op| match op {
-                    Op::Append { ack, .. } => ack,
-                    _ => None,
-                })),
+                Ok(()) => acks.extend(ops.into_iter().filter_map(ack_of)),
                 Err(e) => {
                     // Who knows what is on disk: write all of it again.
                     result = Err(e.into());
@@ -872,6 +887,13 @@ impl<F: Fn(Done)> Worker<F> {
             }
         }
         Ok(())
+    }
+}
+
+fn ack_of(op: Op) -> Option<(String, MessageId)> {
+    match op {
+        Op::Append { ack, .. } => ack,
+        _ => None,
     }
 }
 
@@ -1205,6 +1227,40 @@ pub mod tests {
     }
 
     #[test]
+    fn deleting_a_chat_still_acknowledges_what_just_arrived() {
+        let dir = TempDir::new();
+        let layout = Layout::new(dir.0.clone());
+        let (tx, rx) = channel();
+        fs::create_dir_all(layout.history()).unwrap();
+        let mut worker = Worker {
+            layout: layout.clone(),
+            report: |d| tx.send(d).unwrap(),
+            failing: false,
+            sync: File::sync_data,
+        };
+        let mut queue: VecDeque<Op> = appends(&mut { LOG_START }, 0..1).into();
+        let Some(Op::Append { ack, .. }) = queue.front_mut() else { unreachable!() };
+        *ack = Some(("peer".into(), [0; 16]));
+        queue.push_back(Op::DeleteLog(direct()));
+        worker.work(&mut queue);
+        assert!(matches!(&rx.try_iter().collect::<Vec<_>>()[..], [Done::Stored(a)] if a.len() == 1));
+        assert!(!layout.log(&direct()).exists());
+    }
+
+    #[test]
+    fn a_copied_message_id_does_not_replace_the_original() {
+        let mut blobs = HashMap::new();
+        let real = message(1, "");
+        let copy = StoredMessage { author: IDS[2].into(), ..real.clone() };
+        add_blob_ref(&mut blobs, &direct(), &copy, &attachment(AttachmentKind::Image, 1));
+        add_blob_ref(&mut blobs, &direct(), &real, &attachment(AttachmentKind::Image, 3));
+        add_blob_ref(&mut blobs, &direct(), &real, &attachment(AttachmentKind::Image, 3));
+        let refs = &blobs.values().next().unwrap().refs;
+        let got: Vec<_> = refs.iter().map(|r| (r.author.as_str(), r.size)).collect();
+        assert_eq!(got, [(IDS[2], 1), (IDS[0], 3)]);
+    }
+
+    #[test]
     fn what_may_not_be_safe_is_written_again_before_it_is_acknowledged() {
         let dir = TempDir::new();
         let layout = Layout::new(dir.0.clone());
@@ -1260,8 +1316,12 @@ pub mod tests {
 
         // Locked for longer: an error, and nothing is written.
         let lock = locked(&layout.log(&direct()));
-        let (loaded, _) = run(&layout, appends(&mut { LOG_START }, 7..8));
+        let mut ops = appends(&mut { LOG_START }, 7..8);
+        ops.push(Op::Find { conversation: direct(), id: [0; 16], job: 5 });
+        let (loaded, done) = run(&layout, ops);
         assert!(loaded.error.is_some());
+        // Whoever waits for an answer gets one.
+        assert!(matches!(done[..], [Done::Found { job: 5, msg: None }]));
         drop(lock);
         let (loaded, _) = run(&layout, vec![]);
         assert_eq!(numbers(&loaded.conversations[0].records), [0, 1, 2]);
