@@ -1,0 +1,1227 @@
+//! The whole chat service, two or three of them talking over an in-memory network.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use call_proto::chat::{
+    Attachment, AttachmentKind, BlobHash, ChatFrame, ChatTarget, GroupId, GroupInfo, GroupMember,
+    MAX_CHAT_FRAME_LEN, MessageId, WireMessage,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::logic::tests::IDS;
+use super::service::{Host, Inputs};
+use super::store::tests::TempDir;
+use super::transport::{Event, Link, Request, Transport};
+use super::*;
+use crate::call::{CallInfo, Phase};
+use crate::call_log::CallLogConfig;
+use crate::config::{Config, ConfigStore, Contact};
+
+const ANA: usize = 0;
+const BOB: usize = 1;
+const CAROL: usize = 2;
+const DAN: usize = 3;
+/// How long something may take; a redial alone is 3 s or more.
+const PATIENCE: Duration = Duration::from_secs(20);
+const NAMES: [&str; 4] = ["Ana", "Bob", "Carol", "Dan"];
+
+// ---------------------------------------------------------------- network
+
+/// Everyone who is online, and ways to make trouble.
+#[derive(Clone, Default)]
+struct Net(Arc<Mutex<NetState>>);
+
+#[derive(Default)]
+struct NetState {
+    online: HashMap<String, mpsc::UnboundedSender<FakeLink>>,
+    wires: Vec<Arc<Wire>>,
+    dial_delay: Duration,
+    dials: usize,
+    /// Acknowledgements vanish.
+    lose_acks: bool,
+    /// The next transfer breaks off, with its connection, after this many bytes.
+    cut_transfer: Option<usize>,
+    /// Offsets transfers started from.
+    offsets: Vec<u64>,
+}
+
+/// One connection.
+struct Wire {
+    ends: [String; 2],
+    closed: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+struct FakeNode {
+    id: String,
+    net: Net,
+    incoming: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<FakeLink>>>,
+    limit: Arc<Mutex<Option<u32>>>,
+}
+
+#[derive(Clone)]
+struct FakeLink {
+    remote: String,
+    net: Net,
+    wire: Arc<Wire>,
+    tx: mpsc::UnboundedSender<Event<FakeRequest>>,
+    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event<FakeRequest>>>>,
+}
+
+struct FakeRequest {
+    hash: BlobHash,
+    offset: u64,
+    reply: oneshot::Sender<Vec<u8>>,
+}
+
+impl Net {
+    fn lock(&self) -> std::sync::MutexGuard<'_, NetState> {
+        lock(&self.0)
+    }
+
+    fn node(&self, id: &str) -> FakeNode {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.lock().online.insert(id.into(), tx);
+        FakeNode {
+            id: id.into(),
+            net: self.clone(),
+            incoming: Arc::new(tokio::sync::Mutex::new(rx)),
+            limit: Arc::default(),
+        }
+    }
+
+    fn open_wires(&self) -> usize {
+        self.lock().wires.iter().filter(|w| !*w.closed.borrow()).count()
+    }
+
+    /// Cut every connection.
+    fn cut(&self) {
+        for w in &self.lock().wires {
+            w.closed.send_replace(true);
+        }
+    }
+}
+
+impl Transport for FakeNode {
+    type Link = FakeLink;
+
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn allow_local(&self) -> bool {
+        true
+    }
+
+    async fn accept(&self) -> Result<Option<FakeLink>> {
+        Ok(self.incoming.lock().await.recv().await)
+    }
+
+    async fn dial(&self, target: &str) -> Result<FakeLink> {
+        let delay = {
+            let mut net = self.net.lock();
+            net.dials += 1;
+            net.dial_delay
+        };
+        tokio::time::sleep(delay).await;
+        let mut net = self.net.lock();
+        let Some(peer) = net.online.get(target).cloned() else { bail!("offline") };
+        let wire = Arc::new(Wire {
+            ends: [self.id.clone(), target.to_string()],
+            closed: watch::channel(false).0,
+        });
+        net.wires.push(wire.clone());
+        drop(net);
+        let (a_tx, a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let end = |remote: &str, tx, rx| FakeLink {
+            remote: remote.into(),
+            net: self.net.clone(),
+            wire: wire.clone(),
+            tx,
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+        };
+        if peer.send(end(&self.id, a_tx, b_rx)).is_err() {
+            bail!("offline");
+        }
+        Ok(end(target, b_tx, a_rx))
+    }
+
+    fn set_transfer_limit(&self, kbps: Option<u32>) {
+        *lock(&self.limit) = kbps;
+    }
+}
+
+impl Link for FakeLink {
+    type Request = FakeRequest;
+
+    fn remote_id(&self) -> String {
+        self.remote.clone()
+    }
+
+    fn send(&self, frame: &ChatFrame) -> Result<()> {
+        if self.is_closed() {
+            bail!("closed");
+        }
+        // Over the wire and back, like the real thing.
+        let bytes = postcard::to_stdvec(frame)?;
+        assert!(bytes.len() <= MAX_CHAT_FRAME_LEN);
+        if matches!(frame, ChatFrame::Received(_)) && self.net.lock().lose_acks {
+            return Ok(());
+        }
+        let _ = self.tx.send(Event::Frame(postcard::from_bytes(&bytes)?));
+        Ok(())
+    }
+
+    async fn next_event(&self) -> Option<Event<FakeRequest>> {
+        let mut rx = self.rx.lock().await;
+        let mut closed = self.wire.closed.subscribe();
+        tokio::select! {
+            biased;
+            ev = rx.recv() => ev,
+            _ = closed.wait_for(|c| *c) => None,
+        }
+    }
+
+    async fn fetch_blob(
+        &self,
+        hash: BlobHash,
+        size: u64,
+        part: &Path,
+        progress: &AtomicU64,
+    ) -> Result<()> {
+        let mut have = std::fs::read(part).unwrap_or_default();
+        let (reply, answer) = oneshot::channel();
+        self.net.lock().offsets.push(have.len() as u64);
+        let _ = self.tx.send(Event::BlobRequest(FakeRequest {
+            hash,
+            offset: have.len() as u64,
+            reply,
+        }));
+        let mut closed = self.wire.closed.subscribe();
+        let bytes = tokio::select! {
+            b = answer => b?,
+            _ = closed.wait_for(|c| *c) => bail!("closed"),
+        };
+        let cut = self.net.lock().cut_transfer.take();
+        have.extend(&bytes[..cut.unwrap_or(bytes.len())]);
+        std::fs::write(part, &have)?;
+        progress.store(have.len() as u64, Ordering::Relaxed);
+        if cut.is_some() {
+            self.close("cut");
+            bail!("cut");
+        }
+        if have.len() as u64 != size || Sha256::digest(&have).as_slice() != hash {
+            std::fs::remove_file(part)?;
+            bail!("wrong bytes");
+        }
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.wire.closed.borrow()
+    }
+
+    fn close(&self, _reason: &str) {
+        self.wire.closed.send_replace(true);
+    }
+}
+
+impl Request for FakeRequest {
+    fn hash(&self) -> BlobHash {
+        self.hash
+    }
+
+    async fn serve(self, file: &Path) -> Result<()> {
+        let bytes = std::fs::read(file)?;
+        let _ = self.reply.send(bytes[self.offset as usize..].to_vec());
+        Ok(())
+    }
+
+    fn refuse(self) {}
+}
+
+// ---------------------------------------------------------------- people
+
+/// One person's app.
+struct App {
+    who: usize,
+    net: Net,
+    dir: Arc<TempDir>,
+    shared: Shared,
+    nodes: mpsc::UnboundedSender<Option<FakeNode>>,
+    node: FakeNode,
+    cues: Arc<AtomicUsize>,
+    /// How far their clock is off.
+    skew_ms: Arc<AtomicI64>,
+}
+
+fn prepare(path: &Path) -> Result<Attachment> {
+    let bytes = std::fs::read(path)?;
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    if name.ends_with(".txt") {
+        bail!("not an image or video");
+    }
+    Ok(Attachment {
+        kind: if name.contains(".mp4") { AttachmentKind::Video } else { AttachmentKind::Image },
+        hash: Sha256::digest(&bytes).into(),
+        size: bytes.len() as u64,
+        name,
+        width: 4,
+        height: 3,
+        duration_ms: 0,
+        thumb: vec![9],
+    })
+}
+
+fn direct(who: usize) -> ConversationId {
+    ConversationId::Direct(IDS[who].into())
+}
+
+impl App {
+    /// Online, with everyone in `contacts` saved.
+    fn start(net: &Net, who: usize, contacts: &[usize]) -> Self {
+        let app = Self::offline(net, who, contacts, Arc::new(TempDir::new()));
+        app.go_online();
+        app
+    }
+
+    fn offline(net: &Net, who: usize, contacts: &[usize], dir: Arc<TempDir>) -> Self {
+        let config = Config {
+            display_name: NAMES[who].into(),
+            contacts: contacts
+                .iter()
+                .map(|&c| Contact { name: NAMES[c].into(), id: IDS[c].into() })
+                .collect(),
+            ..Default::default()
+        };
+        let log = CallLogConfig { dir: dir.0.join("logs"), profile: None, force_disabled: true };
+        let store = ConfigStore::at(dir.0.join("config.toml"));
+        let mut shared = Shared::new(config, store, log, Arc::new(|| {}));
+        let (handle, inputs) = ChatHandle::channel();
+        shared.chat = handle.clone();
+        let (nodes, node_rx) = mpsc::unbounded_channel();
+        let cues = Arc::new(AtomicUsize::new(0));
+        let skew_ms = Arc::new(AtomicI64::new(0));
+        let (count, skew) = (cues.clone(), skew_ms.clone());
+        let host = Host {
+            shared: shared.clone(),
+            dir: dir.0.join("chat"),
+            now_ms: Box::new(move || now_ms() + skew.load(Ordering::Relaxed)),
+            cue: Box::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+            prepare,
+        };
+        let inputs =
+            Inputs { commands: inputs.commands, controls: inputs.controls, nodes: node_rx };
+        handle.spawn(&tokio::runtime::Handle::current(), host, inputs);
+        let node = net.node(IDS[who]);
+        net.lock().online.remove(IDS[who]);
+        Self { who, net: net.clone(), dir, shared, nodes, node, cues, skew_ms }
+    }
+
+    fn go_online(&self) {
+        let node = self.net.node(IDS[self.who]);
+        let node = FakeNode { limit: self.node.limit.clone(), ..node };
+        self.nodes.send(Some(node)).ok().unwrap();
+    }
+
+    fn go_offline(&self) {
+        self.net.lock().online.remove(IDS[self.who]);
+        self.nodes.send(None).ok().unwrap();
+    }
+
+    /// Close the app; `start_again` opens it with the same data.
+    async fn stop(self) -> Arc<TempDir> {
+        self.net.lock().online.remove(IDS[self.who]);
+        let chat = self.shared.chat.clone();
+        tokio::task::spawn_blocking(move || chat.shutdown(Duration::from_secs(10))).await.unwrap();
+        self.dir
+    }
+
+    fn cmd(&self, cmd: ChatCommand) {
+        self.shared.chat.send(cmd);
+    }
+
+    fn say(&self, to: &ConversationId, text: &str) {
+        self.send(to, text, &[]);
+    }
+
+    fn send(&self, to: &ConversationId, text: &str, files: &[PathBuf]) {
+        self.cmd(ChatCommand::Send {
+            to: to.clone(),
+            text: text.into(),
+            files: files.to_vec(),
+            reply_to: None,
+        });
+    }
+
+    fn state(&self) -> Arc<ChatState> {
+        self.shared.chat.snapshot()
+    }
+
+    /// Wait until `f` holds.
+    #[track_caller]
+    fn until<'a>(
+        &'a self,
+        what: &'a str,
+        f: impl Fn(&ChatState) -> bool + 'a,
+    ) -> impl Future<Output = ()> + 'a {
+        let at = std::panic::Location::caller();
+        async move {
+            let deadline = Instant::now() + PATIENCE;
+            while Instant::now() < deadline {
+                if f(&self.state()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("{at}: {} never sees: {what}\n{:#?}", NAMES[self.who], self.state());
+        }
+    }
+
+    /// Wait until the conversation reads exactly like this.
+    #[track_caller]
+    fn reads<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        want: &'a [&'a str],
+    ) -> impl Future<Output = ()> + 'a {
+        let at = std::panic::Location::caller();
+        async move {
+            let deadline = Instant::now() + PATIENCE;
+            while Instant::now() < deadline {
+                if self.lines(id) == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("{at}: {} reads {:?}, not {want:?}", NAMES[self.who], self.lines(id));
+        }
+    }
+
+    /// The conversation as text: "Ana: hi", or a system line.
+    fn lines(&self, id: &ConversationId) -> Vec<String> {
+        let state = self.state();
+        let Some(c) = state.conversation(id) else { return vec![] };
+        c.messages
+            .iter()
+            .map(|m| match &m.body {
+                MessageBody::System(s) => s.clone(),
+                MessageBody::User { text, .. } => format!("{}: {text}", m.author_name),
+            })
+            .collect()
+    }
+
+    fn last(&self, id: &ConversationId) -> Arc<Message> {
+        self.state().conversation(id).unwrap().messages.last().unwrap().clone()
+    }
+
+    /// The state of the only attachment in the last message.
+    fn file(&self, id: &ConversationId) -> Option<FileState> {
+        let state = self.state();
+        match &state.conversation(id)?.messages.last()?.body {
+            MessageBody::User { attachments, .. } => Some(attachments.first()?.state.clone()),
+            MessageBody::System(_) => None,
+        }
+    }
+
+    fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.dir.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn stored_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.dir.0.join("chat/files"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// A moment for things that must not happen.
+async fn a_while() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+fn delivered(id: &ConversationId) -> impl Fn(&ChatState) -> bool {
+    move |s| {
+        s.conversation(id).is_some_and(|c| {
+            c.messages.iter().filter(|m| m.mine).all(|m| m.delivery == Delivery::Delivered)
+        })
+    }
+}
+
+fn wire(id: u8, target: ChatTarget, text: &str) -> WireMessage {
+    WireMessage {
+        id: [id; 16],
+        target,
+        sent_at_ms: now_ms(),
+        text: text.into(),
+        attachments: vec![],
+        reply_to: None,
+    }
+}
+
+fn member(who: usize) -> GroupMember {
+    GroupMember { id: IDS[who].into(), name: NAMES[who].into(), ticket: None }
+}
+
+/// Ana's group with the others, known to everyone in `members`.
+async fn make_group(ana: &App, others: &[&App]) -> (GroupId, ConversationId) {
+    let id = new_group_id();
+    ana.cmd(ChatCommand::CreateGroup {
+        id,
+        name: "Team".into(),
+        members: others.iter().map(|a| IDS[a.who].to_string()).collect(),
+    });
+    let conv = ConversationId::Group(id);
+    for o in others {
+        o.until("the group", |s| s.conversation(&conv).is_some()).await;
+    }
+    (id, conv)
+}
+
+// ---------------------------------------------------------------- direct chats
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_people_talk() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[]);
+    ana.say(&direct(BOB), "hi");
+    bob.reads(&direct(ANA), &["Ana: hi"]).await;
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    let c = bob.state().conversation(&direct(ANA)).unwrap().clone();
+    assert_eq!((c.title.as_str(), c.unread, c.members[0].online), ("Ana", 1, true));
+    assert_eq!(bob.cues.load(Ordering::Relaxed), 1);
+
+    // Looking at it marks it read, and nothing more is counted or heard.
+    bob.cmd(ChatCommand::SetViewing(Some(direct(ANA))));
+    bob.until("read", |s| s.unread() == 0).await;
+    let question = bob.last(&direct(ANA)).id;
+    bob.cmd(ChatCommand::Send {
+        to: direct(ANA),
+        text: "hello".into(),
+        files: vec![],
+        reply_to: Some(question),
+    });
+    ana.reads(&direct(BOB), &["Ana: hi", "Bob: hello"]).await;
+    let MessageBody::User { reply_to: Some(reply), .. } = &ana.last(&direct(BOB)).body else {
+        panic!("not a reply");
+    };
+    assert_eq!((reply.author.as_str(), reply.excerpt.as_str()), (IDS[ANA], "hi"));
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    ana.say(&direct(BOB), "bye");
+    bob.reads(&direct(ANA), &["Ana: hi", "Bob: hello", "Ana: bye"]).await;
+    assert_eq!((bob.state().unread(), bob.cues.load(Ordering::Relaxed)), (0, 1));
+    assert_eq!(net.open_wires(), 1);
+
+    // A new name, and a name of our own for them, show at once.
+    bob.shared.edit_config(|c| c.display_name = "Bobby".into());
+    bob.shared.edit_config(|c| {
+        c.upsert_contact("Mum", IDS[ANA]);
+    });
+    bob.reads(&direct(ANA), &["Mum: hi", "Bobby: hello", "Mum: bye"]).await;
+    assert!(ana.state().error.is_none() && bob.state().error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_wait_for_an_offline_person() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    for i in 0..100 {
+        ana.say(&direct(BOB), &i.to_string());
+    }
+    ana.until("waiting", |s| {
+        s.conversation(&direct(BOB)).is_some_and(|c| {
+            c.messages.len() == 100 && c.messages.iter().all(|m| m.delivery == Delivery::Waiting)
+        })
+    })
+    .await;
+    let bob = App::start(&net, BOB, &[ANA]);
+    let want: Vec<String> = (0..100).map(|i| format!("Ana: {i}")).collect();
+    let want: Vec<&str> = want.iter().map(String::as_str).collect();
+    bob.reads(&direct(ANA), &want).await;
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    // A backlog is one sound, not a hundred.
+    assert!(bob.cues.load(Ordering::Relaxed) <= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everything_survives_a_restart() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    ana.say(&direct(BOB), "one");
+    bob.reads(&direct(ANA), &["Ana: one"]).await;
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    let bobs = bob.stop().await;
+    ana.say(&direct(BOB), "two");
+    // Typed right before closing.
+    let anas = ana.stop().await;
+
+    // History and undelivered messages are there even before going online.
+    let ana = App::offline(&net, ANA, &[BOB], anas);
+    ana.reads(&direct(BOB), &["Ana: one", "Ana: two"]).await;
+    let c = ana.state().conversation(&direct(BOB)).unwrap().clone();
+    assert_eq!(c.messages[0].delivery, Delivery::Delivered);
+    assert_eq!(c.messages[1].delivery, Delivery::Waiting);
+
+    let bob = App::offline(&net, BOB, &[ANA], bobs);
+    bob.until("unread", |s| s.unread() == 1).await;
+    ana.go_online();
+    bob.go_online();
+    bob.reads(&direct(ANA), &["Ana: one", "Ana: two"]).await;
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    assert_eq!(bob.state().unread(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_acknowledgements_do_not_duplicate() {
+    let net = Net::default();
+    net.lock().lose_acks = true;
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    ana.say(&direct(BOB), "one");
+    ana.say(&direct(BOB), "two");
+    bob.reads(&direct(ANA), &["Ana: one", "Ana: two"]).await;
+    // One of them deleted: it must not come back either.
+    let last = bob.last(&direct(ANA)).id;
+    bob.cmd(ChatCommand::DeleteMessage { conversation: direct(ANA), id: last });
+    bob.reads(&direct(ANA), &["Ana: one"]).await;
+    a_while().await;
+    assert_eq!(ana.last(&direct(BOB)).delivery, Delivery::Waiting);
+
+    let (ana, bob) = (ana.stop().await, bob.stop().await);
+    net.lock().lose_acks = false;
+    let ana = App::offline(&net, ANA, &[BOB], ana);
+    let bob = App::offline(&net, BOB, &[ANA], bob);
+    ana.go_online();
+    bob.go_online();
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    a_while().await;
+    assert_eq!(bob.lines(&direct(ANA)), ["Ana: one"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dialing_each_other_leaves_one_link() {
+    for round in 0..8 {
+        let net = Net::default();
+        net.lock().dial_delay = Duration::from_millis(30);
+        let ana = App::start(&net, ANA, &[BOB]);
+        let bob = App::start(&net, BOB, &[ANA]);
+        ana.say(&direct(BOB), "a");
+        bob.say(&direct(ANA), "b");
+        for (app, other) in [(&ana, BOB), (&bob, ANA)] {
+            app.until("both messages", |s| {
+                s.conversation(&direct(other)).is_some_and(|c| c.messages.len() == 2)
+            })
+            .await;
+            app.until("delivered", delivered(&direct(other))).await;
+        }
+        a_while().await;
+        assert_eq!(net.open_wires(), 1, "round {round}");
+        for (app, other) in [(&ana, BOB), (&bob, ANA)] {
+            assert!(app.state().conversation(&direct(other)).unwrap().members[0].online);
+            assert_eq!(app.lines(&direct(other)).len(), 2);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_link_is_restored_when_needed() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    ana.say(&direct(BOB), "one");
+    bob.reads(&direct(ANA), &["Ana: one"]).await;
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    net.cut();
+    let offline = |s: &ChatState| !s.conversations[0].members[0].online;
+    ana.until("offline", offline).await;
+    bob.until("offline", offline).await;
+    // Nothing to say: nobody dials.
+    let dials = net.lock().dials;
+    a_while().await;
+    assert_eq!(net.lock().dials, dials);
+    bob.say(&direct(ANA), "two");
+    ana.reads(&direct(BOB), &["Ana: one", "Bob: two"]).await;
+    assert_eq!(net.open_wires(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_clock_does_not_scramble_the_chat() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    // Bob's clock is three hours behind.
+    bob.skew_ms.store(-3 * 3_600_000, Ordering::Relaxed);
+    let (a, b) = (direct(ANA), direct(BOB));
+    ana.say(&b, "1");
+    bob.reads(&a, &["Ana: 1"]).await;
+    bob.say(&a, "2");
+    ana.reads(&b, &["Ana: 1", "Bob: 2"]).await;
+    ana.say(&b, "3");
+    bob.reads(&a, &["Ana: 1", "Bob: 2", "Ana: 3"]).await;
+    bob.say(&a, "4");
+    ana.reads(&b, &["Ana: 1", "Bob: 2", "Ana: 3", "Bob: 4"]).await;
+    // Ana sees sensible times.
+    let times: Vec<i64> = ana.state().conversation(&b).unwrap().messages.iter()
+        .map(|m| now_ms() - m.sent_at_ms).collect();
+    assert!(times.iter().all(|t| (0..60_000).contains(t)), "{times:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_histories_load_in_pages() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[]);
+    for i in 0..250 {
+        ana.say(&direct(BOB), &format!("{i}"));
+    }
+    ana.until("all sent", |s| {
+        s.conversations.first().is_some_and(|c| {
+            c.messages.last().is_some_and(|m| {
+                matches!(&m.body, MessageBody::User { text, .. } if text == "249")
+            })
+        })
+    })
+    .await;
+    let ana = App::offline(&net, ANA, &[], ana.stop().await);
+    let bob = direct(BOB);
+    let count = |n: usize, older: bool| {
+        move |s: &ChatState| {
+            s.conversations.first().is_some_and(|c| c.messages.len() == n && c.has_older == older)
+        }
+    };
+    ana.until("the latest", count(100, true)).await;
+    ana.cmd(ChatCommand::SetViewing(Some(bob.clone())));
+    ana.cmd(ChatCommand::LoadOlder(bob.clone()));
+    ana.cmd(ChatCommand::LoadOlder(bob.clone()));
+    ana.until("a page more", count(200, true)).await;
+    ana.cmd(ChatCommand::LoadOlder(bob.clone()));
+    ana.until("everything", count(250, false)).await;
+    let want: Vec<String> = (0..250).map(|i| format!("Ana: {i}")).collect();
+    assert_eq!(ana.lines(&bob), want);
+    ana.cmd(ChatCommand::SetViewing(None));
+    ana.until("the latest again", count(100, true)).await;
+    assert_eq!(ana.lines(&bob), want[150..]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_is_local_and_complete() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let image = ana.put("cat.png", b"meow");
+    ana.send(&direct(BOB), "look", std::slice::from_ref(&image));
+    ana.send(&direct(BOB), "again", &[image]);
+    bob.until("both images", |s| {
+        s.conversation(&direct(ANA)).is_some_and(|c| c.messages.len() == 2)
+    })
+    .await;
+    bob.until("downloaded", |_| matches!(bob.file(&direct(ANA)), Some(FileState::Ready(_)))).await;
+    assert_eq!(bob.stored_files().len(), 1);
+
+    // The other message still uses the file.
+    let last = bob.last(&direct(ANA)).id;
+    bob.cmd(ChatCommand::DeleteMessage { conversation: direct(ANA), id: last });
+    bob.reads(&direct(ANA), &["Ana: look"]).await;
+    a_while().await;
+    assert_eq!(bob.stored_files().len(), 1);
+    bob.cmd(ChatCommand::DeleteConversation(direct(ANA)));
+    bob.until("nothing", |s| s.conversations.is_empty()).await;
+    bob.until("the file deleted", |_| bob.stored_files().is_empty()).await;
+    assert_eq!(ana.lines(&direct(BOB)), ["Ana: look", "Ana: again"]);
+
+    let bob = App::offline(&net, BOB, &[ANA], bob.stop().await);
+    a_while().await;
+    assert!(bob.state().conversations.is_empty());
+    bob.go_online();
+    ana.say(&direct(BOB), "new");
+    bob.reads(&direct(ANA), &["Ana: new"]).await;
+}
+
+// ---------------------------------------------------------------- who may reach us
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_are_refused_when_only_contacts_may_call() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    ana.shared.edit_config(|c| c.only_contacts_can_call = true);
+    let carol = App::start(&net, CAROL, &[ANA]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    carol.say(&direct(ANA), "buy this");
+    let group = ConversationId::Group([5; 16]);
+    carol.cmd(ChatCommand::CreateGroup {
+        id: [5; 16],
+        name: "Spam".into(),
+        members: vec![IDS[ANA].into()],
+    });
+    bob.say(&direct(ANA), "hi");
+    ana.reads(&direct(BOB), &["Bob: hi"]).await;
+    a_while().await;
+    assert!(ana.state().conversation(&direct(CAROL)).is_none());
+    assert!(ana.state().conversation(&group).is_none());
+    assert_eq!(carol.last(&direct(ANA)).delivery, Delivery::Waiting);
+
+    // Bob's group has Carol in it: she reaches Ana there, and only there.
+    let id = new_group_id();
+    bob.cmd(ChatCommand::CreateGroup {
+        id,
+        name: "Team".into(),
+        members: vec![IDS[ANA].into(), IDS[CAROL].into()],
+    });
+    let team = ConversationId::Group(id);
+    ana.until("the group", |s| s.conversation(&team).is_some()).await;
+    carol.until("the group", |s| s.conversation(&team).is_some()).await;
+    carol.say(&team, "hello");
+    ana.reads(&team, &["Bob added you", "Carol: hello"]).await;
+    a_while().await;
+    assert!(ana.state().conversation(&direct(CAROL)).is_none());
+
+    // Once Ana writes to her, she may answer (and what she wrote before arrives).
+    ana.say(&direct(CAROL), "who are you?");
+    carol.reads(&direct(ANA), &["Carol: buy this", "Ana: who are you?"]).await;
+    carol.say(&direct(ANA), "Carol");
+    ana.until("the answer", |_| ana.lines(&direct(CAROL)).contains(&"Carol: Carol".into())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostile_frames_change_nothing() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let (id, team) = make_group(&ana, &[&bob]).await;
+    ana.say(&team, "secret");
+    bob.reads(&team, &["Ana added you", "Ana: secret"]).await;
+    let secret = ana.put("secret.png", b"secret image");
+    ana.send(&team, "", &[secret]);
+    bob.until("the image", |_| matches!(bob.file(&team), Some(FileState::Ready(_)))).await;
+
+    // Dan, who isn't in the group, speaks the protocol by hand.
+    let dan = net.node(IDS[DAN]);
+    let link = dan.dial(IDS[ANA]).await.unwrap();
+    let forged = GroupInfo {
+        id,
+        name: "Mine now".into(),
+        members: vec![member(ANA), member(DAN)],
+        revision: 50,
+        editor: IDS[BOB].into(),
+    };
+    for frame in [
+        ChatFrame::Message(wire(1, ChatTarget::Group(id), "let me in")),
+        ChatFrame::Message(wire(2, ChatTarget::Group([9; 16]), "no such group")),
+        ChatFrame::Group(forged),
+        ChatFrame::Group(GroupInfo {
+            id: [7; 16],
+            name: String::new(),
+            members: vec![member(DAN); 1000],
+            revision: u64::MAX,
+            editor: "x".repeat(10_000),
+        }),
+        ChatFrame::Message(wire(3, ChatTarget::Direct, " \0 ")),
+        ChatFrame::Received(vec![[0; 16]; 1000]),
+        ChatFrame::GroupReceived { id, revision: 1 },
+        ChatFrame::Extension { kind: 1, data: i64::MIN.to_le_bytes().to_vec() },
+        ChatFrame::Extension { kind: 1, data: vec![1] },
+        ChatFrame::Extension { kind: 77, data: vec![0; 1000] },
+        ChatFrame::Hello { version: 99, display_name: "\u{202E}".into(), ticket: Some("x".into()) },
+    ] {
+        link.send(&frame).unwrap();
+    }
+    // Nor does he get the group's files.
+    let hash: BlobHash = Sha256::digest(b"secret image").into();
+    let part = ana.dir.0.join("stolen");
+    assert!(link.fetch_blob(hash, 12, &part, &AtomicU64::new(0)).await.is_err());
+    link.send(&ChatFrame::Message(wire(4, ChatTarget::Direct, "hi"))).unwrap();
+    ana.until("the one good message", |s| s.conversation(&direct(DAN)).is_some()).await;
+    let c = ana.state().conversation(&team).unwrap().clone();
+    assert_eq!((c.title.as_str(), c.members.len()), ("Team", 1));
+    assert_eq!(ana.lines(&team), ["You created the group", "Ana: secret", "Ana: "]);
+    assert_eq!(ana.state().conversations.len(), 2);
+    assert!(ana.state().error.is_none());
+}
+
+// ---------------------------------------------------------------- groups
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_talks_and_catches_up() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, CAROL]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let carol = App::start(&net, CAROL, &[ANA]);
+    let (_, team) = make_group(&ana, &[&bob, &carol]).await;
+    // Bob and Carol don't know each other: the group introduces them.
+    bob.say(&team, "hello all");
+    carol.reads(&team, &["Ana added you", "Bob: hello all"]).await;
+    ana.reads(&team, &["You created the group", "Bob: hello all"]).await;
+    bob.until("delivered", delivered(&team)).await;
+
+    let carols = carol.stop().await;
+    ana.say(&team, "where is Carol?");
+    ana.until("partly delivered", |_| {
+        ana.last(&team).delivery == Delivery::Partial { delivered: 1, total: 2 }
+    })
+    .await;
+    let carol = App::offline(&net, CAROL, &[ANA], carols);
+    carol.go_online();
+    carol.reads(&team, &["Ana added you", "Bob: hello all", "Ana: where is Carol?"]).await;
+    ana.until("delivered", delivered(&team)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_group_changes_converge() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, CAROL, DAN]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let carol = App::start(&net, CAROL, &[ANA]);
+    let dan = App::start(&net, DAN, &[ANA]);
+    let (id, team) = make_group(&ana, &[&bob, &carol]).await;
+    // Everyone has it, then everyone goes their own way.
+    ana.say(&team, "x");
+    ana.until("delivered", delivered(&team)).await;
+    for a in [&ana, &bob, &carol] {
+        a.go_offline();
+    }
+    ana.cmd(ChatCommand::AddMembers { id, members: vec![IDS[DAN].into()] });
+    bob.cmd(ChatCommand::RenameGroup { id, name: "Friends".into() });
+    carol.cmd(ChatCommand::LeaveGroup(id));
+    carol.until("left", |s| s.conversation(&team).is_some_and(|c| c.left)).await;
+    bob.until("renamed", |s| s.conversation(&team).is_some_and(|c| c.title == "Friends")).await;
+    for a in [&ana, &bob, &carol] {
+        a.go_online();
+    }
+    let agreed = |me: usize| {
+        let team = team.clone();
+        move |s: &ChatState| {
+            s.conversation(&team).is_some_and(|c| {
+                let mut ids: Vec<&str> = c.members.iter().map(|m| m.id.as_str()).collect();
+                ids.push(IDS[me]);
+                ids.sort();
+                c.title == "Friends" && !c.left && ids == [IDS[ANA], IDS[BOB], IDS[DAN]]
+            })
+        }
+    };
+    ana.until("agreement", agreed(ANA)).await;
+    bob.until("agreement", agreed(BOB)).await;
+    dan.until("agreement", agreed(DAN)).await;
+    a_while().await;
+    assert!(carol.state().conversation(&team).unwrap().left);
+    dan.say(&team, "hi, I am new");
+    bob.until("Dan's message", |_| bob.lines(&team).contains(&"Dan: hi, I am new".into())).await;
+    dan.until("delivered", delivered(&team)).await;
+    assert!(!carol.lines(&team).iter().any(|l| l.contains("I am new")));
+    // Writing after leaving isn't possible.
+    carol.say(&team, "still here?");
+    carol.until("an error", |s| s.error.is_some()).await;
+    carol.cmd(ChatCommand::DismissError);
+    carol.until("no error", |s| s.error.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_words_before_leaving_arrive() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let (id, team) = make_group(&ana, &[&bob]).await;
+    bob.say(&team, "x");
+    bob.until("delivered", delivered(&team)).await;
+    ana.go_offline();
+    bob.until("alone", |s| !s.conversation(&team).unwrap().members[0].online).await;
+    bob.say(&team, "bye");
+    bob.cmd(ChatCommand::LeaveGroup(id));
+    bob.until("left", |s| s.conversation(&team).unwrap().left).await;
+    ana.go_online();
+    ana.reads(&team, &["You created the group", "Bob: x", "Bob: bye", "Bob left"]).await;
+    bob.until("delivered", delivered(&team)).await;
+
+    // A deleted group that we left stays away; one we are in comes back when used.
+    bob.cmd(ChatCommand::DeleteConversation(team.clone()));
+    ana.cmd(ChatCommand::DeleteConversation(team.clone()));
+    ana.until("nothing", |s| s.conversations.is_empty()).await;
+    ana.cmd(ChatCommand::AddMembers { id, members: vec![IDS[BOB].into()] });
+    bob.reads(&team, &["Ana added you"]).await;
+    bob.say(&team, "back");
+    ana.reads(&team, &["Bob: back"]).await;
+}
+
+// ---------------------------------------------------------------- attachments
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachments_arrive_by_themselves_or_on_request() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[]);
+    let (a, b) = (direct(ANA), direct(BOB));
+    // The text typed after a picture stays after it, and a bad file costs only itself.
+    let image = ana.put("my cat.png.exe", b"meow");
+    let junk = ana.put("notes.txt", b"text");
+    ana.send(&b, "look", &[image, junk]);
+    ana.say(&b, "nice?");
+    bob.reads(&a, &["Ana: look", "Ana: nice?"]).await;
+    ana.until("an error", |s| s.error.as_ref().is_some_and(|e| e.contains("notes.txt"))).await;
+
+    // Ana isn't Bob's contact: he has to ask for the file.
+    let attachment = || {
+        let state = bob.state();
+        let MessageBody::User { attachments, .. } = &state.conversation(&a).unwrap().messages[0].body
+        else {
+            panic!()
+        };
+        attachments[0].clone()
+    };
+    assert_eq!(attachment().state, FileState::Remote);
+    bob.cmd(ChatCommand::Download(attachment().meta.hash));
+    bob.until("the file", |_| matches!(attachment().state, FileState::Ready(_))).await;
+    let FileState::Ready(path) = attachment().state else { unreachable!() };
+    assert_eq!(std::fs::read(&path).unwrap(), b"meow");
+    // The name on disk is ours, whatever the peer called it.
+    assert_eq!(path.extension().unwrap(), "png");
+    assert_eq!(path.parent().unwrap(), bob.dir.0.join("chat/files"));
+
+    // From a contact it comes by itself, unless it is big.
+    bob.shared.edit_config(|c| {
+        c.upsert_contact("Ana", IDS[ANA]);
+    });
+    ana.send(&b, "", &[ana.put("clip.mp4", b"small video")]);
+    bob.until("the video", |_| matches!(bob.file(&a), Some(FileState::Ready(_)))).await;
+    let big = vec![7u8; logic::AUTO_DOWNLOAD_BYTES as usize + 1];
+    ana.send(&b, "big", &[ana.put("film.mp4", &big)]);
+    bob.until("the big one", |_| bob.lines(&a).len() == 4).await;
+    a_while().await;
+    assert_eq!(bob.file(&a), Some(FileState::Remote));
+    bob.cmd(ChatCommand::Download(Sha256::digest(&big).into()));
+    bob.until("the film", |_| matches!(bob.file(&a), Some(FileState::Ready(_)))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_resumes_after_the_link_drops() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    net.lock().cut_transfer = Some(600);
+    ana.send(&direct(BOB), "", &[ana.put("cat.png", &[5; 1000])]);
+    bob.until("the image", |_| matches!(bob.file(&direct(ANA)), Some(FileState::Ready(_)))).await;
+    // (A third time if both sides redialed and the first new link gave way.)
+    let offsets = net.lock().offsets.clone();
+    assert!(offsets[0] == 0 && offsets.len() > 1);
+    assert!(offsets[1..].iter().all(|o| *o == 600), "{offsets:?}");
+    assert_eq!(bob.stored_files().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_member_serves_a_file_when_its_author_is_gone() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, CAROL]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let carol = App::start(&net, CAROL, &[ANA]);
+    let (_, team) = make_group(&ana, &[&bob, &carol]).await;
+    // Carol's downloads are paused while she shares her screen.
+    carol.shared.update(|s| {
+        let mut call = CallInfo::new("Dan".into(), IDS[DAN].into(), false);
+        call.sharing = Some("Screen 1".into());
+        (s.phase, s.call) = (Phase::InCall, Some(call));
+    });
+    carol.until("paused", |_| *lock(&carol.node.limit) == Some(0)).await;
+    ana.send(&team, "pic", &[ana.put("cat.png", b"meow")]);
+    bob.until("the image", |_| matches!(bob.file(&team), Some(FileState::Ready(_)))).await;
+    ana.until("delivered", delivered(&team)).await;
+    a_while().await;
+    assert_eq!(carol.file(&team), Some(FileState::Waiting));
+    ana.stop().await;
+    carol.shared.update(|s| (s.phase, s.call) = (Phase::Idle, None));
+    carol.until("the image", |_| matches!(carol.file(&team), Some(FileState::Ready(_)))).await;
+    assert_eq!(*lock(&carol.node.limit), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_nobody_can_provide_fails_and_can_be_retried() {
+    let net = Net::default();
+    let bob = App::start(&net, BOB, &[ANA]);
+    // Ana announces a file but never hands it over.
+    let ana = net.node(IDS[ANA]);
+    let link = ana.dial(IDS[BOB]).await.unwrap();
+    let mut m = wire(1, ChatTarget::Direct, "look");
+    m.attachments = vec![logic::tests::attachment(AttachmentKind::Image, 5)];
+    link.send(&ChatFrame::Message(m)).unwrap();
+    let refusing = link.clone();
+    tokio::spawn(async move { while refusing.next_event().await.is_some() {} });
+    let failed = |_: &ChatState| matches!(bob.file(&direct(ANA)), Some(FileState::Failed(_)));
+    bob.until("a failure", failed).await;
+    bob.cmd(ChatCommand::Download([7; 32]));
+    bob.until("another try", |_| bob.file(&direct(ANA)) == Some(FileState::Waiting)).await;
+    bob.cmd(ChatCommand::CancelDownload([7; 32]));
+    bob.until("cancelled", |_| bob.file(&direct(ANA)) == Some(FileState::Remote)).await;
+}
+
+// ---------------------------------------------------------------- the rest
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_data_does_not_keep_the_chat_from_working() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    ana.say(&direct(BOB), "one");
+    ana.reads(&direct(BOB), &["Ana: one"]).await;
+    let dir = ana.stop().await;
+    let chat = dir.0.join("chat");
+    std::fs::write(chat.join("state.json"), b"\xFF\xFE{").unwrap();
+    std::fs::write(chat.join("blobs.json"), b"").unwrap();
+    let log = chat.join("history").join(format!("d-{}.log", IDS[BOB]));
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes.extend([0x55; 40]);
+    std::fs::write(&log, bytes).unwrap();
+
+    let ana = App::offline(&net, ANA, &[BOB], dir);
+    ana.reads(&direct(BOB), &["Ana: one"]).await;
+    assert!(ana.state().error.is_some());
+    ana.go_online();
+    ana.say(&direct(BOB), "two");
+    let bob = App::start(&net, BOB, &[ANA]);
+    bob.reads(&direct(ANA), &["Ana: two"]).await;
+    let ana = App::offline(&net, ANA, &[BOB], ana.stop().await);
+    ana.reads(&direct(BOB), &["Ana: one", "Ana: two"]).await;
+    assert!(ana.state().error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_comes_back_to_someone_who_lost_their_data() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let (_, team) = make_group(&ana, &[&bob]).await;
+    ana.say(&team, "one");
+    bob.reads(&team, &["Ana added you", "Ana: one"]).await;
+    ana.until("delivered", delivered(&team)).await;
+    bob.stop().await;
+    let bob = App::start(&net, BOB, &[ANA]);
+    ana.say(&team, "two");
+    bob.reads(&team, &["Ana added you", "Ana: two"]).await;
+    bob.say(&team, "three");
+    ana.reads(&team, &["You created the group", "Ana: one", "Ana: two", "Bob: three"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_for_someone_offline_costs_next_to_nothing() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, CAROL]);
+    // Nobody is dialed without a reason.
+    a_while().await;
+    assert_eq!(net.lock().dials, 0);
+    ana.say(&direct(BOB), "hi");
+    ana.until("waiting", |s| !s.conversations.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(net.lock().dials, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_chat_lists_it_and_calls_out() {
+    let net = Net::default();
+    let bob = App::start(&net, BOB, &[ANA]);
+    let ana = App::start(&net, ANA, &[BOB]);
+    ana.cmd(ChatCommand::Open(ConversationId::Direct("nonsense".into())));
+    ana.cmd(ChatCommand::Open(direct(ANA)));
+    ana.cmd(ChatCommand::Open(direct(BOB)));
+    ana.until("Bob online", |s| {
+        s.conversations.len() == 1 && s.conversations[0].members[0].online
+    })
+    .await;
+    assert!(bob.state().conversations.is_empty());
+    // Never used: gone after a restart.
+    let ana = App::offline(&net, ANA, &[BOB], ana.stop().await);
+    a_while().await;
+    assert!(ana.state().conversations.is_empty());
+}
+
+#[test]
+fn ids_are_random() {
+    let ids: std::collections::HashSet<MessageId> = (0..100).map(|_| new_group_id()).collect();
+    assert_eq!(ids.len(), 100);
+}
+
+#[test]
+fn each_profile_has_its_own_directory() {
+    let name = |p| default_dir(p).unwrap().file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(name(None), "chat");
+    assert_eq!(name(Some("b")), "chat-b");
+    assert_eq!(name(Some("../x")), "chat-___x");
+}
+
+/// Two services over real loopback connections. Needs the real `call_net::chat`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "call_net::chat is a stub until the transport is merged"]
+async fn two_people_talk_over_the_real_transport() {
+    use super::store::{Layout, Op, Saved, SavedPerson, Store};
+
+    let node = |seed| call_net::Node::bind_local(Some([seed; 32]));
+    let (a, b) = (node(1).await.unwrap(), node(2).await.unwrap());
+    let ticket = b.ticket().await.unwrap();
+    let start = |me: &call_net::Node, peer: &call_net::Node, seeded: Option<String>| {
+        let dir = TempDir::new();
+        if let Some(ticket) = seeded {
+            // Offline nodes only find each other by ticket.
+            let store = Store::open(Layout::new(dir.0.join("chat")), |_| {}).unwrap();
+            let person =
+                SavedPerson { id: peer.id(), name: String::new(), ticket: Some(ticket), seen: vec![] };
+            store.push(Op::SaveState(Box::new(Saved { people: vec![person], ..Default::default() })));
+            store.close();
+        }
+        let config = Config {
+            contacts: vec![Contact { name: "Peer".into(), id: peer.id() }],
+            ..Default::default()
+        };
+        let log = CallLogConfig { dir: dir.0.join("logs"), profile: None, force_disabled: true };
+        let store = ConfigStore::at(dir.0.join("config.toml"));
+        let mut shared = Shared::new(config, store, log, Arc::new(|| {}));
+        let (handle, inputs) = ChatHandle::channel();
+        shared.chat = handle.clone();
+        let host = Host {
+            shared,
+            dir: dir.0.join("chat"),
+            now_ms: Box::new(now_ms),
+            cue: Box::new(|| {}),
+            prepare,
+        };
+        handle.spawn(&tokio::runtime::Handle::current(), host, inputs);
+        handle.set_node(Some(me.clone()));
+        (handle, dir)
+    };
+    let (ana, ana_dir) = start(&a, &b, Some(ticket));
+    let (bob, _bob_dir) = start(&b, &a, None);
+    let image = ana_dir.0.join("cat.png");
+    let bytes: Vec<u8> = (0..500_000u32).map(|i| (i * 7) as u8).collect();
+    std::fs::write(&image, &bytes).unwrap();
+    ana.send(ChatCommand::Send {
+        to: ConversationId::Direct(b.id()),
+        text: "hi".into(),
+        files: vec![image],
+        reply_to: None,
+    });
+    let path = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state = bob.snapshot();
+            if let Some(m) = state.conversations.first().and_then(|c| c.messages.first())
+                && let MessageBody::User { attachments, .. } = &m.body
+                && let FileState::Ready(path) = &attachments[0].state
+            {
+                return path.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the message and its image arrive");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    let own = &ana.snapshot().conversations[0].messages[0];
+    assert_eq!(own.delivery, Delivery::Delivered);
+}
