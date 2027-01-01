@@ -297,8 +297,8 @@ struct Conv {
     /// Messages from people we don't know while that isn't so, since we last looked.
     unanswered: usize,
     unanswered_bytes: u64,
-    /// Position and length of the line saying that there is no room for more of them.
-    notice: Option<(u64, u64)>,
+    /// The line saying that there is no room for more of them.
+    notice: Option<MessageId>,
     /// By time, then by when they were stored.
     entries: Vec<Entry>,
     /// The log from here on is in `entries`.
@@ -549,7 +549,7 @@ impl<T: Transport> Service<T> {
                 conv.wrote = i.wrote;
                 conv.unanswered = i.unanswered;
                 conv.unanswered_bytes = i.unanswered_bytes;
-                conv.notice = i.notice_at;
+                conv.notice = i.notice;
                 conv.last_activity_ms = i.last_activity_ms;
             }
             conv.last_activity_ms = conv.last_activity_ms.max(latest.unwrap_or(0));
@@ -968,7 +968,7 @@ impl<T: Transport> Service<T> {
                     wrote: c.wrote,
                     unanswered: c.unanswered,
                     unanswered_bytes: c.unanswered_bytes,
-                    notice_at: c.notice,
+                    notice: c.notice,
                 })
                 .collect(),
             groups: self.groups.values().cloned().collect(),
@@ -1133,10 +1133,9 @@ impl<T: Transport> Service<T> {
     fn note_more(&mut self, id: &ConversationId) {
         if self.convs.get(id).is_some_and(|c| c.notice.is_none()) {
             let me = self.me.clone();
-            let pos = self.conversation(id).end;
-            self.append_system(id, &me, MORE_WAITING.into());
+            let notice = self.append_system(id, &me, MORE_WAITING.into());
             let conv = self.conversation(id);
-            (conv.notice, conv.hidden) = (Some((pos, conv.end - pos)), false);
+            (conv.notice, conv.hidden) = (Some(notice), false);
         }
     }
 
@@ -1149,13 +1148,12 @@ impl<T: Transport> Service<T> {
             return false;
         }
         (c.unanswered, c.unanswered_bytes) = (0, 0);
-        if let Some((pos, len)) = notice {
-            if let Some(e) = c.entries.iter().find(|e| e.pos == pos) {
-                let message = e.msg.id;
-                self.delete_message(id, message);
-            } else if pos + len <= c.end {
-                // Too far back to be in memory.
-                self.store.push(Op::Erase { conversation: id.clone(), pos, len });
+        if let Some(n) = notice {
+            if c.entries.iter().any(|e| e.msg.id == n) {
+                self.delete_message(id, n);
+            } else {
+                // Too far back to be in memory, or a power loss took it.
+                self.store.push(Op::EraseMessage { conversation: id.clone(), id: n });
             }
         }
         self.mark_dirty();
@@ -2182,19 +2180,21 @@ impl<T: Transport> Service<T> {
         self.mark_dirty();
     }
 
-    fn append_system(&mut self, id: &ConversationId, author: &str, text: String) {
+    fn append_system(&mut self, id: &ConversationId, author: &str, text: String) -> MessageId {
         let now = (self.host.now_ms)();
         let conv = self.conversation(id);
         conv.last_activity_ms = now;
         let at_ms = conv.entries.last().map_or(now, |e| e.msg.sent_at_ms.max(now));
+        let message = random_id();
         let msg = StoredMessage {
-            id: random_id(),
+            id: message,
             author: author.to_string(),
             mine: false,
             at_ms,
             body: StoredBody::System(text),
         };
         self.append(id, msg, None);
+        message
     }
 
     fn insert_records(&mut self, id: &ConversationId, records: Vec<Record>) {

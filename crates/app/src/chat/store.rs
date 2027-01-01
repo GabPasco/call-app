@@ -118,9 +118,9 @@ pub struct SavedConversation {
     pub unanswered: usize,
     #[serde(default)]
     pub unanswered_bytes: u64,
-    /// Position and length of the line saying that there is no room for more of them.
+    /// The line saying that there is no room for more of them.
     #[serde(default)]
-    pub notice_at: Option<(u64, u64)>,
+    pub notice: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -315,6 +315,14 @@ fn scan(file: &mut File, end: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
     Ok(out)
 }
 
+/// Overwrite a record with an empty one of the same length.
+fn blank(file: &mut File, pos: u64, len: u64) -> Result<()> {
+    let mut payload = vec![0; (len - FRAME_EXTRA) as usize];
+    payload[0] = REMOVED;
+    file.seek(SeekFrom::Start(pos))?;
+    file.write_all(&frame(&payload)).context("deleting a message")
+}
+
 /// Up to `max` messages that come before `before`, oldest first, and where the earliest
 /// record read starts (where to go on from).
 fn read_back(file: &mut File, before: u64, max: usize) -> io::Result<(Vec<Record>, u64)> {
@@ -421,7 +429,7 @@ impl Layout {
         self.dir.join("history")
     }
 
-    fn log(&self, id: &ConversationId) -> PathBuf {
+    pub fn log(&self, id: &ConversationId) -> PathBuf {
         self.history().join(format!("{}.log", String::from(id.clone())))
     }
 
@@ -628,6 +636,8 @@ pub enum Op {
     },
     /// Blank a record.
     Erase { conversation: ConversationId, pos: u64, len: u64 },
+    /// Blank a message's record, wherever it is, if it is there.
+    EraseMessage { conversation: ConversationId, id: MessageId },
     DeleteLog(ConversationId),
     SaveState(Box<Saved>),
     SaveBlobs(Vec<SavedBlob>),
@@ -745,9 +755,10 @@ impl<F: Fn(Done)> Worker<F> {
                 break;
             }
             match queue.pop_front() {
-                Some(op @ (Op::Append { .. } | Op::Erase { .. })) => {
-                    let (Op::Append { conversation: id, .. } | Op::Erase { conversation: id, .. }) =
-                        &op
+                Some(op @ (Op::Append { .. } | Op::Erase { .. } | Op::EraseMessage { .. })) => {
+                    let (Op::Append { conversation: id, .. }
+                    | Op::Erase { conversation: id, .. }
+                    | Op::EraseMessage { conversation: id, .. }) = &op
                     else {
                         unreachable!()
                     };
@@ -822,11 +833,16 @@ impl<F: Fn(Done)> Worker<F> {
                 file.set_len(pos + bytes.len() as u64)?;
             }
             Op::Erase { conversation, pos, len } => {
-                let mut payload = vec![0; (len - FRAME_EXTRA) as usize];
-                payload[0] = REMOVED;
+                blank(self.log(logs, conversation)?, *pos, *len)?;
+            }
+            Op::EraseMessage { conversation, id } => {
                 let file = self.log(logs, conversation)?;
-                file.seek(SeekFrom::Start(*pos))?;
-                file.write_all(&frame(&payload)).context("deleting a message")?;
+                let end = file.metadata()?.len();
+                for (pos, payload) in scan(file, end)? {
+                    if decode(&payload).is_some_and(|m| m.id == *id) {
+                        blank(file, pos, payload.len() as u64 + FRAME_EXTRA)?;
+                    }
+                }
             }
             Op::DeleteLog(id) => {
                 logs.remove(id);
@@ -1134,6 +1150,14 @@ pub mod tests {
         assert_eq!(numbers(&loaded.conversations[0].records), [0, 2]);
         let bytes = fs::read(layout.log(&direct())).unwrap();
         assert!(!bytes.windows(9).any(|w| w == b"message 1"));
+
+        // By its id: that one, or nothing.
+        let id = loaded.conversations[0].records[1].msg.id;
+        run(&layout, vec![Op::EraseMessage { conversation: direct(), id: [0xEE; 16] }]);
+        assert!(fs::read(layout.log(&direct())).unwrap() == bytes);
+        run(&layout, vec![Op::EraseMessage { conversation: direct(), id }]);
+        let (loaded, _) = run(&layout, vec![]);
+        assert_eq!(numbers(&loaded.conversations[0].records), [0]);
     }
 
     #[test]
