@@ -31,7 +31,9 @@ pub trait Transport: Clone + Send + Sync + 'static {
 pub trait Link: Clone + Send + Sync + 'static {
     type Request: Request;
     fn remote_id(&self) -> String;
+    /// Fails with [`call_net::chat::ChatQueueFull`] while too much is waiting to go out.
     fn send(&self, frame: &ChatFrame) -> Result<()>;
+    fn flushed(&self) -> impl Future<Output = ()> + Send;
     fn next_event(&self) -> impl Future<Output = Option<Event<Self::Request>>> + Send;
     fn fetch_blob(
         &self,
@@ -84,6 +86,10 @@ impl Link for ChatLink {
 
     fn send(&self, frame: &ChatFrame) -> Result<()> {
         ChatLink::send(self, frame)
+    }
+
+    async fn flushed(&self) {
+        ChatLink::flushed(self).await;
     }
 
     async fn next_event(&self) -> Option<Event<BlobRequest>> {

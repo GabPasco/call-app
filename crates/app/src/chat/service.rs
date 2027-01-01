@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use call_net::chat::{ChatQueueFull, ChatUnsupported, FetchError};
 use call_proto::chat::{
     Attachment, BlobHash, CHAT_VERSION, ChatFrame, ChatTarget, GroupId, GroupInfo, GroupMember,
     MAX_ATTACHMENTS, MAX_GROUP_MEMBERS, MAX_REPLY_EXCERPT_LEN, MessageId, ReplyRef, WireMessage,
@@ -65,6 +66,11 @@ const IDLE_LINK: Duration = Duration::from_secs(10 * 60);
 /// People of recent conversations to say hello to when coming online, so that what they
 /// have for us arrives right away instead of with their next try.
 const MAX_GREETED: usize = 16;
+/// How long to leave alone someone whose app has no chat yet.
+const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Answers waiting for a link with a full queue. Someone who lets more pile up asks
+/// without ever listening.
+const MAX_BACKLOG: usize = 4096;
 /// Minor changes are saved together.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// How often download progress reaches the UI.
@@ -173,6 +179,8 @@ pub async fn run<T: Transport>(
 enum Internal<L> {
     Store(Done),
     Accepted(L),
+    /// A link whose queue was full has room again.
+    Drained { peer: String, key: u64 },
     Dialed { peer: String, attempt: u64, result: Result<L> },
     Prepared { job: u64, files: Vec<Result<Prepared, String>> },
     Fetched { hash: BlobHash, run: u64, result: Result<()> },
@@ -234,6 +242,9 @@ struct Connected<L> {
     /// Sent on this link, not acknowledged yet.
     in_flight: HashMap<MessageId, ChatTarget>,
     groups_sent: Vec<(GroupId, Version)>,
+    /// Its queue is full: these frames, and any more messages, go once it has drained.
+    backlog: VecDeque<ChatFrame>,
+    draining: bool,
     /// How far our clock is ahead of theirs.
     clock_offset_ms: i64,
     /// Files being sent to them.
@@ -338,6 +349,8 @@ struct Service<T: Transport> {
     blobs: HashMap<BlobHash, SavedBlob>,
     files: HashMap<BlobHash, PathBuf>,
     downloads: HashMap<BlobHash, Download>,
+    /// Held while writing a partial file: a cancelled transfer takes a moment to be gone.
+    parts: HashMap<BlobHash, Arc<tokio::sync::Mutex<()>>>,
 
     viewing: Option<ConversationId>,
     /// People to dial once.
@@ -406,6 +419,7 @@ impl<T: Transport> Service<T> {
             blobs: loaded.blobs,
             files: loaded.files,
             downloads: HashMap::new(),
+            parts: HashMap::new(),
             viewing: None,
             greet: Vec::new(),
             error: loaded.error,
@@ -544,6 +558,7 @@ impl<T: Transport> Service<T> {
         match ev {
             Internal::Store(done) => self.on_store(done),
             Internal::Accepted(link) => self.link_up(link, false),
+            Internal::Drained { peer, key } => self.on_drained(&peer, key),
             Internal::Dialed { peer, attempt, result } => self.on_dialed(peer, attempt, result),
             Internal::Prepared { job, files } => self.on_prepared(job, files),
             Internal::Fetched { hash, run, result } => self.on_fetched(hash, run, result),
@@ -561,11 +576,11 @@ impl<T: Transport> Service<T> {
                     by_peer.entry(key.0).or_default().push(id);
                 }
                 for (peer, ids) in by_peer {
-                    self.send_frame(&peer, &ChatFrame::Received(ids));
+                    self.send_frame(&peer, ChatFrame::Received(ids));
                 }
             }
             Done::GroupStored { peer, id, revision } => {
-                self.send_frame(&peer, &ChatFrame::GroupReceived { id, revision });
+                self.send_frame(&peer, ChatFrame::GroupReceived { id, revision });
             }
             Done::Older { conversation, before, records, from } => {
                 let Some(c) = self.convs.get_mut(&conversation) else { return };
@@ -621,10 +636,14 @@ impl<T: Transport> Service<T> {
         self.refresh_names();
         if renamed {
             let hello = self.hello();
-            for p in self.people.values() {
-                if let Some(l) = &p.link {
-                    let _ = l.link.send(&hello);
-                }
+            let online: Vec<String> = self
+                .people
+                .iter()
+                .filter(|(_, p)| p.link.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for p in online {
+                self.send_frame(&p, hello.clone());
             }
         }
     }
@@ -896,7 +915,12 @@ impl<T: Transport> Service<T> {
             Ok(link) => link.close("not who we dialed"),
             Err(e) => {
                 tracing::debug!("chat with {} is not reachable: {e:#}", short_id(&peer));
-                person.next_dial = Some(Instant::now() + dial_backoff(person.failures));
+                let wait = if e.is::<ChatUnsupported>() {
+                    UNSUPPORTED_RETRY
+                } else {
+                    dial_backoff(person.failures)
+                };
+                person.next_dial = Some(Instant::now() + wait);
                 person.failures += 1;
             }
         }
@@ -989,6 +1013,8 @@ impl<T: Transport> Service<T> {
             last_used: now,
             in_flight: HashMap::new(),
             groups_sent: Vec::new(),
+            backlog: VecDeque::new(),
+            draining: false,
             clock_offset_ms: 0,
             serving: Arc::default(),
         });
@@ -1028,12 +1054,34 @@ impl<T: Transport> Service<T> {
         }
     }
 
-    fn send_frame(&self, peer: &str, frame: &ChatFrame) {
-        if let Some(l) = self.people.get(peer).and_then(|p| p.link.as_ref())
-            && let Err(e) = l.link.send(frame)
-        {
-            tracing::debug!("sending to {}: {e:#}", short_id(peer));
+    fn send_frame(&mut self, peer: &str, frame: ChatFrame) {
+        if let Some(l) = self.people.get_mut(peer).and_then(|p| p.link.as_mut()) {
+            l.send(frame);
+            self.wait_if_full(peer);
         }
+    }
+
+    /// Hear about it when a link that is full has room again.
+    fn wait_if_full(&mut self, peer: &str) {
+        let Some(l) = self.people.get_mut(peer).and_then(|p| p.link.as_mut()) else { return };
+        if l.backlog.is_empty() || std::mem::replace(&mut l.draining, true) {
+            return;
+        }
+        let (link, tx, peer, key) = (l.link.clone(), self.tx.clone(), peer.to_string(), l.key);
+        tokio::spawn(async move {
+            link.flushed().await;
+            let _ = tx.send(Internal::Drained { peer, key });
+        });
+    }
+
+    fn on_drained(&mut self, peer: &str, key: u64) {
+        let link = self.people.get_mut(peer).and_then(|p| p.link.as_mut());
+        let Some(l) = link.filter(|l| l.key == key) else { return };
+        l.draining = false;
+        for frame in std::mem::take(&mut l.backlog) {
+            l.send(frame);
+        }
+        self.flush(peer);
     }
 
     fn on_link_event(&mut self, ev: LinkEvent<T::Link>) {
@@ -1087,6 +1135,9 @@ impl<T: Transport> Service<T> {
             *on_the_way.entry(*target).or_default() += 1;
         }
         for o in self.outbox.iter().filter(|o| o.pending.contains(peer)) {
+            if !l.backlog.is_empty() {
+                break;
+            }
             let count = on_the_way.entry(o.wire.target).or_default();
             if *count >= MAX_IN_FLIGHT || l.in_flight.contains_key(&o.wire.id) {
                 continue;
@@ -1097,9 +1148,7 @@ impl<T: Transport> Service<T> {
                 // Once per link even if they should have it: they may have lost it.
                 l.send_group(g, peer);
             }
-            if let Err(e) = l.link.send(&ChatFrame::Message(o.wire.clone())) {
-                tracing::debug!("sending to {}: {e:#}", short_id(peer));
-            }
+            l.send(ChatFrame::Message(o.wire.clone()));
             l.in_flight.insert(o.wire.id, o.wire.target);
             *count += 1;
         }
@@ -1113,6 +1162,7 @@ impl<T: Transport> Service<T> {
                 l.send_group(g, peer);
             }
         }
+        self.wait_if_full(peer);
     }
 
     /// Send the group's messages to `peer` again: they know us as a member now, and may
@@ -1151,7 +1201,7 @@ impl<T: Transport> Service<T> {
         if known {
             // Our answer got lost. (If it isn't on disk yet, that answer is still to come.)
             if !self.unsaved.contains(&key) {
-                self.send_frame(peer, &ChatFrame::Received(vec![m.id]));
+                self.send_frame(peer, ChatFrame::Received(vec![m.id]));
             }
             return;
         }
@@ -1893,7 +1943,10 @@ impl<T: Transport> Service<T> {
             free -= 1;
             let (tx, part, progress) =
                 (self.tx.clone(), self.layout.part(&hash), d.progress.clone());
+            self.parts.retain(|_, p| Arc::strong_count(p) > 1);
+            let writing = self.parts.entry(hash).or_default().clone();
             let task = tokio::spawn(async move {
+                let _writing = writing.lock().await;
                 let result = link.fetch_blob(hash, size, &part, &progress).await;
                 let _ = tx.send(Internal::Fetched { hash, run, result });
             });
@@ -1921,7 +1974,8 @@ impl<T: Transport> Service<T> {
                     .get(&r.peer)
                     .and_then(|p| p.link.as_ref())
                     .is_some_and(|l| !l.link.is_closed());
-                if online && blob.refs.iter().any(|b| b.author == r.peer) {
+                let busy = matches!(e.downcast_ref(), Some(FetchError::Busy));
+                if online && !busy && blob.refs.iter().any(|b| b.author == r.peer) {
                     d.strikes += 1;
                 }
                 d.tried.push(r.peer);
@@ -1938,7 +1992,7 @@ impl<T: Transport> Service<T> {
     fn on_downloaded(&mut self, hash: BlobHash, result: Result<(), String>) {
         let Some(blob) = self.blobs.get_mut(&hash) else {
             // Its last message was deleted meanwhile.
-            self.downloads.remove(&hash);
+            self.drop_download(&hash);
             return;
         };
         blob.wanted = false;
@@ -1946,7 +2000,7 @@ impl<T: Transport> Service<T> {
         match result {
             Ok(()) => {
                 self.files.insert(hash, self.layout.file(&hash, &blob.ext));
-                self.downloads.remove(&hash);
+                self.drop_download(&hash);
             }
             Err(e) => {
                 let d = self.downloads.entry(hash).or_default();
@@ -2224,15 +2278,31 @@ impl<T: Transport> Service<T> {
 }
 
 impl<L: Link> Connected<L> {
+    /// Send a frame, in order, as soon as there is room.
+    fn send(&mut self, frame: ChatFrame) {
+        if self.backlog.is_empty() {
+            match self.link.send(&frame) {
+                Ok(()) => return,
+                Err(e) if e.is::<ChatQueueFull>() => {}
+                Err(e) => {
+                    return tracing::debug!("to {}: {e:#}", short_id(&self.link.remote_id()));
+                }
+            }
+        }
+        if self.backlog.len() >= MAX_BACKLOG {
+            self.link.close("not listening");
+            return;
+        }
+        self.backlog.push_back(frame);
+    }
+
     /// Send a group's state to `peer`, if it's theirs to know, once per link.
     fn send_group(&mut self, g: &Group, peer: &str) {
         let entry = (g.info.id, g.version());
         if !g.concerns(peer) || self.groups_sent.contains(&entry) {
             return;
         }
-        if let Err(e) = self.link.send(&ChatFrame::Group(g.info.clone())) {
-            tracing::debug!("sending a group to {}: {e:#}", short_id(peer));
-        }
+        self.send(ChatFrame::Group(g.info.clone()));
         self.groups_sent.push(entry);
     }
 }

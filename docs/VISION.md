@@ -2,7 +2,7 @@
 
 ## Mission
 
-Build the fastest, lightest, lowest-latency peer-to-peer voice and screen-sharing app — native Rust, performance-first, direct P2P where possible, minimal CPU/GPU overhead, and zero bloated platform overhead.
+Build the fastest, lightest, lowest-latency peer-to-peer voice, screen-sharing and chat app — native Rust, performance-first, direct P2P where possible, minimal CPU/GPU overhead, and zero bloated platform overhead.
 
 ## North Star vs. Today
 
@@ -15,6 +15,7 @@ Always distinguish between **what is shipped today** and **where the product is 
 | **Voice** | 48 kHz mono Opus (20 ms datagrams), independent per-peer jitter buffers + soft limiter + per-peer volume (`0–200%`), PLC/FEC, RNNoise, mute (`Ctrl+M`), deafen (`Ctrl+Shift+D`) | Low mouth-to-ear latency, **push-to-talk**, **global hotkeys**, **echo cancellation** |
 | **Screen share** | GPU zero-copy pipeline on Windows (WGC → D3D11 VP → NVENC/AMF/QSV in AV1/HEVC/H.264 up to 4K / 60 fps; DXVA + wgpu NV12 shader), `openh264` fallback; encode once with selective `WatchShare` fan-out, decode 1 watched screen at a time with 1-click switching between sharers (1.5 Mbps cap per connection) | Smooth high-FPS / high-res screen sharing (1080p/1440p @ 60–120+ fps) across platforms with **minimal CPU/GPU overhead** |
 | **Shared audio** | Per-window process tree or full-screen minus self (WASAPI process loopback, stereo 96 kbps Opus, Windows 11), streamed only to peers watching that share | Cross-platform **per-app audio** capture & independent mixing |
+| **Chat** | Direct and group conversations (up to 32 people) with text, images, videos and replies, end-to-end encrypted over their own P2P connections, with or without a call. No server: messages wait on the author's device until the recipient is online, and history stays on each device. Attachments give way to calls | Same, staying light: it must never cost a call anything |
 | **Desktop UX** | Lightweight `egui` desktop UI with light, dark and follow-the-OS themes, responsive group participant grid & sharer switcher, **Add people** invite sheet & in-call join banners, stats overlay, saved contacts, invite tickets, synthesized ringtone / ringback and sound cues (including peer join/leave), GitHub Releases auto-updater; on Windows: starts at sign-in hidden in the system tray, close-to-tray, single instance per profile | **Push-to-talk**, **global hotkeys**, quick device/audio controls, minimal idle RAM/CPU |
 
 ## Core Pillars (Non-Negotiable)
@@ -36,7 +37,7 @@ Always distinguish between **what is shipped today** and **where the product is 
 
 ## Explicit Non-Goals
 
-- **No mandatory accounts, cloud profiles, or chat-history servers.** Identity is cryptographic (public key); contacts live locally.
+- **No mandatory accounts, cloud profiles, or chat-history servers.** Identity is cryptographic (public key); contacts and chat history live locally, and messages go straight from one device to the other.
 - **No Electron / Chromium / web-view bloat.** Keep the UI native (`egui`/`wgpu` or equivalent lightweight native stack).
 - **No large-room / broadcast streaming architecture (100+ viewers).** We optimize for small, low-latency calls, not large-scale broadcasting.
 - **No silent degradation of hot paths for convenience.** Never replace a zero-copy or lock-free path with a blocking/allocating shortcut.

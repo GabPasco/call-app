@@ -4,9 +4,8 @@
 use std::time::Duration;
 
 use call_proto::chat::{
-    Attachment, AttachmentKind, GroupInfo, GroupMember, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS,
-    MAX_CHAT_TEXT_LEN, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_LEN, MAX_REPLY_EXCERPT_LEN,
-    MAX_THUMB_LEN, ReplyRef, WireMessage,
+    Attachment, AttachmentKind, GroupInfo, GroupMember, MAX_CHAT_TEXT_LEN, MAX_GROUP_NAME_LEN,
+    ReplyRef, WireMessage,
 };
 
 use crate::attach::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
@@ -24,12 +23,6 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 pub const GLARE_WINDOW: Duration = Duration::from_secs(30);
 /// A peer's timestamps from before this are nonsense (2024-01-01).
 const EARLIEST_MS: i64 = 1_704_067_200_000;
-/// Longest attachment name kept.
-const MAX_FILE_NAME_CHARS: usize = 200;
-/// Largest image or video side believed.
-const MAX_SIDE: u32 = 32_768;
-/// Group revisions above this are refused, so there is always room for another one.
-const MAX_REVISION: u64 = u64::MAX / 2;
 
 /// How long to wait before dialing a peer again after `failures` failed tries.
 pub fn dial_backoff(failures: u32) -> Duration {
@@ -125,59 +118,32 @@ fn clean_text(text: &str) -> String {
 
 /// What we keep of a peer's message, or `None` if it breaks the rules.
 pub fn clean_message(m: WireMessage) -> Option<WireMessage> {
-    if m.text.len() > MAX_CHAT_TEXT_LEN || m.attachments.len() > MAX_ATTACHMENTS {
-        return None;
-    }
+    let m = m.checked().ok()?;
     let text = clean_text(&m.text);
-    let attachments = m
-        .attachments
-        .into_iter()
-        .map(clean_attachment)
-        .collect::<Option<Vec<_>>>()?;
-    if text.is_empty() && attachments.is_empty() {
+    if text.is_empty() && m.attachments.is_empty() {
         return None;
     }
-    let reply_to = m.reply_to.filter(|r| is_valid_peer_id(&r.author)).map(|r| ReplyRef {
-        excerpt: truncate(&clean_text(&r.excerpt), MAX_REPLY_EXCERPT_LEN).to_string(),
-        ..r
-    });
+    let attachments =
+        m.attachments.into_iter().map(|a| Attachment { name: clean_name(&a.name), ..a }).collect();
+    let reply_to = m.reply_to.map(|r| ReplyRef { excerpt: clean_text(&r.excerpt), ..r });
     Some(WireMessage { text, attachments, reply_to, ..m })
-}
-
-fn clean_attachment(a: Attachment) -> Option<Attachment> {
-    if a.size == 0 || a.size > MAX_ATTACHMENT_BYTES {
-        return None;
-    }
-    let name: String = clean_text(&a.name).chars().take(MAX_FILE_NAME_CHARS).collect();
-    Some(Attachment {
-        name: name.replace(['\n', '\t'], " "),
-        width: a.width.clamp(1, MAX_SIDE),
-        height: a.height.clamp(1, MAX_SIDE),
-        thumb: if a.thumb.len() > MAX_THUMB_LEN { Vec::new() } else { a.thumb },
-        ..a
-    })
 }
 
 /// A group as a peer describes it, or `None` if it breaks the rules.
 pub fn clean_group(g: GroupInfo, allow_local: bool) -> Option<GroupInfo> {
-    if g.members.len() > MAX_GROUP_MEMBERS
-        || g.revision == 0
-        || g.revision > MAX_REVISION
-        || !is_valid_peer_id(&g.editor)
-    {
+    let g = g.checked().ok()?;
+    if g.members.iter().any(|m| !is_valid_peer_id(&m.id)) {
         return None;
     }
-    let mut members: Vec<GroupMember> = Vec::with_capacity(g.members.len());
-    for m in g.members {
-        if !is_valid_peer_id(&m.id) || members.iter().any(|o| o.id == m.id) {
-            return None;
-        }
-        members.push(GroupMember {
+    let members = g
+        .members
+        .into_iter()
+        .map(|m| GroupMember {
             name: clean_name(&m.name),
             ticket: clean_ticket_for(&m.id, m.ticket, allow_local),
             id: m.id,
-        });
-    }
+        })
+        .collect();
     Some(GroupInfo { name: group_name(&g.name), members, ..g })
 }
 
@@ -212,7 +178,9 @@ pub fn and_list(names: &[String]) -> String {
 pub mod tests {
     use super::*;
     use crate::call::{CallInfo, Phase};
-    use call_proto::chat::ChatTarget;
+    use call_proto::chat::{
+        ChatTarget, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_GROUP_MEMBERS, MAX_THUMB_LEN,
+    };
 
     /// Real endpoint ids, in ascending order.
     pub const IDS: [&str; 4] = [
@@ -325,41 +293,28 @@ pub mod tests {
     }
 
     #[test]
-    fn hostile_messages_are_refused_or_trimmed() {
+    fn hostile_messages_are_refused_or_cleaned() {
         assert!(clean_message(message("  \u{202E}\0 ")).is_none());
         assert!(clean_message(message(&"x".repeat(MAX_CHAT_TEXT_LEN + 1))).is_none());
         let ok = clean_message(message(" hi\r\n\u{202E}there\u{7} ")).unwrap();
         assert_eq!(ok.text, "hi\nthere");
 
-        let image = || attachment(AttachmentKind::Image, 10);
-        let mut m = message("");
-        m.attachments = vec![image(); MAX_ATTACHMENTS + 1];
-        assert!(clean_message(m).is_none());
-        for size in [0, MAX_ATTACHMENT_BYTES + 1, u64::MAX] {
-            let mut m = message("x");
-            m.attachments = vec![Attachment { size, ..image() }];
+        let image = attachment(AttachmentKind::Image, 10);
+        for bad in [
+            vec![image.clone(); MAX_ATTACHMENTS + 1],
+            vec![Attachment { size: 0, ..image.clone() }],
+            vec![Attachment { size: MAX_ATTACHMENT_BYTES + 1, ..image.clone() }],
+            vec![Attachment { width: 0, ..image.clone() }],
+            vec![Attachment { height: u32::MAX, ..image.clone() }],
+            vec![Attachment { thumb: vec![0; MAX_THUMB_LEN + 1], ..image.clone() }],
+        ] {
+            let m = WireMessage { attachments: bad, ..message("x") };
             assert!(clean_message(m).is_none());
         }
-        let mut m = message("");
-        m.attachments = vec![Attachment {
-            name: "a\n".repeat(5000),
-            width: 0,
-            height: u32::MAX,
-            thumb: vec![0; MAX_THUMB_LEN + 1],
-            ..image()
-        }];
-        m.reply_to = Some(ReplyRef {
-            id: [2; 16],
-            author: "not an id".into(),
-            excerpt: String::new(),
-            attachment: None,
-        });
-        let m = clean_message(m).unwrap();
-        assert!(m.reply_to.is_none());
-        let a = &m.attachments[0];
-        assert_eq!((a.width, a.height), (1, MAX_SIDE));
-        assert!(a.thumb.is_empty() && a.name.chars().count() == MAX_FILE_NAME_CHARS);
-        assert!(!a.name.contains('\n'));
+        let named = Attachment { name: "a\n\u{202E}b".repeat(5000), ..image };
+        let m = WireMessage { attachments: vec![named], ..message("") };
+        let name = &clean_message(m).unwrap().attachments[0].name;
+        assert!(name.len() <= 255 && name.starts_with("abab"), "{name}");
     }
 
     #[test]
@@ -376,12 +331,29 @@ pub mod tests {
         assert!(clean_group(group(vec![member(IDS[0]), member(IDS[0])]), false).is_none());
         assert!(clean_group(group(vec![member("../../etc")]), false).is_none());
         assert!(clean_group(group(vec![member(IDS[0]); MAX_GROUP_MEMBERS + 1]), false).is_none());
-        for revision in [0, u64::MAX] {
-            assert!(clean_group(GroupInfo { revision, ..group(vec![]) }, false).is_none());
-        }
+        assert!(clean_group(GroupInfo { revision: u64::MAX, ..group(vec![]) }, false).is_none());
         let g = GroupInfo { name: "\u{202E}".into(), ..group(vec![]) };
         assert_eq!(clean_group(g, false).unwrap().name, "Group");
         assert!(group_name(&"é".repeat(500)).len() <= MAX_GROUP_NAME_LEN);
+    }
+
+    #[tokio::test]
+    async fn a_group_cannot_send_us_to_someone_else() {
+        let node = call_net::Node::bind_local(Some([1; 32])).await.unwrap();
+        let (id, ticket) = (node.id(), node.ticket().await.unwrap());
+        let member = |id: &str| GroupMember {
+            id: id.into(),
+            name: "x".into(),
+            ticket: Some(ticket.clone()),
+        };
+        let members = vec![member(&id), member(IDS[1])];
+        let g = GroupInfo { id: [1; 16], name: "T".into(), members, revision: 1, editor: id.clone() };
+        assert_ne!(id, IDS[1]);
+        let clean = clean_group(g.clone(), true).unwrap();
+        assert!(clean.members[0].ticket.is_some());
+        assert_eq!(clean.members[1].ticket, None);
+        // Nor to an address on this PC.
+        assert_eq!(clean_group(g, false).unwrap().members[0].ticket, None);
     }
 
     #[test]

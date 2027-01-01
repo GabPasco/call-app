@@ -224,6 +224,9 @@ impl Group {
                 let knew = |v: Option<&Version>| v.is_some_and(|v| v >= made);
                 match edit {
                     Edit::Add(_) => lost,
+                    // Leaving outranks renames without knowing of them, so after one even
+                    // people who knew may have had to drop ours.
+                    Edit::Rename { .. } if new.departures() > made.departures() => true,
                     Edit::Rename { .. } | Edit::Leave => !knew(known) || !knew(by_editor),
                 }
             })
@@ -492,6 +495,36 @@ mod tests {
         net.send("b", "a");
         net.settle();
         assert_eq!(net.ids(), ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn a_rename_lost_to_someone_leaving_is_made_again() {
+        let mut net = Net::new(&["a", "b", "c", "d"], &["a", "b", "c"]);
+        net.edit("a", add(&["d"]));
+        let r = rename(net.group("b"), "Friends");
+        net.edit("b", r);
+        net.edit("c", Edit::Leave);
+        net.send("b", "a");
+        net.send("c", "a");
+        // `b` hears of it from `a`, who knew of the rename.
+        net.send("a", "b");
+        net.settle();
+        assert_eq!(net.ids(), ["a", "b", "d"]);
+        assert_eq!(net.agreed().name, "Friends");
+    }
+
+    #[test]
+    fn a_rename_can_be_undone_by_someone_else() {
+        let mut net = Net::new(&["a", "b", "c"], &["a", "b", "c"]);
+        let r = rename(net.group("b"), "Friends");
+        net.edit("b", r);
+        net.settle();
+        let r = rename(net.group("a"), "Team");
+        net.edit("a", r);
+        net.settle();
+        net.edit("c", Edit::Leave);
+        net.settle();
+        assert_eq!(net.agreed().name, "Team");
     }
 
     #[test]
