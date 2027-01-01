@@ -229,7 +229,7 @@ fn run(args: Args) -> Result<()> {
             };
             let result = ui::run(controller.clone(), updater.clone(), ctx_slot, &title, args.background);
             controller.shutdown(std::time::Duration::from_secs(3));
-            controller.shared.chat.shutdown(std::time::Duration::from_secs(3));
+            controller.shared.chat.shutdown(std::time::Duration::from_secs(5));
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
             // Release the instance lock first, or the relaunched copy would find it
             // taken and exit as a second instance.

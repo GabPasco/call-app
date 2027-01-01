@@ -93,6 +93,9 @@ pub struct Saved {
     pub groups: Vec<Group>,
     pub people: Vec<SavedPerson>,
     pub outbox: Vec<SavedOutgoing>,
+    /// Bytes downloaded without being asked to on `auto_day` (days since 1970).
+    pub auto_day: i64,
+    pub auto_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,9 +108,12 @@ pub struct SavedConversation {
     /// Deleted here while we are still in the group: out of sight until something new.
     #[serde(default)]
     pub hidden: bool,
-    /// We wrote in it, so the other side may write back.
+    /// We wrote in it, made the group, or a contact added us: we want to hear from it.
     #[serde(default)]
     pub wrote: bool,
+    /// Messages from people we don't know while that isn't so.
+    #[serde(default)]
+    pub unanswered: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,12 +144,9 @@ pub struct SavedOutgoing {
 pub struct SavedBlob {
     #[serde(with = "hex_bytes")]
     pub hash: BlobHash,
-    pub size: u64,
-    /// Extension of our copy, from our own list.
-    pub ext: String,
-    /// To be downloaded.
+    /// To be downloaded, if it isn't larger than this.
     #[serde(default)]
-    pub wanted: bool,
+    pub wanted: Option<u64>,
     pub refs: Vec<BlobRef>,
 }
 
@@ -154,6 +157,14 @@ pub struct BlobRef {
     #[serde(with = "hex_bytes")]
     pub message: MessageId,
     pub author: String,
+    /// As its author says. Anyone can send a message with someone else's hash, so this
+    /// says nothing about what others have.
+    pub size: u64,
+    /// For our copy, from our own list.
+    pub ext: String,
+    /// Our copy came with this message, rather than from some other conversation.
+    #[serde(default)]
+    pub got: bool,
 }
 
 impl From<ConversationId> for String {
@@ -329,7 +340,7 @@ fn read_back(file: &mut File, before: u64, max: usize) -> io::Result<(Vec<Record
 }
 
 /// Open a log for reading and find its end, cutting off a torn tail.
-fn open_log(path: &Path) -> Result<(File, u64)> {
+fn open_log(path: &Path) -> io::Result<(File, u64)> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let size = file.metadata()?.len();
     let intact = size >= LOG_START && read_at(&mut file, 0, LOG_START)? == LOG_MAGIC;
@@ -337,7 +348,7 @@ fn open_log(path: &Path) -> Result<(File, u64)> {
         if size >= LOG_START {
             // Not something we wrote: keep it out of the way.
             drop(file);
-            fs::rename(path, path.with_extension("log.corrupt"))?;
+            set_aside(path, "log.corrupt")?;
             file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
         }
         file.set_len(0)?;
@@ -435,7 +446,7 @@ fn load_json<T: DeserializeOwned>(path: &Path, damage: &mut Option<String>) -> R
         Ok(v) => Ok(Some(v)),
         Err(e) => {
             tracing::warn!("{} is corrupt ({e}); setting it aside", path.display());
-            patiently(|| fs::rename(path, path.with_extension("json.corrupt")))?;
+            set_aside(path, "json.corrupt")?;
             *damage = Some("Some chat data was damaged and had to be rebuilt.".into());
             Ok(None)
         }
@@ -465,24 +476,21 @@ fn load(layout: &Layout) -> Result<Loaded> {
     for id in ids {
         let path = layout.log(&id);
         let mut c = LoadedConversation { id, records: Vec::new(), from: LOG_START, end: LOG_START };
-        if path.exists() {
-            let waiting = saved.outbox.iter().filter(|o| o.conversation == c.id);
-            let read = open_log(&path).and_then(|(mut file, end)| {
+        if patiently(|| path.try_exists())? {
+            // Damage is dealt with in there. If it can't be read at all, writing to it
+            // could destroy it, so then it's an error.
+            let (records, from, end, waiting) = patiently(|| {
+                let (mut file, end) = open_log(&path)?;
                 let (records, from) = read_back(&mut file, end, WINDOW)?;
-                for o in waiting {
-                    outbox.extend(find(&mut file, end, o)?.map(|m| (o.clone(), m)));
+                let mut waiting = Vec::new();
+                for o in saved.outbox.iter().filter(|o| o.conversation == c.id) {
+                    waiting.extend(find(&mut file, end, o)?.map(|m| (o.clone(), m)));
                 }
-                Ok((records, from, end))
-            });
-            match read {
-                Ok((records, from, end)) => (c.records, c.from, c.end) = (records, from, end),
-                Err(e) => {
-                    // Out of the way, so that new messages don't overwrite it.
-                    tracing::warn!("{}: {e:#}", path.display());
-                    fs::rename(&path, path.with_extension("log.corrupt"))?;
-                    error = Some(format!("Couldn't read some chat history: {e:#}"));
-                }
-            }
+                Ok((records, from, end, waiting))
+            })
+            .with_context(|| format!("reading {}", path.display()))?;
+            (c.records, c.from, c.end) = (records, from, end);
+            outbox.extend(waiting);
         }
         conversations.push(c);
     }
@@ -502,7 +510,7 @@ fn load(layout: &Layout) -> Result<Loaded> {
 }
 
 /// An undelivered message: at its place, or wherever it is if the log was repaired.
-fn find(file: &mut File, end: u64, o: &SavedOutgoing) -> Result<Option<StoredMessage>> {
+fn find(file: &mut File, end: u64, o: &SavedOutgoing) -> io::Result<Option<StoredMessage>> {
     if o.pos >= LOG_START && o.pos + FRAME_EXTRA <= end {
         let head = read_at(file, o.pos, 4)?;
         let len = u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
@@ -524,7 +532,7 @@ fn rebuild_blobs(
 ) -> Result<HashMap<BlobHash, SavedBlob>> {
     let mut out = HashMap::new();
     for c in convs.iter().filter(|c| c.end > LOG_START) {
-        let (mut file, end) = open_log(&layout.log(&c.id))?;
+        let (mut file, end) = patiently(|| open_log(&layout.log(&c.id)))?;
         for (_, payload) in scan(&mut file, end)? {
             let Some(msg) = decode(&payload) else { continue };
             let StoredBody::User { attachments, .. } = &msg.body else { continue };
@@ -545,18 +553,18 @@ pub fn add_blob_ref<'a>(
 ) -> &'a mut SavedBlob {
     let blob = blobs.entry(a.hash).or_insert_with(|| SavedBlob {
         hash: a.hash,
-        size: a.size,
-        ext: super::logic::file_extension(&a.name, a.kind).to_string(),
-        wanted: false,
+        wanted: None,
         refs: Vec::new(),
     });
-    let r = BlobRef {
-        conversation: conversation.clone(),
-        message: msg.id,
-        author: msg.author.clone(),
-    };
-    if !blob.refs.contains(&r) {
-        blob.refs.push(r);
+    if !blob.refs.iter().any(|r| r.message == msg.id && r.conversation == *conversation) {
+        blob.refs.push(BlobRef {
+            conversation: conversation.clone(),
+            message: msg.id,
+            author: msg.author.clone(),
+            size: a.size,
+            ext: super::logic::file_extension(&a.name, a.kind).to_string(),
+            got: false,
+        });
     }
     blob
 }
@@ -577,7 +585,9 @@ fn load_files(
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         match blob {
             Some((_, ext)) if ext == "part" => continue,
-            Some((b, ext)) if size == b.size && is_media_extension(&ext) => {
+            Some((b, ext))
+                if b.refs.iter().any(|r| r.size == size) && is_media_extension(&ext) =>
+            {
                 files.insert(b.hash, path);
                 continue;
             }
@@ -614,6 +624,8 @@ pub enum Op {
     /// Move finished files into place, then report [`Done::Adopted`].
     Adopt { files: Vec<(PathBuf, PathBuf)>, job: u64 },
     ReadOlder { conversation: ConversationId, before: u64 },
+    /// Look a message up, for [`Done::Found`].
+    Find { conversation: ConversationId, id: MessageId, job: u64 },
     /// Report [`Done::GroupStored`] once everything before this is saved.
     GroupStored { peer: String, id: GroupId, revision: u64 },
 }
@@ -626,6 +638,7 @@ pub enum Done {
     Stored(Vec<(String, MessageId)>),
     Older { conversation: ConversationId, before: u64, records: Vec<Record>, from: u64 },
     Adopted { job: u64, result: Result<(), String> },
+    Found { job: u64, msg: Option<Box<StoredMessage>> },
     /// The group revision `peer` sent is safely on disk.
     GroupStored { peer: String, id: GroupId, revision: u64 },
     /// Writing fails; it will be tried again.
@@ -646,7 +659,7 @@ impl Store {
             match load(&layout) {
                 Ok(loaded) => {
                     report(Done::Loaded(Box::new(loaded)));
-                    Worker { layout, report, failing: false }.run(rx);
+                    Worker { layout, report, failing: false, sync: File::sync_data }.run(rx);
                 }
                 Err(e) => {
                     // Writing now could destroy what couldn't be read.
@@ -680,6 +693,8 @@ struct Worker<F> {
     layout: Layout,
     report: F,
     failing: bool,
+    /// [`File::sync_data`], other than in tests.
+    sync: fn(&File) -> io::Result<()>,
 }
 
 impl<F: Fn(Done)> Worker<F> {
@@ -704,7 +719,8 @@ impl<F: Fn(Done)> Worker<F> {
     /// Do everything in the queue, up to the first write that fails.
     fn work(&mut self, queue: &mut VecDeque<Op>) {
         coalesce(queue);
-        let mut acks = Vec::new();
+        // What was written to each log and isn't known to be safe yet, oldest first.
+        let mut written: HashMap<ConversationId, Vec<Op>> = HashMap::new();
         let mut logs: HashMap<ConversationId, File> = HashMap::new();
         let mut result = Ok(());
         while let Some(op) = queue.front() {
@@ -712,15 +728,35 @@ impl<F: Fn(Done)> Worker<F> {
             if result.is_err() {
                 break;
             }
-            if let Some(Op::Append { ack: Some(ack), .. }) = queue.pop_front() {
-                acks.push(ack);
+            match queue.pop_front() {
+                Some(op @ (Op::Append { .. } | Op::Erase { .. })) => {
+                    let (Op::Append { conversation: id, .. } | Op::Erase { conversation: id, .. }) =
+                        &op
+                    else {
+                        unreachable!()
+                    };
+                    written.entry(id.clone()).or_default().push(op);
+                }
+                Some(Op::DeleteLog(id)) => drop(written.remove(&id)),
+                _ => {}
             }
         }
-        for file in logs.values() {
-            if let Err(e) = file.sync_data() {
-                result = Err(e.into());
-                // Not known to be safe: let them be sent again some day.
-                acks.clear();
+        let mut acks = Vec::new();
+        for (id, ops) in written {
+            // No longer open only if deleting the log just failed.
+            let file = logs.get(&id).ok_or_else(|| io::Error::other("the log is closed"));
+            match file.and_then(|f| (self.sync)(f)) {
+                Ok(()) => acks.extend(ops.into_iter().filter_map(|op| match op {
+                    Op::Append { ack, .. } => ack,
+                    _ => None,
+                })),
+                Err(e) => {
+                    // Who knows what is on disk: write all of it again.
+                    result = Err(e.into());
+                    for op in ops.into_iter().rev() {
+                        queue.push_front(op);
+                    }
+                }
             }
         }
         if !acks.is_empty() {
@@ -794,6 +830,8 @@ impl<F: Fn(Done)> Worker<F> {
                     if to.exists() {
                         return remove_file(from);
                     }
+                    // Or a power loss could leave an empty file under its final name.
+                    patiently(|| OpenOptions::new().write(true).open(from)?.sync_all())?;
                     patiently(|| fs::rename(from, to))
                 });
                 let result = result.map_err(|e| e.to_string());
@@ -805,6 +843,17 @@ impl<F: Fn(Done)> Worker<F> {
                     id: *id,
                     revision: *revision,
                 });
+            }
+            Op::Find { conversation, id, job } => {
+                let found = self.log(logs, conversation).and_then(|file| {
+                    let end = file.metadata()?.len();
+                    Ok(scan(file, end)?.iter().filter_map(|(_, p)| decode(p)).find(|m| m.id == *id))
+                });
+                let msg = found.unwrap_or_else(|e| {
+                    tracing::warn!("looking up a message: {e:#}");
+                    None
+                });
+                (self.report)(Done::Found { job: *job, msg: msg.map(Box::new) });
             }
             Op::ReadOlder { conversation, before } => {
                 let read = self
@@ -826,9 +875,10 @@ impl<F: Fn(Done)> Worker<F> {
     }
 }
 
-/// Write the newest of several queued states once, in place of the first. What it says
-/// about messages not yet written is ignored on load, so doing it early is safe; doing
-/// it late could forget that a written message still has to be delivered.
+/// Write the newest of several queued states once, in place of the first. Doing it late
+/// could forget that a written message still has to be delivered. Doing it early is safe:
+/// an undelivered message that isn't in its log is dropped on load, and received ones are
+/// only noted as seen once they are on disk ([`Done::Stored`]).
 fn coalesce(queue: &mut VecDeque<Op>) {
     let (mut state, mut blobs) = (None, None);
     for op in queue.iter_mut().rev() {
@@ -869,17 +919,26 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Retry for a moment: antivirus scanners briefly lock files that were just written.
+/// Retry for a moment (about a second): antivirus scanners briefly lock files.
 fn patiently<T>(f: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let mut result = f();
-    for _ in 0..5 {
+    for wait_ms in [40, 40, 80, 160, 320, 480] {
         if result.is_ok() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(wait_ms));
         result = f();
     }
     result
+}
+
+/// Rename a damaged file to `<name>.<ext>`, or `.<ext>-2` and so on: never over another.
+fn set_aside(path: &Path, ext: &str) -> io::Result<()> {
+    let free = (1..)
+        .map(|n| path.with_extension(if n == 1 { ext.to_string() } else { format!("{ext}-{n}") }))
+        .find(|p| !p.exists())
+        .expect("some number is free");
+    patiently(|| fs::rename(path, &free))
 }
 
 /// Replace a JSON file so that a crash leaves either the old or the new one.
@@ -918,7 +977,7 @@ pub mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = patiently(|| fs::remove_dir_all(&self.0));
         }
     }
 
@@ -1086,10 +1145,15 @@ pub mod tests {
         run(&layout, vec![]);
         let blob = |hash, size| SavedBlob {
             hash,
-            size,
-            ext: "png".into(),
-            wanted: false,
-            refs: vec![],
+            wanted: None,
+            refs: vec![BlobRef {
+                conversation: direct(),
+                message: [0; 16],
+                author: IDS[1].into(),
+                size,
+                ext: "png".into(),
+                got: false,
+            }],
         };
         run(&layout, vec![Op::SaveBlobs(vec![blob([1; 32], 3), blob([2; 32], 3)])]);
         let put = |name: PathBuf| fs::write(name, b"abc").unwrap();
@@ -1116,8 +1180,12 @@ pub mod tests {
         // A directory where the log should be: it can't be opened.
         fs::create_dir(layout.log(&direct())).unwrap();
         let (tx, rx) = channel();
-        let mut worker =
-            Worker { layout: layout.clone(), report: |d| tx.send(d).unwrap(), failing: false };
+        let mut worker = Worker {
+            layout: layout.clone(),
+            report: |d| tx.send(d).unwrap(),
+            failing: false,
+            sync: File::sync_data,
+        };
         let mut pos = LOG_START;
         let mut queue: VecDeque<Op> = appends(&mut pos, 0..3).into();
         if let Some(Op::Append { ack, .. }) = queue.front_mut() {
@@ -1134,6 +1202,83 @@ pub mod tests {
         assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [Done::Stored(_)]));
         let (loaded, _) = run(&layout, vec![]);
         assert_eq!(numbers(&loaded.conversations[0].records), [0, 1, 2]);
+    }
+
+    #[test]
+    fn what_may_not_be_safe_is_written_again_before_it_is_acknowledged() {
+        let dir = TempDir::new();
+        let layout = Layout::new(dir.0.clone());
+        fs::create_dir_all(layout.history()).unwrap();
+        let (tx, rx) = channel();
+        let mut worker = Worker {
+            layout: layout.clone(),
+            report: |d| tx.send(d).unwrap(),
+            failing: false,
+            sync: |_| Err(io::Error::other("no")),
+        };
+        let mut pos = LOG_START;
+        let mut queue: VecDeque<Op> = appends(&mut pos, 0..3).into();
+        let Some(Op::Append { ack, pos, bytes, .. }) = queue.front_mut() else { unreachable!() };
+        *ack = Some(("peer".into(), [0; 16]));
+        let erase = Op::Erase { conversation: direct(), pos: *pos, len: bytes.len() as u64 };
+        queue.push_back(erase);
+        worker.work(&mut queue);
+        assert_eq!(queue.len(), 4);
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [Done::Failing(_)]));
+        // Say that none of it made it to the disk.
+        fs::write(layout.log(&direct()), b"").unwrap();
+        worker.sync = File::sync_data;
+        worker.work(&mut queue);
+        assert!(queue.is_empty());
+        assert!(matches!(&rx.try_iter().collect::<Vec<_>>()[..], [Done::Stored(a)] if a.len() == 1));
+        let (loaded, _) = run(&layout, vec![]);
+        assert_eq!(numbers(&loaded.conversations[0].records), [1, 2]);
+    }
+
+    /// Another program has the file open for itself.
+    #[cfg(windows)]
+    fn locked(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_history_is_not_thrown_out() {
+        let dir = TempDir::new();
+        let layout = Layout::new(dir.0.clone());
+        run(&layout, appends(&mut { LOG_START }, 0..3));
+        let lock = locked(&layout.log(&direct()));
+        let waiting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(lock);
+        });
+        let (loaded, _) = run(&layout, vec![]);
+        waiting.join().unwrap();
+        assert!(loaded.error.is_none());
+        assert_eq!(numbers(&loaded.conversations[0].records), [0, 1, 2]);
+
+        // Locked for longer: an error, and nothing is written.
+        let lock = locked(&layout.log(&direct()));
+        let (loaded, _) = run(&layout, appends(&mut { LOG_START }, 7..8));
+        assert!(loaded.error.is_some());
+        drop(lock);
+        let (loaded, _) = run(&layout, vec![]);
+        assert_eq!(numbers(&loaded.conversations[0].records), [0, 1, 2]);
+    }
+
+    #[test]
+    fn damaged_files_are_kept_apart() {
+        let dir = TempDir::new();
+        let path = dir.0.join("a.log");
+        for n in 0..3 {
+            fs::write(&path, n.to_string()).unwrap();
+            set_aside(&path, "log.corrupt").unwrap();
+        }
+        let read = |name: &str| fs::read_to_string(dir.0.join(name)).unwrap();
+        assert_eq!(read("a.log.corrupt"), "0");
+        assert_eq!(read("a.log.corrupt-2"), "1");
+        assert_eq!(read("a.log.corrupt-3"), "2");
     }
 
     #[test]

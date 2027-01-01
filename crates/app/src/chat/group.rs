@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use call_proto::chat::{GroupInfo, GroupMember, MAX_GROUP_MEMBERS};
+use call_proto::chat::{GroupInfo, GroupMember, MAX_GROUP_MEMBERS, MAX_GROUP_REVISION};
 use serde::{Deserialize, Serialize};
 
 use super::logic::and_list;
@@ -22,6 +22,12 @@ use super::logic::and_list;
 const MAX_EDITS: usize = 16;
 /// Revisions reserved between one person leaving and the next.
 const LEAVE_STEP: u64 = 1 << 16;
+/// Revisions run out at [`MAX_GROUP_REVISION`], and then nobody could change the group any
+/// more. So no message may move one by more than this (65,536 people leaving), which takes
+/// over a billion messages to get there.
+const MAX_JUMP: u64 = 1 << 32;
+/// Nor may a group new to us start out further than this.
+const MAX_FIRST: u64 = MAX_GROUP_REVISION / 2;
 
 /// Orders a group's states: by revision, then by who made it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -173,9 +179,14 @@ impl Group {
         self.info.members.iter().map(|m| m.id.as_str()).filter(move |id| *id != me)
     }
 
-    /// Change the group ourselves. `false` if that changes nothing.
+    /// No revision is left for another change.
+    pub fn is_exhausted(&self) -> bool {
+        self.info.revision > MAX_GROUP_REVISION - LEAVE_STEP
+    }
+
+    /// Change the group ourselves. `false` if that changes nothing, or can't.
     pub fn edit(&mut self, edit: Edit, me: &str) -> bool {
-        if !edit.apply(&mut self.info, me) {
+        if self.is_exhausted() || !edit.apply(&mut self.info, me) {
             return false;
         }
         self.info.revision = edit.next(self.info.revision);
@@ -233,7 +244,7 @@ impl Group {
             .map(|(_, e)| e.clone())
             .collect();
         for e in &missing {
-            if e.apply(&mut self.info, me) {
+            if !self.is_exhausted() && e.apply(&mut self.info, me) {
                 self.info.revision = e.next(self.info.revision);
                 self.info.editor = me.to_string();
             }
@@ -278,7 +289,7 @@ pub fn receive(
         // New to us, or a group we left that lives on with people we don't know.
         Some(Group { left: false, .. }) => return Receipt::Refused,
         slot => {
-            if !may_add || !has(&info, from) || !has(&info, me) {
+            if !may_add || !has(&info, from) || !has(&info, me) || version.revision > MAX_FIRST {
                 return Receipt::Refused;
             }
             if let Some(g) = slot.as_ref().filter(|g| g.version() >= version) {
@@ -295,6 +306,9 @@ pub fn receive(
 
     let known = group.synced.get(from).cloned();
     let ours = group.version();
+    if version.revision.saturating_sub(ours.revision) > MAX_JUMP {
+        return Receipt::Refused;
+    }
     let added_again = version > ours && group.left && group.added_again(&info);
     group.mark_synced(from, version.clone());
     if version == ours {
@@ -609,6 +623,31 @@ mod tests {
         let mut slot = Some(net.group("b").clone());
         assert_eq!(receive(&mut slot, forged, "x", "b", false), Receipt::Refused);
         assert!(slot.unwrap().left);
+    }
+
+    #[test]
+    fn nobody_can_use_up_the_revisions() {
+        let mut net = Net::new(&["a", "b"], &["a", "b"]);
+        let jump = |by: u64| {
+            let mut info = net.agreed();
+            info.revision += by;
+            (info.editor, info.name) = ("b".into(), "Frozen".into());
+            info
+        };
+        let (far, near) = (jump(MAX_GROUP_REVISION - 1), jump(MAX_JUMP));
+        let mut slot = net.0["a"].clone();
+        assert_eq!(receive(&mut slot, far.clone(), "b", "a", true), Receipt::Refused);
+        assert_eq!(slot, net.0["a"]);
+        assert!(matches!(receive(&mut slot, near, "b", "a", true), Receipt::Updated { .. }));
+        assert!(slot.unwrap().edit(Edit::Leave, "a"));
+        // Nor for someone who doesn't know the group yet.
+        assert_eq!(receive(&mut None, far, "b", "a", true), Receipt::Refused);
+        // Should they run out after all, nothing changes that nobody could be told about.
+        let g = net.group("a");
+        g.info.revision = MAX_GROUP_REVISION - 1;
+        let before = g.clone();
+        assert!(g.is_exhausted() && !g.edit(Edit::Leave, "a"));
+        assert_eq!(*g, before);
     }
 
     #[test]

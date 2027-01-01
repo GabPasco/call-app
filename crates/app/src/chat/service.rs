@@ -27,11 +27,13 @@ use tokio::task::AbortHandle;
 
 use super::group::{self, Edit, Group, Receipt, Version, has};
 use super::logic::{
-    AUTO_DOWNLOAD_BYTES, DIAL_TIMEOUT, clean_group, clean_message, dial_backoff, dial_target,
-    group_name, may_contact, place_message, prefer_new_link, split_text, truncate,
+    AUTO_BYTES_PER_DAY, AUTO_DOWNLOAD_BYTES, DIAL_TIMEOUT, MAX_UNANSWERED, MAX_UNANSWERED_BYTES,
+    MAX_UNANSWERED_CHATS, MAX_UNANSWERED_GROUPS, MAX_UNANSWERED_IN_GROUP, clean_file_name,
+    clean_group, clean_message, dial_backoff, dial_target, file_extension, group_name, may_contact,
+    place_message, prefer_new_link, split_text, truncate,
 };
 use super::store::{
-    Done, LOG_START, Layout, Loaded, Op, Record, Saved, SavedBlob, SavedConversation,
+    BlobRef, Done, LOG_START, Layout, Loaded, Op, Record, Saved, SavedBlob, SavedConversation,
     SavedOutgoing, SavedPerson, Store, StoredBody, StoredMessage, WINDOW, add_blob_ref, encode,
 };
 use super::transport::{Event, Link, Request, Transport};
@@ -50,7 +52,7 @@ const MAX_DOWNLOADS: usize = 3;
 const MAX_SERVED: usize = 8;
 /// Links to people who are neither contacts nor in a group with us.
 const MAX_STRANGER_LINKS: usize = 32;
-/// Most groups others can add us to.
+/// Most groups others can add us to, not counting those we left.
 const MAX_GROUPS: usize = 500;
 /// Messages of a conversation on their way to one person without being acknowledged. Must
 /// stay below [`MAX_SEEN`], so a resent message is always among the remembered ones.
@@ -59,8 +61,13 @@ const MAX_IN_FLIGHT: usize = 64;
 const MAX_SEEN: usize = 256;
 /// Other group members (besides the author) dialed for a file.
 const MAX_EXTRA_SOURCES: usize = 3;
-/// A file is given up after its author failed to send it this often.
+/// A file is given up after each of its authors failed to send it this often, or after we
+/// failed to write it this often.
 const MAX_STRIKES: u32 = 3;
+/// Least time between two rounds of updating names everywhere.
+const NAMES_INTERVAL: Duration = Duration::from_secs(1);
+/// How long closing waits for files being attached and messages being saved.
+const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
 /// A link nobody needs is closed after this long without use.
 const IDLE_LINK: Duration = Duration::from_secs(10 * 60);
 /// People of recent conversations to say hello to when coming online, so that what they
@@ -170,6 +177,14 @@ pub async fn run<T: Transport>(
         s.on_command(cmd);
     }
     s.on_node(None);
+    s.closing = true;
+    let deadline = tokio::time::Instant::now() + CLOSE_PATIENCE;
+    while !(s.sends.is_empty() && s.unsaved.is_empty())
+        && let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await
+    {
+        s.on_internal(ev);
+    }
+    s.send_without_files();
     s.push_state();
     let _ = tokio::task::spawn_blocking(move || s.store.close()).await;
 }
@@ -195,6 +210,7 @@ struct LinkEvent<L: Link> {
 
 /// A file copied into chat storage, not in its final place yet.
 struct Prepared {
+    from: PathBuf,
     meta: Attachment,
     tmp: PathBuf,
 }
@@ -202,7 +218,10 @@ struct Prepared {
 /// What a [`Done::Adopted`] is about.
 enum Job {
     Send { id: u64, files: Vec<Attachment> },
-    Download(BlobHash),
+    /// And where it goes.
+    Download(BlobHash, PathBuf),
+    /// For the reply in this [`SendJob`].
+    Reply(u64),
 }
 
 /// Someone we talk to, or know of from a group.
@@ -247,6 +266,8 @@ struct Connected<L> {
     draining: bool,
     /// How far our clock is ahead of theirs.
     clock_offset_ms: i64,
+    /// We refused something of theirs. They keep it until the next link.
+    refused: bool,
     /// Files being sent to them.
     serving: Arc<AtomicUsize>,
 }
@@ -261,7 +282,10 @@ struct Conv {
     unread: usize,
     last_activity_ms: i64,
     hidden: bool,
+    /// We wrote in it, made the group, or a contact added us: we want to hear from it.
     wrote: bool,
+    /// Messages from people we don't know while that isn't so.
+    unanswered: usize,
     /// By time, then by when they were stored.
     entries: Vec<Entry>,
     /// The log from here on is in `entries`.
@@ -288,7 +312,15 @@ struct SendJob {
     to: ConversationId,
     text: String,
     reply_to: Option<ReplyRef>,
+    /// The message it replies to is being looked up.
+    finding: bool,
+    /// What it was asked to send, by name.
+    names: Vec<String>,
     files: Option<Vec<Attachment>>,
+    /// Pasted images, to be deleted once the message is saved.
+    pasted: Vec<PathBuf>,
+    /// Files that couldn't be attached, and nobody is there to read an error.
+    lost: Vec<String>,
 }
 
 #[derive(Default)]
@@ -300,18 +332,27 @@ struct Download {
     /// Complete; moving into place.
     adopting: bool,
     /// Asked since the last pause, without luck.
-    tried: Vec<String>,
+    tried: Vec<Source>,
     rounds: u32,
-    /// Failures of an author who was online.
-    strikes: u32,
+    /// Failures of authors who were online.
+    strikes: HashMap<String, u32>,
+    /// Failures of our own.
+    troubles: u32,
     retry_at: Option<Instant>,
     failed: Option<String>,
 }
 
 struct Running {
     run: u64,
-    peer: String,
+    source: Source,
     task: AbortHandle,
+}
+
+/// Someone who may have a file, and its size according to one of its authors.
+#[derive(Clone, PartialEq)]
+struct Source {
+    peer: String,
+    size: u64,
 }
 
 /// What we read from the app's config.
@@ -352,7 +393,12 @@ struct Service<T: Transport> {
     /// Held while writing a partial file: a cancelled transfer takes a moment to be gone.
     parts: HashMap<BlobHash, Arc<tokio::sync::Mutex<()>>>,
 
+    /// What the user is looking at right now.
     viewing: Option<ConversationId>,
+    /// What they looked at last: still on screen, maybe in a window without focus.
+    opened: Option<ConversationId>,
+    /// Automatic downloads: the day (since 1970) and its bytes.
+    auto_used: (i64, u64),
     /// People to dial once.
     greet: Vec<String>,
     error: Option<String>,
@@ -366,6 +412,11 @@ struct Service<T: Transport> {
     list_dirty: bool,
     cue_wanted: bool,
     last_cue: Option<Instant>,
+    /// Someone goes by another name now.
+    names_stale: bool,
+    names_at: Option<Instant>,
+    /// The app is closing.
+    closing: bool,
 }
 
 /// The people of `id` other than us.
@@ -421,6 +472,8 @@ impl<T: Transport> Service<T> {
             downloads: HashMap::new(),
             parts: HashMap::new(),
             viewing: None,
+            opened: None,
+            auto_used: (loaded.saved.auto_day, loaded.saved.auto_bytes),
             greet: Vec::new(),
             error: loaded.error,
             next_key: 1,
@@ -431,6 +484,9 @@ impl<T: Transport> Service<T> {
             list_dirty: true,
             cue_wanted: false,
             last_cue: None,
+            names_stale: false,
+            names_at: None,
+            closing: false,
         };
         s.settings = s.read_settings();
         for p in loaded.saved.people {
@@ -469,6 +525,7 @@ impl<T: Transport> Service<T> {
                 conv.unread = i.unread;
                 conv.hidden = i.hidden;
                 conv.wrote = i.wrote;
+                conv.unanswered = i.unanswered;
                 conv.last_activity_ms = i.last_activity_ms;
             }
             conv.last_activity_ms = conv.last_activity_ms.max(latest.unwrap_or(0));
@@ -541,7 +598,7 @@ impl<T: Transport> Service<T> {
             ChatCommand::Download(hash) => self.download(hash),
             ChatCommand::CancelDownload(hash) => {
                 if let Some(b) = self.blobs.get_mut(&hash) {
-                    b.wanted = false;
+                    b.wanted = None;
                     self.blobs_dirty = true;
                 }
                 self.drop_download(&hash);
@@ -578,6 +635,8 @@ impl<T: Transport> Service<T> {
                 for (peer, ids) in by_peer {
                     self.send_frame(&peer, ChatFrame::Received(ids));
                 }
+                // Only now may the saved state say that we have seen them.
+                self.mark_dirty();
             }
             Done::GroupStored { peer, id, revision } => {
                 self.send_frame(&peer, ChatFrame::GroupReceived { id, revision });
@@ -597,15 +656,33 @@ impl<T: Transport> Service<T> {
                     let files = match result {
                         Ok(()) => files,
                         Err(e) => {
-                            self.fail(format!("Couldn't attach your files: {e}"));
+                            if let Some(j) = self.sends.iter_mut().find(|j| j.id == id) {
+                                j.pasted.clear();
+                            }
+                            self.not_attached(id, format!("your files: {e}"));
                             Vec::new()
                         }
                     };
                     self.send_ready(id, files);
                 }
-                (Some(Job::Download(hash)), result) => self.on_downloaded(hash, result),
-                (None, _) => {}
+                (Some(Job::Download(hash, path)), result) => {
+                    self.on_downloaded(hash, path, result);
+                }
+                _ => {}
             },
+            Done::Found { job, msg } => {
+                let Some(Job::Reply(id)) = self.jobs.remove(&job) else { return };
+                let Some(job) = self.sends.iter_mut().find(|j| j.id == id) else { return };
+                job.finding = false;
+                job.reply_to = msg.and_then(|m| {
+                    let StoredBody::User { text, attachments, .. } = &m.body else { return None };
+                    Some(reply_ref(m.id, &m.author, text, attachments.first()))
+                });
+                if job.reply_to.is_none() {
+                    self.fail("The message you replied to is gone. Yours was sent without it.");
+                }
+                self.send_finished();
+            }
             Done::Failing(e) => self.fail(format!("Couldn't save your chats, trying again: {e}")),
         }
     }
@@ -634,6 +711,7 @@ impl<T: Transport> Service<T> {
         let renamed = new.display_name != self.settings.display_name;
         self.settings = new;
         self.refresh_names();
+        self.retry_refused();
         if renamed {
             let hello = self.hello();
             let online: Vec<String> = self
@@ -730,6 +808,9 @@ impl<T: Transport> Service<T> {
             self.dial(&needed);
             self.close_idle_links(&needed);
         }
+        if self.names_stale && self.names_due().is_none_or(|t| t <= self.now) {
+            self.refresh_names();
+        }
         self.show_progress();
         if self.save_at.is_some_and(|t| t <= self.now) {
             self.push_state();
@@ -738,9 +819,15 @@ impl<T: Transport> Service<T> {
         }
     }
 
+    /// When names may be updated again.
+    fn names_due(&self) -> Option<Instant> {
+        self.names_at.map(|t| t + NAMES_INTERVAL)
+    }
+
     /// When something is due next, if nothing else happens.
     fn next_wake(&self) -> Option<Instant> {
         let mut due: Vec<Instant> = self.save_at.into_iter().collect();
+        due.extend(self.names_due().filter(|_| self.names_stale));
         if self.node.is_some() {
             let needed = self.needed_people();
             if self.dials() < MAX_DIALS {
@@ -793,11 +880,17 @@ impl<T: Transport> Service<T> {
             }
         }
         if !self.paused() {
-            for b in self.blobs.values().filter(|b| b.wanted) {
-                let sources = self.sources(b);
-                let authors = b.refs.iter().filter(|r| sources.contains(&r.author));
-                let authors = authors.map(|r| &r.author).collect::<BTreeSet<_>>();
-                sources.iter().take(authors.len() + MAX_EXTRA_SOURCES).for_each(|p| add(p));
+            for b in self.blobs.values().filter(|b| b.wanted.is_some()) {
+                let mut extra = BTreeSet::new();
+                for Source { peer, .. } in self.sources(b) {
+                    if b.refs.iter().any(|r| r.author == peer)
+                        || extra.len() < MAX_EXTRA_SOURCES
+                        || extra.contains(&peer)
+                    {
+                        add(&peer);
+                        extra.insert(peer);
+                    }
+                }
             }
         }
         self.greet.iter().for_each(|p| add(p));
@@ -816,6 +909,7 @@ impl<T: Transport> Service<T> {
 
     /// Save everything now (on the store thread).
     fn push_state(&mut self) {
+        self.forget_groups();
         self.push_blobs();
         self.save_at = None;
         let known = |id: &String| {
@@ -834,6 +928,7 @@ impl<T: Transport> Service<T> {
                     last_activity_ms: c.last_activity_ms,
                     hidden: c.hidden,
                     wrote: c.wrote,
+                    unanswered: c.unanswered,
                 })
                 .collect(),
             groups: self.groups.values().cloned().collect(),
@@ -847,7 +942,13 @@ impl<T: Transport> Service<T> {
                     id: id.clone(),
                     name: p.name.clone(),
                     ticket: p.ticket.clone(),
-                    seen: p.seen.iter().copied().collect(),
+                    // What isn't on disk yet must be taken when it is sent again.
+                    seen: p
+                        .seen
+                        .iter()
+                        .filter(|m| !self.unsaved.contains(&(id.clone(), **m)))
+                        .copied()
+                        .collect(),
                 })
                 .collect(),
             outbox: self
@@ -861,6 +962,8 @@ impl<T: Transport> Service<T> {
                     total: o.total,
                 })
                 .collect(),
+            auto_day: self.auto_used.0,
+            auto_bytes: self.auto_used.1,
         };
         self.store.push(Op::SaveState(Box::new(saved)));
     }
@@ -947,6 +1050,75 @@ impl<T: Transport> Service<T> {
         )
     }
 
+    /// Whether `peer` may leave something more with us in `id`. People we don't know can
+    /// only leave so much until we answer.
+    fn has_room(&self, peer: &str, id: &ConversationId) -> bool {
+        if self.settings.contacts.contains_key(peer) {
+            return true;
+        }
+        let (most, most_chats) = match id {
+            ConversationId::Direct(_) => (MAX_UNANSWERED, MAX_UNANSWERED_CHATS),
+            ConversationId::Group(_) => (MAX_UNANSWERED_IN_GROUP, MAX_UNANSWERED_GROUPS),
+        };
+        if let Some(c) = self.convs.get(id) {
+            return c.wrote || (c.unanswered < most && c.end < MAX_UNANSWERED_BYTES);
+        }
+        let unanswered = self.convs.iter().filter(|(other, c)| {
+            !c.wrote
+                && match (id, other) {
+                    (ConversationId::Direct(_), ConversationId::Direct(p)) => {
+                        !self.settings.contacts.contains_key(p)
+                    }
+                    (ConversationId::Group(_), ConversationId::Group(_)) => true,
+                    _ => false,
+                }
+        });
+        unanswered.count() < most_chats
+    }
+
+    /// Count something `peer` left with us.
+    fn count_unanswered(&mut self, peer: &str, id: &ConversationId) {
+        let known = self.settings.contacts.contains_key(peer);
+        let conv = self.conversation(id);
+        if !known && !conv.wrote {
+            conv.unanswered += 1;
+        }
+    }
+
+    /// We didn't take something from `peer`.
+    fn refused(&mut self, peer: &str, what: &str) {
+        tracing::debug!("not taking {what} from {}", short_id(peer));
+        if let Some(l) = self.people.get_mut(peer).and_then(|p| p.link.as_mut()) {
+            l.refused = true;
+        }
+    }
+
+    /// We may take now what we refused before. People send everything we don't have yet
+    /// with each new link, so get new ones.
+    fn retry_refused(&mut self) {
+        let refused: Vec<String> = self
+            .people
+            .iter()
+            .filter(|(_, p)| p.link.as_ref().is_some_and(|l| l.refused))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for peer in refused {
+            if let Some(l) = self.people.get(&peer).and_then(|p| p.link.as_ref()) {
+                l.link.close("starting over");
+            }
+            self.link_down(&peer);
+            self.hurry(&peer);
+            self.greet.push(peer);
+        }
+    }
+
+    /// We answered in `id`, or showed otherwise that we want to hear from it.
+    fn welcome(&mut self, id: &ConversationId) {
+        if !std::mem::replace(&mut self.conversation(id).wrote, true) {
+            self.retry_refused();
+        }
+    }
+
     fn hello(&self) -> ChatFrame {
         ChatFrame::Hello {
             version: CHAT_VERSION,
@@ -1016,12 +1188,13 @@ impl<T: Transport> Service<T> {
             backlog: VecDeque::new(),
             draining: false,
             clock_offset_ms: 0,
+            refused: false,
             serving: Arc::default(),
         });
         self.greet.retain(|p| *p != peer);
         for d in self.downloads.values_mut() {
             // They may have it.
-            d.tried.retain(|p| *p != peer);
+            d.tried.retain(|s| s.peer != peer);
             d.retry_at = None;
         }
         self.touch_person(&peer);
@@ -1101,12 +1274,9 @@ impl<T: Transport> Service<T> {
                     (clean_name(&display_name), clean_ticket_for(&peer, ticket, allow_local));
                 person.failures = 0;
                 person.ticket = ticket.or(person.ticket.take());
-                let renamed = person.name != name;
+                self.names_stale |= person.name != name;
                 person.name = name;
                 self.mark_dirty();
-                if renamed {
-                    self.refresh_names();
-                }
             }
             ChatFrame::Message(m) => self.on_message(&peer, m),
             ChatFrame::Received(ids) => self.on_received(&peer, &ids),
@@ -1187,13 +1357,10 @@ impl<T: Transport> Service<T> {
             {
                 ConversationId::Group(g)
             }
-            _ => {
-                tracing::debug!("ignoring a message from {}", short_id(peer));
-                return;
-            }
+            _ => return self.refused(peer, "a message"),
         };
         let key = (peer.to_string(), m.id);
-        let Some(person) = self.people.get_mut(peer) else { return };
+        let Some(person) = self.people.get(peer) else { return };
         let known = person.seen.contains(&m.id)
             || self.convs.get(&id).is_some_and(|c| {
                 c.entries.iter().any(|e| e.msg.id == m.id && e.msg.author == peer)
@@ -1209,6 +1376,11 @@ impl<T: Transport> Service<T> {
             tracing::debug!("ignoring a bad message from {}", short_id(peer));
             return;
         };
+        if !self.has_room(peer, &id) {
+            return self.refused(peer, "another message");
+        }
+        self.count_unanswered(peer, &id);
+        let Some(person) = self.people.get_mut(peer) else { return };
         person.seen.push_back(m.id);
         if person.seen.len() > MAX_SEEN {
             person.seen.pop_front();
@@ -1255,19 +1427,26 @@ impl<T: Transport> Service<T> {
     }
 
     /// Note a new message's attachments, and get them if they are small enough and from
-    /// people we know.
+    /// people we know, or in a group we want to hear from.
     fn fetch_automatically(&mut self, id: &ConversationId, msg: &StoredMessage) {
         let StoredBody::User { attachments, .. } = &msg.body else { return };
-        let trusted = match id {
-            ConversationId::Direct(p) => self.settings.contacts.contains_key(p),
-            ConversationId::Group(_) => true,
-        };
+        let trusted = self.settings.contacts.contains_key(&msg.author)
+            || (matches!(id, ConversationId::Group(_)) && self.conversation(id).wrote);
+        let today = (self.host.now_ms)().div_euclid(24 * 60 * 60 * 1000);
+        if self.auto_used.0 != today {
+            self.auto_used = (today, 0);
+        }
         for a in attachments {
             let blob = add_blob_ref(&mut self.blobs, id, msg, a);
-            if !self.files.contains_key(&a.hash) {
-                // A wrong size from someone else must not spoil it.
-                blob.size = a.size;
-                blob.wanted |= trusted && a.size <= AUTO_DOWNLOAD_BYTES;
+            let used = self.auto_used.1 + a.size;
+            if trusted
+                && blob.wanted.is_none()
+                && !self.files.contains_key(&a.hash)
+                && a.size <= AUTO_DOWNLOAD_BYTES
+                && used <= AUTO_BYTES_PER_DAY
+            {
+                blob.wanted = Some(AUTO_DOWNLOAD_BYTES);
+                self.auto_used.1 = used;
             }
             self.blobs_dirty = true;
         }
@@ -1304,8 +1483,13 @@ impl<T: Transport> Service<T> {
             return;
         };
         let (id, version) = (info.id, Version::of(&info));
-        if !self.groups.contains_key(&id) && self.groups.len() >= MAX_GROUPS {
-            return;
+        let conv = ConversationId::Group(id);
+        let joined = self.groups.get(&id).is_some_and(|g| !g.left);
+        let invited = !joined && has(&info, &self.me);
+        if (joined || invited) && !self.has_room(peer, &conv)
+            || invited && self.groups.values().filter(|g| !g.left).count() >= MAX_GROUPS
+        {
+            return self.refused(peer, "a group");
         }
         let may_add = self.may_contact(peer);
         let mut slot = self.groups.remove(&id);
@@ -1313,7 +1497,7 @@ impl<T: Transport> Service<T> {
         self.groups.extend(slot.map(|g| (id, g)));
         let stored = Op::GroupStored { peer: peer.to_string(), id, revision: version.revision };
         match receipt {
-            Receipt::Refused => tracing::debug!("ignoring a group from {}", short_id(peer)),
+            Receipt::Refused => self.refused(peer, "a group"),
             Receipt::Known => {
                 self.store.push(stored);
                 self.flush_group_again(peer, id);
@@ -1325,6 +1509,10 @@ impl<T: Transport> Service<T> {
                 self.flush_group_again(peer, id);
             }
             Receipt::Updated { old } => {
+                if old.is_none() {
+                    self.conversation(&conv).wrote = self.settings.contacts.contains_key(peer);
+                }
+                self.count_unanswered(peer, &conv);
                 // This saves it; only then do we say that we have it.
                 self.group_changed(id, old.as_ref());
                 self.store.push(stored);
@@ -1370,10 +1558,9 @@ impl<T: Transport> Service<T> {
                 None => "You created the group".into(),
             }],
         };
-        let new = !self.convs.contains_key(&conv);
         let c = self.conversation(&conv);
         c.dirty = true;
-        if new || old.is_none() {
+        if old.is_none() {
             c.hidden = false;
         }
         if !c.hidden {
@@ -1385,7 +1572,7 @@ impl<T: Transport> Service<T> {
             self.noticed(&conv, (self.host.now_ms)());
         }
         self.forget_recipients(id);
-        self.refresh_names();
+        self.names_stale = true;
         for p in others(&self.groups, &self.me, &conv) {
             self.flush(&p);
         }
@@ -1413,6 +1600,16 @@ impl<T: Transport> Service<T> {
         for m in changed {
             self.refresh_delivery(&conv, m);
         }
+    }
+
+    /// Drop groups that we left and deleted, once everyone who counted us in knows.
+    fn forget_groups(&mut self) {
+        self.groups.retain(|id, g| {
+            !g.left
+                || self.convs.contains_key(&ConversationId::Group(*id))
+                || (g.info.editor == self.me
+                    && g.others(&self.me).any(|p| g.synced.contains_key(p) && !g.is_synced(p)))
+        });
     }
 
     fn member(&self, id: &str) -> GroupMember {
@@ -1457,6 +1654,7 @@ impl<T: Transport> Service<T> {
         let group = Group::create(id, group_name(&name), members, &self.me);
         self.groups.insert(id, group);
         people.iter().for_each(|p| self.hurry(p));
+        self.welcome(&ConversationId::Group(id));
         self.group_changed(id, None);
     }
 
@@ -1481,11 +1679,18 @@ impl<T: Transport> Service<T> {
         let Some(g) = self.groups.get_mut(&id).filter(|g| !g.left) else {
             return self.fail("You are not in this group any more.");
         };
+        if g.is_exhausted() {
+            return self.fail("This group can't be changed any more. Create a new one.");
+        }
         let old = g.info.clone();
         match edit(&old) {
             Ok(edit) => {
+                let leaving = edit == Edit::Leave;
                 if g.edit(edit, &self.me) {
                     self.group_changed(id, Some(&old));
+                    if !leaving {
+                        self.welcome(&ConversationId::Group(id));
+                    }
                 }
             }
             Err(e) => self.fail(e),
@@ -1501,39 +1706,55 @@ impl<T: Transport> Service<T> {
         files: Vec<PathBuf>,
         reply_to: Option<MessageId>,
     ) {
-        let reply_to = reply_to.and_then(|id| {
-            let entry = self.convs.get(&to)?.entries.iter().find(|e| e.msg.id == id)?;
-            let MessageBody::User { text, attachments, .. } = &entry.msg.body else { return None };
-            Some(ReplyRef {
-                id,
-                author: entry.msg.author.clone(),
-                excerpt: truncate(text, MAX_REPLY_EXCERPT_LEN).to_string(),
-                attachment: attachments.first().map(|a| a.meta.kind),
-            })
-        });
         let id = self.new_key();
-        let ready = files.is_empty().then(Vec::new);
-        self.sends.push(SendJob { id, to, text, reply_to, files: ready });
+        let original = reply_to
+            .and_then(|r| self.convs.get(&to)?.entries.iter().find(|e| e.msg.id == r))
+            .and_then(|e| match &e.msg.body {
+                MessageBody::User { text, attachments, .. } => {
+                    let first = attachments.first().map(|a| &a.meta);
+                    Some(reply_ref(e.msg.id, &e.msg.author, text, first))
+                }
+                MessageBody::System(_) => None,
+            });
+        // The user may have been elsewhere since, and the original isn't in memory.
+        let finding = reply_to.filter(|_| original.is_none());
+        if let Some(message) = finding {
+            let job = self.new_key();
+            self.jobs.insert(job, Job::Reply(id));
+            self.store.push(Op::Find { conversation: to.clone(), id: message, job });
+        }
+        if !files.is_empty() {
+            // Where to show that something is on its way.
+            self.open(to.clone());
+        }
+        if let Some(c) = self.convs.get_mut(&to) {
+            c.dirty = true;
+        }
+        self.sends.push(SendJob {
+            id,
+            to,
+            text,
+            reply_to: original,
+            finding: finding.is_some(),
+            names: files.iter().map(|f| file_name(f)).collect(),
+            files: files.is_empty().then(Vec::new),
+            pasted: Vec::new(),
+            lost: Vec::new(),
+        });
         if files.is_empty() {
             return self.send_finished();
         }
         let (prepare, dir, tx) = (self.host.prepare, self.layout.files(), self.tx.clone());
-        let pasted = self.host.shared.chat.paste_dir();
         tokio::task::spawn_blocking(move || {
             let prepared = files
                 .iter()
                 .enumerate()
                 .map(|(i, path)| {
                     let tmp = dir.join(format!("tmp-{id}-{i}"));
-                    let result = copy_in(prepare, path, &tmp).map_err(|e| {
+                    copy_in(prepare, path, &tmp).map_err(|e| {
                         let _ = std::fs::remove_file(&tmp);
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("{name}: {e:#}")
-                    });
-                    if result.is_ok() && path.starts_with(&pasted) {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    result
+                        format!("{}: {e:#}", file_name(path))
+                    })
                 })
                 .collect();
             let _ = tx.send(Internal::Prepared { job: id, files: prepared });
@@ -1541,19 +1762,32 @@ impl<T: Transport> Service<T> {
     }
 
     fn on_prepared(&mut self, id: u64, files: Vec<Result<Prepared, String>>) {
+        let Some(send) = self.sends.iter().position(|j| j.id == id) else {
+            // The conversation was deleted meanwhile.
+            for Prepared { tmp, .. } in files.into_iter().flatten() {
+                self.store.push(Op::DeleteFile(tmp));
+            }
+            return;
+        };
+        let pasted = self.host.shared.chat.paste_dir();
         let (mut metas, mut moves, mut errors) = (Vec::new(), Vec::new(), Vec::new());
         for f in files {
             match f {
-                Ok(Prepared { meta, tmp }) => {
-                    let ext = super::logic::file_extension(&meta.name, meta.kind);
-                    moves.push((tmp, self.layout.file(&meta.hash, ext)));
+                Ok(Prepared { from, mut meta, tmp }) => {
+                    let ext = file_extension(&meta.name, meta.kind);
+                    let to = self.files.get(&meta.hash).cloned();
+                    moves.push((tmp, to.unwrap_or_else(|| self.layout.file(&meta.hash, ext))));
+                    meta.name = clean_file_name(&meta.name);
                     metas.push(meta);
+                    if from.starts_with(&pasted) {
+                        self.sends[send].pasted.push(from);
+                    }
                 }
                 Err(e) => errors.push(e),
             }
         }
         if !errors.is_empty() {
-            self.fail(format!("Couldn't attach {}", errors.join("; ")));
+            self.not_attached(id, errors.join("; "));
         }
         if metas.is_empty() {
             return self.send_ready(id, Vec::new());
@@ -1563,9 +1797,38 @@ impl<T: Transport> Service<T> {
         self.store.push(Op::Adopt { files: moves, job });
     }
 
+    /// Say that a message goes without (some of) its files.
+    fn not_attached(&mut self, id: u64, what: String) {
+        if self.closing
+            && let Some(job) = self.sends.iter_mut().find(|j| j.id == id)
+        {
+            job.lost.push(what);
+        } else {
+            self.fail(format!("Couldn't attach {what}"));
+        }
+    }
+
     fn send_ready(&mut self, id: u64, files: Vec<Attachment>) {
         if let Some(job) = self.sends.iter_mut().find(|j| j.id == id) {
             job.files = Some(files);
+            if let Some(c) = self.convs.get_mut(&job.to) {
+                c.dirty = true;
+            }
+        }
+        self.send_finished();
+    }
+
+    /// The app is closing and can't wait any longer: keep the texts, and a note in place
+    /// of the files.
+    fn send_without_files(&mut self) {
+        for job in &mut self.sends {
+            job.finding = false;
+            if job.files.is_none() {
+                job.files = Some(Vec::new());
+                job.pasted.clear();
+                let names = job.names.join(", ");
+                job.lost.push(format!("{names}: the app was closed too early"));
+            }
         }
         self.send_finished();
     }
@@ -1576,7 +1839,7 @@ impl<T: Transport> Service<T> {
         let mut i = 0;
         while i < self.sends.len() {
             let job = &self.sends[i];
-            if blocked.contains(&job.to) || job.files.is_none() {
+            if blocked.contains(&job.to) || job.files.is_none() || job.finding {
                 blocked.insert(job.to.clone());
                 i += 1;
                 continue;
@@ -1587,7 +1850,7 @@ impl<T: Transport> Service<T> {
     }
 
     fn commit(&mut self, job: SendJob) {
-        let SendJob { to, text, reply_to, files, .. } = job;
+        let SendJob { to, text, reply_to, files, pasted, lost, .. } = job;
         let allowed = match &to {
             ConversationId::Direct(p) => *p != self.me && is_valid_peer_id(p),
             ConversationId::Group(g) => self.groups.get(g).is_some_and(|g| !g.left),
@@ -1597,7 +1860,7 @@ impl<T: Transport> Service<T> {
         }
         let files = files.unwrap_or_default();
         for a in &files {
-            let ext = super::logic::file_extension(&a.name, a.kind);
+            let ext = file_extension(&a.name, a.kind);
             self.files.entry(a.hash).or_insert_with(|| self.layout.file(&a.hash, ext));
         }
         // More than one message can hold is spread over several.
@@ -1613,6 +1876,14 @@ impl<T: Transport> Service<T> {
                 self.send_one(&to, text, files, reply_to.take());
             }
         }
+        if !lost.is_empty() {
+            let me = self.me.clone();
+            self.append_system(&to, &me, format!("Couldn't attach {}", lost.join("; ")));
+        }
+        // After the message in the queue, so only once that is saved.
+        for path in pasted {
+            self.store.push(Op::DeleteFile(path));
+        }
     }
 
     fn send_one(
@@ -1627,7 +1898,6 @@ impl<T: Transport> Service<T> {
         let conv = self.conversation(to);
         // Below everything that was on screen.
         let at_ms = conv.entries.last().map_or(now, |e| e.msg.sent_at_ms.max(now));
-        conv.wrote = true;
         conv.hidden = false;
         conv.last_activity_ms = now;
         let pos = conv.end;
@@ -1658,11 +1928,11 @@ impl<T: Transport> Service<T> {
         };
         if let StoredBody::User { attachments, .. } = &msg.body {
             for a in attachments {
-                let blob = add_blob_ref(&mut self.blobs, to, &msg, a);
-                (blob.size, blob.wanted) = (a.size, false);
+                add_blob_ref(&mut self.blobs, to, &msg, a).wanted = None;
                 self.blobs_dirty = true;
             }
         }
+        self.welcome(to);
         // First who still needs it, then the message: a crash in between must not leave
         // one that looks delivered.
         self.push_state();
@@ -1682,6 +1952,7 @@ impl<T: Transport> Service<T> {
             last_activity_ms: 0,
             hidden: false,
             wrote: false,
+            unanswered: 0,
             entries: Vec::new(),
             from: LOG_START,
             end: LOG_START,
@@ -1693,6 +1964,7 @@ impl<T: Transport> Service<T> {
                 messages: Vec::new(),
                 has_older: false,
                 unread: 0,
+                preparing: 0,
                 last_activity_ms: 0,
                 left: false,
             }),
@@ -1738,10 +2010,14 @@ impl<T: Transport> Service<T> {
         if self.viewing == id {
             return;
         }
-        if let Some(old) = std::mem::replace(&mut self.viewing, id.clone()) {
+        self.viewing.clone_from(&id);
+        // `None` may only mean that the window lost the focus.
+        let Some(id) = id else { return };
+        if self.opened.as_ref() != Some(&id)
+            && let Some(old) = self.opened.replace(id.clone())
+        {
             self.trim(&old);
         }
-        let Some(id) = id else { return };
         if let Some(c) = self.convs.get_mut(&id).filter(|c| c.unread > 0) {
             c.unread = 0;
             c.dirty = true;
@@ -1781,9 +2057,10 @@ impl<T: Transport> Service<T> {
         conv.dirty = true;
         self.store.push(Op::Append { conversation: id.clone(), pos, bytes, ack });
         self.insert_records(id, vec![Record { pos, len, msg }]);
-        // Not while the user may have scrolled up in it.
+        // Not while the user may have scrolled up in it, unless it's left open for days.
+        let most = if self.opened.as_ref() == Some(id) { 50 * WINDOW } else { 2 * WINDOW };
         if self.viewing.as_ref() != Some(id)
-            && self.convs.get(id).is_some_and(|c| c.entries.len() > 2 * WINDOW)
+            && self.convs.get(id).is_some_and(|c| c.entries.len() > most)
         {
             self.trim(id);
         }
@@ -1840,11 +2117,12 @@ impl<T: Transport> Service<T> {
             && self.groups.get(g).is_some_and(|g| !g.left)
         {
             // Still a member: it comes back with the next message.
-            self.conversation(id).hidden = true;
+            let c = self.conversation(id);
+            (c.hidden, c.wrote, c.unanswered) = (true, old.wrote, old.unanswered);
         }
         drop(old);
-        if self.viewing.as_ref() == Some(id) {
-            self.viewing = None;
+        for v in [&mut self.viewing, &mut self.opened] {
+            v.take_if(|v| v == id);
         }
         self.outbox.retain(|o| o.conv != *id);
         self.sends.retain(|j| j.to != *id);
@@ -1863,18 +2141,26 @@ impl<T: Transport> Service<T> {
             self.drop_unused_file(&hash);
         }
         self.list_dirty = true;
+        // There may be room for others now.
+        self.retry_refused();
     }
 
     // ------------------------------------------------------------ attachments
 
-    /// Who may have the file: authors first, then the others it was sent to.
-    fn sources(&self, blob: &SavedBlob) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let authors = blob.refs.iter().map(|r| r.author.clone());
-        let rest = blob.refs.iter().flat_map(|r| others(&self.groups, &self.me, &r.conversation));
-        for p in authors.chain(rest) {
-            if p != self.me && is_valid_peer_id(&p) && !out.contains(&p) {
-                out.push(p);
+    /// Who may have the file: authors first, then the others it was sent to. An author
+    /// may state a wrong size, so each is only asked for the size they stated, and the
+    /// others for all sizes in question.
+    fn sources(&self, blob: &SavedBlob) -> Vec<Source> {
+        let mut out: Vec<Source> = Vec::new();
+        let authors = blob.refs.iter().map(|r| Source { peer: r.author.clone(), size: r.size });
+        let rest = blob.refs.iter().flat_map(|r| {
+            let people = others(&self.groups, &self.me, &r.conversation);
+            let people = people.into_iter().filter(|p| blob.refs.iter().all(|r| r.author != *p));
+            people.map(|peer| Source { peer, size: r.size })
+        });
+        for s in authors.chain(rest) {
+            if s.peer != self.me && is_valid_peer_id(&s.peer) && !out.contains(&s) {
+                out.push(s);
             }
         }
         out
@@ -1885,11 +2171,10 @@ impl<T: Transport> Service<T> {
             return;
         }
         let Some(blob) = self.blobs.get_mut(&hash) else { return };
-        blob.wanted = true;
+        blob.wanted = Some(u64::MAX);
         self.blobs_dirty = true;
-        let blob = self.blobs[&hash].clone();
-        for p in self.sources(&blob) {
-            self.hurry(&p);
+        for s in self.sources(&self.blobs[&hash]) {
+            self.hurry(&s.peer);
         }
         let d = self.downloads.entry(hash).or_default();
         if d.running.is_none() {
@@ -1907,7 +2192,7 @@ impl<T: Transport> Service<T> {
         let wanted: Vec<BlobHash> = self
             .blobs
             .values()
-            .filter(|b| b.wanted && !self.files.contains_key(&b.hash))
+            .filter(|b| b.wanted.is_some() && !self.files.contains_key(&b.hash))
             .map(|b| b.hash)
             .collect();
         for hash in wanted {
@@ -1916,7 +2201,7 @@ impl<T: Transport> Service<T> {
             }
             let blob = &self.blobs[&hash];
             let sources = self.sources(blob);
-            let size = blob.size;
+            let largest = blob.wanted.unwrap_or(0);
             let run = self.new_key();
             let d = self.downloads.entry(hash).or_default();
             if d.running.is_some()
@@ -1927,11 +2212,15 @@ impl<T: Transport> Service<T> {
                 continue;
             }
             d.retry_at = None;
-            let source = sources.into_iter().filter(|p| !d.tried.contains(p)).find_map(|p| {
-                let l = self.people.get(&p)?.link.as_ref()?;
-                Some((p, l.link.clone()))
-            });
-            let Some((peer, link)) = source else {
+            let source = sources
+                .into_iter()
+                .filter(|s| s.size <= largest && !d.tried.contains(s))
+                .filter(|s| d.strikes.get(&s.peer).is_none_or(|n| *n < MAX_STRIKES))
+                .find_map(|s| {
+                    let l = self.people.get(&s.peer)?.link.as_ref()?;
+                    Some((s, l.link.clone()))
+                });
+            let Some((source, link)) = source else {
                 if !d.tried.is_empty() {
                     // Nobody here has it right now.
                     d.tried.clear();
@@ -1944,13 +2233,14 @@ impl<T: Transport> Service<T> {
             let (tx, part, progress) =
                 (self.tx.clone(), self.layout.part(&hash), d.progress.clone());
             self.parts.retain(|_, p| Arc::strong_count(p) > 1);
+            let size = source.size;
             let writing = self.parts.entry(hash).or_default().clone();
             let task = tokio::spawn(async move {
                 let _writing = writing.lock().await;
                 let result = link.fetch_blob(hash, size, &part, &progress).await;
                 let _ = tx.send(Internal::Fetched { hash, run, result });
             });
-            d.running = Some(Running { run, peer, task: task.abort_handle() });
+            d.running = Some(Running { run, source, task: task.abort_handle() });
             self.refresh_file(&hash);
         }
     }
@@ -1962,26 +2252,65 @@ impl<T: Transport> Service<T> {
         match result {
             Ok(()) => {
                 d.adopting = true;
-                let to = self.layout.file(&hash, &blob.ext);
+                let Source { peer, size } = r.source;
+                // Which messages it came with. Someone else's message with the same hash
+                // doesn't make the file theirs to have, unless this one is the only
+                // conversation that `peer` can have given it to us from.
+                let from_peer = |r: &BlobRef| {
+                    r.size == size
+                        && (r.author == peer
+                            || others(&self.groups, &self.me, &r.conversation).contains(&peer))
+                };
+                let convs: HashSet<ConversationId> = blob
+                    .refs
+                    .iter()
+                    .filter(|r| from_peer(r))
+                    .map(|r| r.conversation.clone())
+                    .collect();
+                for r in &mut blob.refs {
+                    r.got |= from_peer(r) && (r.author == peer || convs.len() == 1);
+                }
+                self.blobs_dirty = true;
+                let best = blob.refs.iter().filter(|r| r.got);
+                let best = best.min_by_key(|r| r.author != peer).or(blob.refs.first());
+                let ext = best.map_or("png", |r| r.ext.as_str());
+                let to = self.layout.file(&hash, ext);
                 let job = self.new_key();
-                self.jobs.insert(job, Job::Download(hash));
+                self.jobs.insert(job, Job::Download(hash, to.clone()));
                 self.store.push(Op::Adopt { files: vec![(self.layout.part(&hash), to)], job });
             }
             Err(e) => {
-                tracing::debug!("fetching from {}: {e:#}", short_id(&r.peer));
+                let peer = &r.source.peer;
+                tracing::debug!("fetching from {}: {e:#}", short_id(peer));
+                if let Some(e) = e.chain().find_map(|e| e.downcast_ref::<std::io::Error>()) {
+                    // Not their fault.
+                    d.troubles += 1;
+                    d.retry_at = Some(self.now + dial_backoff(0));
+                    if e.kind() == std::io::ErrorKind::StorageFull || d.troubles >= MAX_STRIKES {
+                        d.failed = Some(format!("Couldn't save the file: {e}"));
+                        blob.wanted = None;
+                        self.blobs_dirty = true;
+                    }
+                    return self.refresh_file(&hash);
+                }
                 let online = self
                     .people
-                    .get(&r.peer)
+                    .get(peer)
                     .and_then(|p| p.link.as_ref())
                     .is_some_and(|l| !l.link.is_closed());
                 let busy = matches!(e.downcast_ref(), Some(FetchError::Busy));
-                if online && !busy && blob.refs.iter().any(|b| b.author == r.peer) {
-                    d.strikes += 1;
+                let authors: BTreeSet<&String> =
+                    blob.refs.iter().map(|r| &r.author).filter(|a| **a != self.me).collect();
+                if online && !busy && authors.contains(peer) {
+                    *d.strikes.entry(peer.clone()).or_default() += 1;
                 }
-                d.tried.push(r.peer);
-                if d.strikes >= MAX_STRIKES {
+                // Any of them may be lying about having it; the others still count.
+                let out = |a: &&String| d.strikes.get(*a).is_some_and(|n| *n >= MAX_STRIKES);
+                let hopeless = !authors.is_empty() && authors.iter().all(out);
+                d.tried.push(r.source);
+                if hopeless {
                     d.failed = Some("The sender couldn't provide this file.".into());
-                    blob.wanted = false;
+                    blob.wanted = None;
                     self.blobs_dirty = true;
                 }
                 self.refresh_file(&hash);
@@ -1989,17 +2318,18 @@ impl<T: Transport> Service<T> {
         }
     }
 
-    fn on_downloaded(&mut self, hash: BlobHash, result: Result<(), String>) {
+    fn on_downloaded(&mut self, hash: BlobHash, path: PathBuf, result: Result<(), String>) {
         let Some(blob) = self.blobs.get_mut(&hash) else {
             // Its last message was deleted meanwhile.
             self.drop_download(&hash);
+            self.store.push(Op::DeleteFile(path));
             return;
         };
-        blob.wanted = false;
+        blob.wanted = None;
         self.blobs_dirty = true;
         match result {
             Ok(()) => {
-                self.files.insert(hash, self.layout.file(&hash, &blob.ext));
+                self.files.insert(hash, path);
                 self.drop_download(&hash);
             }
             Err(e) => {
@@ -2023,24 +2353,28 @@ impl<T: Transport> Service<T> {
             return;
         }
         self.drop_download(hash);
-        if let Some(b) = self.blobs.remove(hash) {
-            for path in [self.layout.file(hash, &b.ext), self.layout.part(hash)] {
-                self.store.push(Op::DeleteFile(path));
-            }
-        }
+        self.blobs.remove(hash);
+        self.store.push(Op::DeleteFile(self.layout.part(hash)));
         if let Some(path) = self.files.remove(hash) {
             self.store.push(Op::DeleteFile(path));
         }
         self.blobs_dirty = true;
     }
 
-    /// Our copy of a file, if `peer` may have it: it is in a conversation with them.
+    /// Our copy of a file, if `peer` may have it: we sent it to them, or got it in a
+    /// group they are (still) in. That someone sends a message with its hash proves
+    /// nothing: hashes aren't secret.
     fn file_for(&self, peer: &str, hash: &BlobHash) -> Option<PathBuf> {
-        let shared = self.blobs.get(hash)?.refs.iter().any(|r| match &r.conversation {
-            ConversationId::Direct(p) => p == peer,
-            ConversationId::Group(g) => {
-                self.groups.get(g).is_some_and(|g| !g.left && has(&g.info, peer))
-            }
+        let shared = self.blobs.get(hash)?.refs.iter().any(|r| {
+            let mine = r.author == self.me;
+            let theirs = match &r.conversation {
+                ConversationId::Direct(p) => p == peer,
+                // What we sent before leaving is still on its way to some.
+                ConversationId::Group(g) => {
+                    self.groups.get(g).is_some_and(|g| (mine || !g.left) && has(&g.info, peer))
+                }
+            };
+            theirs && (mine || (r.got && r.author != peer))
         });
         self.files.get(hash).filter(|_| shared).cloned()
     }
@@ -2110,7 +2444,7 @@ impl<T: Transport> Service<T> {
                 return FileState::Downloading { received: d.shown };
             }
         }
-        if self.blobs.get(hash).is_some_and(|b| b.wanted) {
+        if self.blobs.get(hash).is_some_and(|b| b.wanted.is_some()) {
             FileState::Waiting
         } else {
             FileState::Remote
@@ -2189,6 +2523,7 @@ impl<T: Transport> Service<T> {
     }
 
     fn refresh_names(&mut self) {
+        (self.names_stale, self.names_at) = (false, Some(Instant::now()));
         let mut names: HashMap<(String, bool), String> = HashMap::new();
         for c in self.convs.values() {
             for e in &c.entries {
@@ -2243,6 +2578,12 @@ impl<T: Transport> Service<T> {
             messages: c.entries.iter().map(|e| e.msg.clone()).collect(),
             has_older: c.from > LOG_START,
             unread: c.unread,
+            preparing: self
+                .sends
+                .iter()
+                .filter(|j| j.to == *id && j.files.is_none())
+                .map(|j| j.names.len())
+                .sum(),
             last_activity_ms: c.last_activity_ms,
             left: group.is_some_and(|g| g.is_none_or(|g| g.left)),
         }
@@ -2307,6 +2648,19 @@ impl<L: Link> Connected<L> {
     }
 }
 
+fn reply_ref(id: MessageId, author: &str, text: &str, file: Option<&Attachment>) -> ReplyRef {
+    ReplyRef {
+        id,
+        author: author.to_string(),
+        excerpt: truncate(text, MAX_REPLY_EXCERPT_LEN).to_string(),
+        attachment: file.map(|a| a.kind),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Describe a file and copy it to `tmp`. Blocking.
 fn copy_in(
     prepare: fn(&Path) -> Result<Attachment>,
@@ -2334,5 +2688,5 @@ fn copy_in(
     to.sync_all().context("copying it")?;
     let same = size == meta.size && hash.finalize().as_slice() == meta.hash.as_slice();
     ensure!(same, "it changed while it was being attached");
-    Ok(Prepared { meta, tmp: tmp.to_path_buf() })
+    Ok(Prepared { from: path.to_path_buf(), meta, tmp: tmp.to_path_buf() })
 }

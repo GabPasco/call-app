@@ -16,10 +16,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::logic::tests::IDS;
-use super::service::{Host, Inputs};
+use super::service::{Control, Host, Inputs};
 use super::store::tests::TempDir;
 use super::transport::{Event, Link, Request, Transport};
 use super::*;
+use crate::call::logic::is_valid_peer_id;
 use crate::call::{CallInfo, Phase};
 use crate::call_log::CallLogConfig;
 use crate::config::{Config, ConfigStore, Contact};
@@ -50,6 +51,8 @@ struct NetState {
     cut_transfer: Option<usize>,
     /// Frames that fit in a link's queue before it is full for a moment.
     queue: Option<usize>,
+    /// Writing a downloaded file fails.
+    disk_full: bool,
     /// Partial files being written.
     writing: HashSet<PathBuf>,
     /// Two transfers wrote the same one.
@@ -234,6 +237,10 @@ impl Link for FakeLink {
         progress: &AtomicU64,
     ) -> Result<()> {
         let _writing = Writing::start(&self.net, part);
+        if self.net.lock().disk_full {
+            let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
+            return Err(anyhow::Error::from(e).context("writing the attachment"));
+        }
         let mut have = std::fs::read(part).unwrap_or_default();
         let (reply, answer) = oneshot::channel();
         self.net.lock().offsets.push(have.len() as u64);
@@ -291,18 +298,35 @@ impl Request for FakeRequest {
 struct App {
     who: usize,
     net: Net,
-    dir: Arc<TempDir>,
     shared: Shared,
+    /// Dropped before `dir`, so that nothing is written to it any more.
+    _close: Close,
     nodes: mpsc::UnboundedSender<Option<FakeNode>>,
     node: FakeNode,
     cues: Arc<AtomicUsize>,
+    repaints: Arc<AtomicUsize>,
     /// How far their clock is off.
     skew_ms: Arc<AtomicI64>,
+    dir: Arc<TempDir>,
+}
+
+/// Stops the service and waits for it.
+struct Close(ChatHandle);
+
+impl Drop for Close {
+    fn drop(&mut self) {
+        self.0.shutdown(Duration::from_secs(10));
+    }
 }
 
 fn prepare(path: &Path) -> Result<Attachment> {
     let bytes = std::fs::read(path)?;
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    for (slow, ms) in [("slow", 700), ("stuck", 4000)] {
+        if name.contains(slow) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
     if name.ends_with(".txt") {
         bail!("not an image or video");
     }
@@ -341,7 +365,12 @@ impl App {
         };
         let log = CallLogConfig { dir: dir.0.join("logs"), profile: None, force_disabled: true };
         let store = ConfigStore::at(dir.0.join("config.toml"));
-        let mut shared = Shared::new(config, store, log, Arc::new(|| {}));
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let count = repaints.clone();
+        let repaint = Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut shared = Shared::new(config, store, log, repaint);
         let (handle, inputs) = ChatHandle::channel();
         shared.chat = handle.clone();
         let (nodes, node_rx) = mpsc::unbounded_channel();
@@ -362,7 +391,8 @@ impl App {
         handle.spawn(&tokio::runtime::Handle::current(), host, inputs);
         let node = net.node(IDS[who]);
         net.lock().online.remove(IDS[who]);
-        Self { who, net: net.clone(), dir, shared, nodes, node, cues, skew_ms }
+        let _close = Close(shared.chat.clone());
+        Self { who, net: net.clone(), shared, _close, nodes, node, cues, repaints, skew_ms, dir }
     }
 
     fn go_online(&self) {
@@ -509,6 +539,24 @@ fn wire(id: u8, target: ChatTarget, text: &str) -> WireMessage {
         attachments: vec![],
         reply_to: None,
     }
+}
+
+/// An image that nobody has to have.
+fn image(hash: u8, size: u64) -> Attachment {
+    Attachment { hash: [hash; 32], ..logic::tests::attachment(AttachmentKind::Image, size) }
+}
+
+/// Everyone who isn't a whole app talks by hand. Refuses to serve files.
+fn ignore_events(link: &FakeLink) {
+    let link = link.clone();
+    tokio::spawn(async move { while link.next_event().await.is_some() {} });
+}
+
+async fn can_get(link: &FakeLink, app: &App, bytes: &[u8]) -> bool {
+    let hash: BlobHash = Sha256::digest(bytes).into();
+    let part = app.dir.0.join("stolen");
+    let _ = std::fs::remove_file(&part);
+    link.fetch_blob(hash, bytes.len() as u64, &part, &AtomicU64::new(0)).await.is_ok()
 }
 
 fn member(who: usize) -> GroupMember {
@@ -769,9 +817,42 @@ async fn long_histories_load_in_pages() {
     ana.until("everything", count(250, false)).await;
     let want: Vec<String> = (0..250).map(|i| format!("Ana: {i}")).collect();
     assert_eq!(ana.lines(&bob), want);
+
+    // Asking for more when there is nothing costs nothing.
+    let before = ana.state();
+    for _ in 0..1000 {
+        ana.cmd(ChatCommand::LoadOlder(bob.clone()));
+    }
+    // Nor does the window losing the focus.
     ana.cmd(ChatCommand::SetViewing(None));
+    a_while().await;
+    ana.cmd(ChatCommand::SetViewing(Some(bob.clone())));
+    a_while().await;
+    assert!(Arc::ptr_eq(&before, &ana.state()));
+
+    // Another conversation does, but not what the user was replying to.
+    let original = before.conversation(&bob).unwrap().messages[3].id;
+    ana.cmd(ChatCommand::SetViewing(Some(direct(CAROL))));
     ana.until("the latest again", count(100, true)).await;
     assert_eq!(ana.lines(&bob), want[150..]);
+    let reply = |to| ChatCommand::Send {
+        to: bob.clone(),
+        text: "about that".into(),
+        files: vec![],
+        reply_to: Some(to),
+    };
+    ana.cmd(reply(original));
+    ana.say(&bob, "next");
+    ana.until("both", |_| ana.lines(&bob).ends_with(&["Ana: about that".into(), "Ana: next".into()]))
+        .await;
+    let messages = ana.state().conversation(&bob).unwrap().messages.clone();
+    let MessageBody::User { reply_to, .. } = &messages[messages.len() - 2].body else { panic!() };
+    let reply_to = reply_to.as_ref().expect("still a reply");
+    assert_eq!((reply_to.id, reply_to.excerpt.as_str()), (original, "3"));
+    assert!(ana.state().error.is_none());
+    // One that doesn't exist (any more) is not dropped in silence.
+    ana.cmd(reply([0; 16]));
+    ana.until("a word about it", |s| s.error.is_some()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -851,6 +932,203 @@ async fn strangers_are_refused_when_only_contacts_may_call() {
     carol.reads(&direct(ANA), &["Carol: buy this", "Ana: who are you?"]).await;
     carol.say(&direct(ANA), "Carol");
     ana.until("the answer", |_| ana.lines(&direct(CAROL)).contains(&"Carol: Carol".into())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_refused_arrives_once_it_is_allowed() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    ana.shared.edit_config(|c| c.only_contacts_can_call = true);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let carol = App::start(&net, CAROL, &[ANA]);
+    // A group of Bob's keeps a link between Ana and Carol.
+    let (_, team) = make_group(&bob, &[&ana, &carol]).await;
+    carol.say(&team, "hello");
+    ana.until("Carol's message", |_| ana.lines(&team).contains(&"Carol: hello".into())).await;
+    carol.say(&direct(ANA), "let me in");
+    let group = [5; 16];
+    let members = vec![IDS[ANA].into()];
+    carol.cmd(ChatCommand::CreateGroup { id: group, name: "Two".into(), members });
+    a_while().await;
+    assert_eq!(ana.state().conversations.len(), 1);
+    ana.shared.edit_config(|c| {
+        c.upsert_contact("Carol", IDS[CAROL]);
+    });
+    ana.reads(&direct(CAROL), &["Carol: let me in"]).await;
+    ana.reads(&ConversationId::Group(group), &["Carol added you"]).await;
+    carol.until("delivered", delivered(&direct(ANA))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_can_only_leave_so_much() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let dan = net.node(IDS[DAN]);
+    let link = dan.dial(IDS[ANA]).await.unwrap();
+    ignore_events(&link);
+
+    // Groups, and files nobody asked for.
+    let invite = |n: u8| {
+        let members = vec![member(ANA), member(DAN)];
+        let editor = IDS[DAN].into();
+        ChatFrame::Group(GroupInfo { id: [n; 16], name: "G".into(), members, revision: 1, editor })
+    };
+    for n in 1..=30 {
+        link.send(&invite(n)).unwrap();
+    }
+    let group = ConversationId::Group([1; 16]);
+    let mut m = wire(1, ChatTarget::Group([1; 16]), "look");
+    m.attachments = vec![image(1, 5)];
+    link.send(&ChatFrame::Message(m)).unwrap();
+    ana.until("the message", |_| ana.file(&group).is_some()).await;
+    assert_eq!(ana.file(&group), Some(FileState::Remote));
+    assert_eq!(ana.state().conversations.len(), logic::MAX_UNANSWERED_GROUPS);
+
+    // Messages.
+    let text = |n: usize| {
+        let mut m = wire(0, ChatTarget::Direct, &n.to_string());
+        m.id[..8].copy_from_slice(&n.to_le_bytes());
+        ChatFrame::Message(m)
+    };
+    for n in 0..60 {
+        link.send(&text(n + 1000)).unwrap();
+    }
+    let count = |n: usize| {
+        move |s: &ChatState| s.conversation(&direct(DAN)).is_some_and(|c| c.messages.len() == n)
+    };
+    ana.until("some", count(logic::MAX_UNANSWERED)).await;
+
+    // People.
+    let ids = (0u32..).map(|n| format!("{n:08x}{}", "1".repeat(56)));
+    let ids: Vec<String> = ids.filter(|id| is_valid_peer_id(id)).take(31).collect();
+    let mut links = Vec::new();
+    for (n, id) in ids.iter().enumerate() {
+        let link = net.node(id).dial(IDS[ANA]).await.unwrap();
+        link.send(&text(n + 2000)).unwrap();
+        links.push(link);
+    }
+    let chats = |s: &ChatState| {
+        s.conversations.iter().filter(|c| matches!(c.id, ConversationId::Direct(_))).count()
+    };
+    ana.until("some of them", |s| chats(s) == logic::MAX_UNANSWERED_CHATS).await;
+    a_while().await;
+    assert_eq!(chats(&ana.state()), logic::MAX_UNANSWERED_CHATS);
+    assert!(count(logic::MAX_UNANSWERED)(&ana.state()));
+
+    // None of it keeps a friend out.
+    let bob = App::start(&net, BOB, &[ANA]);
+    bob.say(&direct(ANA), "hi");
+    ana.reads(&direct(BOB), &["Bob: hi"]).await;
+    let (_, team) = make_group(&bob, &[&ana]).await;
+    bob.send(&team, "", &[bob.put("cat.png", b"meow")]);
+    ana.until("the image", |_| matches!(ana.file(&team), Some(FileState::Ready(_)))).await;
+
+    // Ana answers Dan: he starts over and gets through.
+    ana.say(&direct(DAN), "what is it?");
+    let link = dan.accept().await.unwrap().unwrap();
+    ignore_events(&link);
+    link.send(&text(5000)).unwrap();
+    ana.until("more", count(logic::MAX_UNANSWERED + 2)).await;
+    ana.say(&group, "nice");
+    ana.until("it sent", |_| ana.lines(&group).contains(&"Ana: nice".into())).await;
+    let mut m = wire(2, ChatTarget::Group([1; 16]), "another");
+    m.attachments = vec![image(2, 5)];
+    link.send(&ChatFrame::Message(m)).unwrap();
+    ana.until("a wanted file", |_| ana.file(&group) == Some(FileState::Waiting)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_downloads_have_a_daily_limit() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let link = net.node(IDS[BOB]).dial(IDS[ANA]).await.unwrap();
+    ana.shared.chat.control.send(Control::TransferLimit(Some(0))).ok().unwrap();
+    let fits = (logic::AUTO_BYTES_PER_DAY / logic::AUTO_DOWNLOAD_BYTES) as u8;
+    for n in 1..=fits + 1 {
+        let mut m = wire(n, ChatTarget::Direct, &n.to_string());
+        m.attachments = vec![image(n, logic::AUTO_DOWNLOAD_BYTES)];
+        link.send(&ChatFrame::Message(m)).unwrap();
+        ana.until("it", |_| ana.lines(&direct(BOB)).len() == n as usize).await;
+        let want = if n <= fits { FileState::Waiting } else { FileState::Remote };
+        assert_eq!(ana.file(&direct(BOB)), Some(want));
+    }
+    // Asking for it still works.
+    ana.cmd(ChatCommand::Download([fits + 1; 32]));
+    ana.until("it wanted", |_| ana.file(&direct(BOB)) == Some(FileState::Waiting)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn knowing_a_hash_does_not_give_access_to_the_file() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, DAN]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let private = b"private";
+    bob.send(&direct(ANA), "", &[bob.put("me.png", private)]);
+    ana.until("the image", |_| matches!(ana.file(&direct(BOB)), Some(FileState::Ready(_)))).await;
+
+    // Dan claims to have sent it himself, to Ana and to a group with an accomplice.
+    let claim = |id: u8, target| {
+        let mut m = wire(id, target, "mine");
+        m.attachments = vec![Attachment {
+            hash: Sha256::digest(private).into(),
+            ..image(0, private.len() as u64)
+        }];
+        ChatFrame::Message(m)
+    };
+    let (dan, carol) = (net.node(IDS[DAN]), net.node(IDS[CAROL]));
+    let dans = dan.dial(IDS[ANA]).await.unwrap();
+    let carols = carol.dial(IDS[ANA]).await.unwrap();
+    ignore_events(&dans);
+    ignore_events(&carols);
+    let mut info = GroupInfo {
+        id: [3; 16],
+        name: "G".into(),
+        members: vec![member(ANA), member(CAROL), member(DAN)],
+        revision: 1,
+        editor: IDS[DAN].into(),
+    };
+    let group = ConversationId::Group(info.id);
+    dans.send(&ChatFrame::Group(info.clone())).unwrap();
+    dans.send(&claim(1, ChatTarget::Direct)).unwrap();
+    dans.send(&claim(2, ChatTarget::Group(info.id))).unwrap();
+    ana.until("the claims", |_| ana.file(&group).is_some()).await;
+    assert!(!can_get(&dans, &ana, private).await);
+    assert!(!can_get(&carols, &ana, private).await);
+
+    // What Ana sends to the group is for its members, until they leave.
+    ana.send(&group, "", &[ana.put("all.png", b"for all")]);
+    ana.until("her image", |_| ana.last(&group).mine).await;
+    assert!(can_get(&dans, &ana, b"for all").await);
+    assert!(can_get(&carols, &ana, b"for all").await);
+    info.members.pop();
+    info.revision = 1 << 16;
+    dans.send(&ChatFrame::Group(info)).unwrap();
+    ana.until("him gone", |s| s.conversation(&group).unwrap().members.len() == 1).await;
+    assert!(!can_get(&dans, &ana, b"for all").await);
+    assert!(can_get(&carols, &ana, b"for all").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_names_is_shown_now_and_then() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[]);
+    let link = net.node(IDS[DAN]).dial(IDS[ANA]).await.unwrap();
+    link.send(&ChatFrame::Message(wire(1, ChatTarget::Direct, "hi"))).unwrap();
+    ana.until("the message", |s| !s.conversations.is_empty()).await;
+    let before = ana.repaints.load(Ordering::Relaxed);
+    let start = Instant::now();
+    for n in 0.. {
+        let (display_name, done) = (format!("Dan {n}"), start.elapsed() > Duration::from_secs(2));
+        let display_name = if done { "Dan".into() } else { display_name };
+        link.send(&ChatFrame::Hello { version: 1, display_name, ticket: None }).unwrap();
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ana.reads(&direct(DAN), &["Dan: hi"]).await;
+    let repaints = ana.repaints.load(Ordering::Relaxed) - before;
+    assert!(repaints <= 6, "{repaints} repaints");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1002,8 +1280,18 @@ async fn the_last_words_before_leaving_arrive() {
     ana.reads(&team, &["You created the group", "Bob: x", "Bob: bye", "Bob left"]).await;
     bob.until("delivered", delivered(&team)).await;
 
+    // Nothing of a group is kept once it is left, deleted and everyone knows.
+    let state = bob.dir.0.join("chat/state.json");
+    let noted = |yes: bool| {
+        let state = &state;
+        let group = r#""name":"Team""#;
+        move |_: &ChatState| std::fs::read_to_string(state).is_ok_and(|s| s.contains(group) == yes)
+    };
+    bob.until("it noted", noted(true)).await;
+
     // A deleted group that we left stays away; one we are in comes back when used.
     bob.cmd(ChatCommand::DeleteConversation(team.clone()));
+    bob.until("it forgotten", noted(false)).await;
     ana.cmd(ChatCommand::DeleteConversation(team.clone()));
     ana.until("nothing", |s| s.conversations.is_empty()).await;
     ana.cmd(ChatCommand::AddMembers { id, members: vec![IDS[BOB].into()] });
@@ -1121,6 +1409,60 @@ async fn a_file_nobody_can_provide_fails_and_can_be_retried() {
     bob.until("cancelled", |_| bob.file(&direct(ANA)) == Some(FileState::Remote)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_member_cannot_spoil_a_file() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB, DAN]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let dan = net.node(IDS[DAN]);
+    let id = new_group_id();
+    let team = ConversationId::Group(id);
+    let members = vec![IDS[BOB].into(), IDS[DAN].into()];
+    ana.cmd(ChatCommand::CreateGroup { id, name: "Team".into(), members });
+    bob.until("the group", |s| s.conversation(&team).is_some()).await;
+    let link = dan.accept().await.unwrap().unwrap();
+    ignore_events(&link);
+    ana.shared.chat.control.send(Control::TransferLimit(Some(0))).ok().unwrap();
+    // Dan announces Bob's file before and after him, with other sizes, and has none of it.
+    let claim = |n: u8, size: u64| {
+        let mut m = wire(n, ChatTarget::Group(id), "");
+        let hash = Sha256::digest(b"meow").into();
+        m.attachments = vec![Attachment { hash, ..image(0, size) }];
+        link.send(&ChatFrame::Message(m)).unwrap();
+    };
+    let count = |n: usize| {
+        let team = team.clone();
+        move |s: &ChatState| s.conversation(&team).is_some_and(|c| c.messages.len() == n)
+    };
+    claim(1, 5);
+    claim(2, 4);
+    ana.until("the first claims", count(3)).await;
+    bob.send(&team, "", &[bob.put("cat.png", b"meow")]);
+    ana.until("Bob's message", count(4)).await;
+    claim(3, 3);
+    claim(4, 1000);
+    ana.until("the other claims", count(6)).await;
+    ana.shared.chat.control.send(Control::TransferLimit(None)).ok().unwrap();
+    ana.until("the image", |_| matches!(ana.file(&team), Some(FileState::Ready(_)))).await;
+    let Some(FileState::Ready(path)) = ana.file(&team) else { unreachable!() };
+    assert_eq!(std::fs::read(path).unwrap(), b"meow");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_disk_is_not_blamed_on_the_sender() {
+    let net = Net::default();
+    net.lock().disk_full = true;
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    ana.send(&direct(BOB), "", &[ana.put("cat.png", b"meow")]);
+    bob.until("a failure", |_| matches!(bob.file(&direct(ANA)), Some(FileState::Failed(_)))).await;
+    let Some(FileState::Failed(e)) = bob.file(&direct(ANA)) else { unreachable!() };
+    assert!(e.starts_with("Couldn't save the file"), "{e}");
+    net.lock().disk_full = false;
+    bob.cmd(ChatCommand::Download(Sha256::digest(b"meow").into()));
+    bob.until("the image", |_| matches!(bob.file(&direct(ANA)), Some(FileState::Ready(_)))).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_download_waits_for_the_cancelled_one() {
     let net = Net::default();
@@ -1151,7 +1493,85 @@ async fn a_restarted_download_waits_for_the_cancelled_one() {
     assert!(!net.lock().clash);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_keeps_messages_whose_files_are_being_prepared() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let to = direct(BOB);
+    let pasted = ana.shared.chat.paste_dir();
+    std::fs::create_dir_all(&pasted).unwrap();
+    let paste = |name: &str| {
+        let path = pasted.join(format!("test-{}-{name}", std::process::id()));
+        std::fs::write(&path, name).unwrap();
+        path
+    };
+    let (slow, stuck) = (paste("slow.png"), paste("stuck.png"));
+    ana.send(&to, "look", std::slice::from_ref(&slow));
+    ana.say(&to, "after");
+    ana.until("it being prepared", |s| s.conversation(&to).is_some_and(|c| c.preparing == 1)).await;
+    assert!(ana.lines(&to).is_empty());
+    let ana = App::offline(&net, ANA, &[BOB], ana.stop().await);
+    ana.reads(&to, &["Ana: look", "Ana: after"]).await;
+    let first = ana.state().conversation(&to).unwrap().messages[0].clone();
+    let MessageBody::User { attachments, .. } = &first.body else { panic!() };
+    assert!(matches!(attachments[0].state, FileState::Ready(_)));
+    assert!(!slow.exists());
+
+    // One that takes too long goes without, and says so.
+    ana.send(&to, "and this", std::slice::from_ref(&stuck));
+    ana.say(&to, "bye");
+    ana.until("it being prepared", |s| s.conversation(&to).unwrap().preparing == 1).await;
+    let ana = App::offline(&net, ANA, &[BOB], ana.stop().await);
+    ana.until("four", |_| ana.lines(&to).len() == 5).await;
+    let lines = ana.lines(&to);
+    assert_eq!((lines[2].as_str(), lines[4].as_str()), ("Ana: and this", "Ana: bye"));
+    assert!(lines[3].starts_with("Couldn't attach test-"), "{}", lines[3]);
+    assert_eq!(ana.state().conversation(&to).unwrap().preparing, 0);
+    assert!(stuck.exists());
+    std::fs::remove_file(stuck).unwrap();
+    ana.go_online();
+    let bob = App::start(&net, BOB, &[ANA]);
+    bob.reads(&direct(ANA), &["Ana: look", "Ana: after", "Ana: and this", "Ana: bye"]).await;
+}
+
 // ---------------------------------------------------------------- the rest
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_is_only_seen_once_it_is_saved() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let chat = bob.dir.0.join("chat");
+    let (state, log) = (chat.join("state.json"), chat.join(format!("history/d-{}.log", IDS[ANA])));
+    let saved = |who: usize| {
+        let state = state.clone();
+        move |_: &ChatState| std::fs::read_to_string(&state).is_ok_and(|s| s.contains(IDS[who]))
+    };
+    bob.until("a first state", saved(BOB)).await;
+    // Neither the state nor the history can be written: directories are in the way.
+    let tmp = chat.join("state.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    bob.cmd(ChatCommand::Open(direct(CAROL)));
+    bob.until("an error", |s| s.error.is_some()).await;
+    ana.say(&direct(BOB), "one");
+    bob.reads(&direct(ANA), &["Ana: one"]).await;
+    // Time for a state that knows of the message; then only the state can be written.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    std::fs::remove_dir(&tmp).unwrap();
+    bob.cmd(ChatCommand::Open(direct(DAN)));
+    bob.until("the state saved", saved(DAN)).await;
+    assert_eq!(ana.last(&direct(BOB)).delivery, Delivery::Waiting);
+
+    let dir = bob.stop().await;
+    std::fs::remove_dir(&log).unwrap();
+    let bob = App::offline(&net, BOB, &[ANA], dir);
+    bob.go_online();
+    bob.reads(&direct(ANA), &["Ana: one"]).await;
+    ana.until("delivered", delivered(&direct(BOB))).await;
+    let bob = App::offline(&net, BOB, &[ANA], bob.stop().await);
+    bob.reads(&direct(ANA), &["Ana: one"]).await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn damaged_data_does_not_keep_the_chat_from_working() {
@@ -1331,6 +1751,7 @@ async fn two_people_talk_over_the_real_transport() {
     tokio::task::spawn_blocking(move || bob.shutdown(Duration::from_secs(10))).await.unwrap();
     say(&ana, &b, "are you there?", vec![]);
     let bob = start_real(&b, &a, &a_ticket, &bob_dir);
+    let _close = (Close(ana.clone()), Close(bob.clone()));
     arrives(&bob, "are you there?", 0).await;
     say(&bob, &a, "yes", vec![]);
     arrives(&ana, "yes", 0).await;

@@ -10,12 +10,25 @@ use call_proto::chat::{
 
 use crate::attach::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
 use crate::call::UiState;
-use crate::call::logic::{clean_name, clean_ticket_for, is_valid_peer_id};
+use crate::call::logic::{MAX_NAME_CHARS, clean_name, clean_ticket_for, is_valid_peer_id};
 
 /// Attachments up to this size are fetched without asking; larger ones on Download.
 pub const AUTO_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 /// Attachment traffic allowed during a voice call.
 pub const CALL_TRANSFER_KBPS: u32 = 300;
+/// Most downloaded per day without being asked to.
+pub const AUTO_BYTES_PER_DAY: u64 = 512 * 1024 * 1024;
+
+// What people we don't know may leave with us until we answer (see `Conv::wrote`).
+/// Conversations with such people, and groups they added us to.
+pub const MAX_UNANSWERED_CHATS: usize = 30;
+pub const MAX_UNANSWERED_GROUPS: usize = 20;
+/// Messages (and changes of a group) in each.
+pub const MAX_UNANSWERED: usize = 50;
+pub const MAX_UNANSWERED_IN_GROUP: usize = 200;
+/// Size of the history of each.
+pub const MAX_UNANSWERED_BYTES: u64 = 1024 * 1024;
+
 /// Our own limit on one dial. Shorter than [`GLARE_WINDOW`].
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Two links that come up within this time were dialed by both sides at once. A longer
@@ -123,10 +136,27 @@ pub fn clean_message(m: WireMessage) -> Option<WireMessage> {
     if text.is_empty() && m.attachments.is_empty() {
         return None;
     }
-    let attachments =
-        m.attachments.into_iter().map(|a| Attachment { name: clean_name(&a.name), ..a }).collect();
+    let attachments = m
+        .attachments
+        .into_iter()
+        .map(|a| Attachment { name: clean_file_name(&a.name), ..a })
+        .collect();
     let reply_to = m.reply_to.map(|r| ReplyRef { excerpt: clean_text(&r.excerpt), ..r });
     Some(WireMessage { text, attachments, reply_to, ..m })
+}
+
+/// A file name that is safe to show. A long one is shortened before its extension.
+pub fn clean_file_name(name: &str) -> String {
+    let short = clean_name(name);
+    let ext = match name.trim().rsplit_once('.') {
+        Some((_, e)) if (1..=8).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()) => e,
+        _ => return short,
+    };
+    if short.ends_with(&format!(".{ext}")) {
+        return short;
+    }
+    let stem: String = short.chars().take(MAX_NAME_CHARS - ext.len() - 2).collect();
+    format!("{stem}….{ext}")
 }
 
 /// A group as a peer describes it, or `None` if it breaks the rules.
@@ -315,6 +345,24 @@ pub mod tests {
         let m = WireMessage { attachments: vec![named], ..message("") };
         let name = &clean_message(m).unwrap().attachments[0].name;
         assert!(name.len() <= 255 && name.starts_with("abab"), "{name}");
+    }
+
+    #[test]
+    fn long_file_names_keep_their_extension() {
+        let long = format!("{}.gif", "a".repeat(80));
+        let name = clean_file_name(&long);
+        assert_eq!(name.chars().count(), MAX_NAME_CHARS);
+        assert!(name.ends_with("a….gif"), "{name}");
+        assert_eq!(file_extension(&name, AttachmentKind::Image), "gif");
+        let m = WireMessage {
+            attachments: vec![Attachment { name: long, ..attachment(AttachmentKind::Image, 1) }],
+            ..message("")
+        };
+        assert_eq!(clean_message(m).unwrap().attachments[0].name, name);
+        for same in ["cat.png", "cat", ".png", "a.b c", "x.toolongtobeone"] {
+            assert_eq!(clean_file_name(same), same);
+        }
+        assert_eq!(clean_file_name(&"b".repeat(80)), "b".repeat(MAX_NAME_CHARS));
     }
 
     #[test]

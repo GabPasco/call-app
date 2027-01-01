@@ -115,6 +115,9 @@ pub struct Conversation {
     /// Older messages exist on disk ([`ChatCommand::LoadOlder`]).
     pub has_older: bool,
     pub unread: usize,
+    /// Files of messages being sent here that are still being checked and copied. The
+    /// messages appear once that is done.
+    pub preparing: usize,
     pub last_activity_ms: i64,
     /// We left (or were removed from) this group: read-only.
     pub left: bool,
