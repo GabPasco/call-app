@@ -330,6 +330,14 @@ pub fn receive(
     let version = Version::of(&info);
     let group = match slot {
         Some(g) if has(&g.info, from) => g,
+        // They left and told us so before: our answer got lost.
+        Some(g)
+            if !g.left
+                && !has(&info, from)
+                && g.synced.get(from).is_some_and(|known| *known >= version) =>
+        {
+            return Receipt::Known;
+        }
         // New to us, or a group we left that lives on with people we don't know.
         Some(Group { left: false, .. }) => return Receipt::Refused,
         slot => {
@@ -687,6 +695,29 @@ mod tests {
         net.settle();
         assert_eq!(net.ids(), ["a", "b", "c"]);
         assert_eq!(net.agreed().name, "Three");
+    }
+
+    #[test]
+    fn someone_who_left_is_answered_again() {
+        let mut net = Net::new(&["a", "b", "c", "x"], &["a", "b", "c"]);
+        net.edit("b", Edit::Leave);
+        let left = net.group("b").info.clone();
+        assert!(matches!(net.send("b", "a"), Some(Receipt::Updated { .. })));
+        let now = net.0["a"].clone();
+        let mut say = |info: &GroupInfo, from: &str| {
+            let r = receive(net.0.get_mut("a").unwrap(), info.clone(), from, "a", true);
+            assert_eq!(net.0["a"], now);
+            r
+        };
+        // The answer was lost, so they say it again.
+        assert_eq!(say(&left, "b"), Receipt::Known);
+        // Nothing else they say counts any more, nor does it from someone never in it.
+        let renamed = GroupInfo { name: "Mine".into(), revision: left.revision + 1, ..left.clone() };
+        assert_eq!(say(&renamed, "b"), Receipt::Refused);
+        let mut back = left.clone();
+        back.members.push(member("b"));
+        assert_eq!(say(&back, "b"), Receipt::Refused);
+        assert_eq!(say(&left, "x"), Receipt::Refused);
     }
 
     #[test]

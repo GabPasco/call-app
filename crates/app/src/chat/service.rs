@@ -63,9 +63,9 @@ const MAX_SEEN: usize = 256;
 const MAX_EXTRA_SOURCES: usize = 3;
 /// A file is given up after each of its authors failed to send it this often, or after we
 /// failed to write it this often.
-const MAX_STRIKES: u32 = 3;
+pub(super) const MAX_STRIKES: u32 = 3;
 /// A transfer that has been silent for this long makes way for another one.
-const STALL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+pub(super) const STALL: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 15 });
 /// Groups we left and deleted that are remembered.
 const MAX_DEPARTED: usize = 200;
 /// How often we tell one person, per link, that we left a group after all.
@@ -75,7 +75,7 @@ const MORE_WAITING: &str = "More messages are waiting. Open this chat or reply t
 /// Least time between two rounds of updating names everywhere.
 const NAMES_INTERVAL: Duration = Duration::from_secs(1);
 /// How long closing waits for files being attached and messages being saved.
-const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
+pub(super) const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
 /// A link nobody needs is closed after this long without use.
 const IDLE_LINK: Duration = Duration::from_secs(10 * 60);
 /// People of recent conversations to say hello to when coming online, so that what they
@@ -87,7 +87,7 @@ const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
 /// without ever listening.
 const MAX_BACKLOG: usize = 4096;
 /// Minor changes are saved together.
-const SAVE_DELAY: Duration = Duration::from_secs(1);
+pub(super) const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// How often download progress reaches the UI.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 /// Least time between two message sounds.
@@ -106,6 +106,8 @@ pub struct Host {
     pub cue: Box<dyn Fn() + Send + Sync>,
     /// [`crate::attach::prepare`].
     pub prepare: fn(&Path) -> Result<Attachment>,
+    /// [`CLOSE_PATIENCE`].
+    pub close_patience: Duration,
 }
 
 /// Requests other than the UI's.
@@ -186,7 +188,7 @@ pub async fn run<T: Transport>(
     }
     s.on_node(None);
     s.closing = true;
-    let deadline = tokio::time::Instant::now() + CLOSE_PATIENCE;
+    let deadline = tokio::time::Instant::now() + s.host.close_patience;
     while !(s.sends.is_empty() && s.unsaved.is_empty())
         && let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await
     {
@@ -358,6 +360,8 @@ struct Download {
 struct Running {
     run: u64,
     source: Source,
+    /// The link it was asked on ([`Connected::key`]).
+    link: u64,
     task: AbortHandle,
     /// Bytes that were there before. Unknown (the largest number) until it gets going.
     from: Arc<AtomicU64>,
@@ -1433,14 +1437,14 @@ impl<T: Transport> Service<T> {
     // ------------------------------------------------------------ receiving
 
     fn on_message(&mut self, peer: &str, m: WireMessage) {
-        let id = match m.target {
-            ChatTarget::Direct if self.may_contact(peer) => ConversationId::Direct(peer.into()),
-            ChatTarget::Group(g)
-                if self.groups.get(&g).is_some_and(|g| !g.left && has(&g.info, peer)) =>
-            {
-                ConversationId::Group(g)
+        let (id, welcome) = match m.target {
+            ChatTarget::Direct => {
+                (ConversationId::Direct(peer.into()), self.may_contact(peer))
             }
-            _ => return self.refused(peer, "a message"),
+            ChatTarget::Group(g) => (
+                ConversationId::Group(g),
+                self.groups.get(&g).is_some_and(|g| !g.left && has(&g.info, peer)),
+            ),
         };
         let key = (peer.to_string(), m.id);
         let Some(person) = self.people.get(peer) else { return };
@@ -1450,10 +1454,14 @@ impl<T: Transport> Service<T> {
             });
         if known {
             // Our answer got lost. (If it isn't on disk yet, that answer is still to come.)
+            // They may have left the group since: they wait for it all the same.
             if !self.unsaved.contains(&key) {
                 self.send_frame(peer, ChatFrame::Received(vec![m.id]));
             }
             return;
+        }
+        if !welcome {
+            return self.refused(peer, "a message");
         }
         let Some(m) = clean_message(m) else {
             tracing::debug!("ignoring a bad message from {}", short_id(peer));
@@ -2295,12 +2303,12 @@ impl<T: Transport> Service<T> {
     }
 
     /// Who to ask for a file now.
-    fn pick_source(&self, blob: &SavedBlob) -> Option<(Source, T::Link)> {
+    fn pick_source(&self, blob: &SavedBlob) -> Option<(Source, u64, T::Link)> {
         self.pick_source_but(blob, None)
     }
 
     /// The same, other than `not`.
-    fn pick_source_but(&self, blob: &SavedBlob, not: Option<&Source>) -> Option<(Source, T::Link)> {
+    fn pick_source_but(&self, blob: &SavedBlob, not: Option<&Source>) -> Option<(Source, u64, T::Link)> {
         let d = self.downloads.get(&blob.hash);
         let largest = blob.wanted.unwrap_or(0);
         self.sources(blob)
@@ -2314,7 +2322,7 @@ impl<T: Transport> Service<T> {
             })
             .find_map(|s| {
                 let l = self.people.get(&s.peer)?.link.as_ref()?;
-                Some((s, l.link.clone()))
+                Some((s, l.key, l.link.clone()))
             })
     }
 
@@ -2426,7 +2434,7 @@ impl<T: Transport> Service<T> {
                 continue;
             }
             d.retry_at = None;
-            let Some((source, link)) = source else {
+            let Some((source, key, link)) = source else {
                 if !d.tried.is_empty() {
                     // Nobody here has it right now.
                     d.tried.clear();
@@ -2451,7 +2459,7 @@ impl<T: Transport> Service<T> {
                 let _ = tx.send(Internal::Fetched { hash, run, result });
             });
             let (task, moved_at) = (task.abort_handle(), self.now);
-            d.running = Some(Running { run, source, task, from, moved_at });
+            d.running = Some(Running { run, source, link: key, task, from, moved_at });
             self.refresh_file(&hash);
         }
     }
@@ -2504,11 +2512,12 @@ impl<T: Transport> Service<T> {
                     }
                     return self.refresh_file(&hash);
                 }
-                let online = self
-                    .people
-                    .get(peer)
-                    .and_then(|p| p.link.as_ref())
-                    .is_some_and(|l| !l.link.is_closed());
+                let link = self.people.get(peer).and_then(|p| p.link.as_ref());
+                if link.is_some_and(|l| l.key != r.link) {
+                    // It ended with the link, and they are back already: ask again.
+                    return self.refresh_file(&hash);
+                }
+                let online = link.is_some_and(|l| !l.link.is_closed());
                 let busy = matches!(e.downcast_ref(), Some(FetchError::Busy));
                 let authors: BTreeSet<&String> =
                     blob.refs.iter().map(|r| &r.author).filter(|a| **a != self.me).collect();

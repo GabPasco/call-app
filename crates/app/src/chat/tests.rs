@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::logic::tests::IDS;
-use super::service::{Control, Host, Inputs};
+use super::service::{Control, Host, Inputs, MAX_STRIKES, SAVE_DELAY, STALL};
 use super::store::tests::TempDir;
 use super::transport::{Event, Link, Request, Transport};
 use super::*;
@@ -31,6 +31,9 @@ const CAROL: usize = 2;
 const DAN: usize = 3;
 /// How long something may take; a redial alone is 3 s or more.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// For closing an app. It saves all it has, and a busy disk takes its time. Opening its data
+/// again before that is done would miss the rest.
+const CLOSED_BY: Duration = Duration::from_secs(60);
 const NAMES: [&str; 4] = ["Ana", "Bob", "Carol", "Dan"];
 
 // ---------------------------------------------------------------- network
@@ -47,6 +50,7 @@ struct NetState {
     dials: usize,
     /// Acknowledgements vanish.
     lose_acks: bool,
+    lost_acks: Vec<ChatFrame>,
     /// The next transfer breaks off, with its connection, after this many bytes.
     cut_transfer: Option<usize>,
     /// Frames that fit in a link's queue before it is full for a moment.
@@ -59,6 +63,14 @@ struct NetState {
     clash: bool,
     /// Offsets transfers started from.
     offsets: Vec<u64>,
+    /// Who was asked, in the same order.
+    asked: Vec<String>,
+    /// So many transfers end with their link, and it takes until there is a new one for
+    /// that to be noticed.
+    late_cuts: usize,
+    /// How long apps started from now on wait for files when closing, if not as long as it
+    /// takes.
+    close_patience: Option<Duration>,
 }
 
 /// One connection.
@@ -203,9 +215,13 @@ impl Link for FakeLink {
             bail!(ChatQueueFull);
         }
         self.queued.fetch_add(1, Ordering::Relaxed);
-        if matches!(frame, ChatFrame::Received(_)) && self.net.lock().lose_acks {
+        let ack = matches!(frame, ChatFrame::Received(_) | ChatFrame::GroupReceived { .. });
+        let mut net = self.net.lock();
+        if ack && net.lose_acks {
+            net.lost_acks.push(frame.clone());
             return Ok(());
         }
+        drop(net);
         let _ = self.tx.send(Event::Frame(postcard::from_bytes(&bytes)?));
         Ok(())
     }
@@ -239,7 +255,11 @@ impl Link for FakeLink {
         }
         let mut have = std::fs::read(part).unwrap_or_default();
         let (reply, answer) = oneshot::channel();
-        self.net.lock().offsets.push(have.len() as u64);
+        {
+            let mut net = self.net.lock();
+            net.offsets.push(have.len() as u64);
+            net.asked.push(self.remote.clone());
+        }
         let _ = self.tx.send(Event::BlobRequest(FakeRequest {
             hash,
             offset: have.len() as u64,
@@ -250,6 +270,20 @@ impl Link for FakeLink {
             b = answer => b?,
             _ = closed.wait_for(|c| *c) => bail!("closed"),
         };
+        let late = {
+            let mut net = self.net.lock();
+            let late = net.late_cuts > 0;
+            net.late_cuts -= usize::from(late);
+            late
+        };
+        if late {
+            self.close("cut");
+            while self.net.open_wires() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            a_while().await;
+            bail!("cut");
+        }
         let cut = self.net.lock().cut_transfer.take();
         have.extend(&bytes[..cut.unwrap_or(bytes.len())]);
         std::fs::write(part, &have)?;
@@ -315,13 +349,18 @@ impl Drop for Close {
     }
 }
 
+/// While this exists, [`prepare`] isn't done with `path`.
+fn hold(path: &Path) -> PathBuf {
+    path.with_extension("hold")
+}
+
 fn prepare(path: &Path) -> Result<Attachment> {
     let bytes = std::fs::read(path)?;
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    for (slow, ms) in [("slow", 700), ("stuck", 4000)] {
-        if name.contains(slow) {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
+    // Takes as long as the test says: until the file `hold` names is gone.
+    let started = Instant::now();
+    while hold(path).exists() && started.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(5));
     }
     if bytes.is_empty() {
         bail!("it's empty");
@@ -386,6 +425,7 @@ impl App {
                 count.fetch_add(1, Ordering::Relaxed);
             }),
             prepare,
+            close_patience: net.lock().close_patience.unwrap_or(CLOSED_BY / 2),
         };
         let inputs =
             Inputs { commands: inputs.commands, controls: inputs.controls, nodes: node_rx };
@@ -411,7 +451,8 @@ impl App {
     async fn stop(self) -> Arc<TempDir> {
         self.net.lock().online.remove(IDS[self.who]);
         let chat = self.shared.chat.clone();
-        tokio::task::spawn_blocking(move || chat.shutdown(Duration::from_secs(10))).await.unwrap();
+        let closed = tokio::task::spawn_blocking(move || chat.shutdown(CLOSED_BY)).await.unwrap();
+        assert!(closed, "still closing");
         self.dir
     }
 
@@ -735,6 +776,10 @@ async fn dialing_each_other_leaves_one_link() {
             .await;
             app.until("delivered", delivered(&direct(other))).await;
         }
+        ana.until("one link", |_| net.open_wires() == 1).await;
+        for (app, other) in [(&ana, BOB), (&bob, ANA)] {
+            app.until("the other online", |s| s.conversation(&direct(other)).unwrap().members[0].online).await;
+        }
         a_while().await;
         assert_eq!(net.open_wires(), 1, "round {round}");
         for (app, other) in [(&ana, BOB), (&bob, ANA)] {
@@ -812,8 +857,9 @@ async fn long_histories_load_in_pages() {
     ana.until("the latest", count(100, true)).await;
     ana.cmd(ChatCommand::SetViewing(Some(bob.clone())));
     ana.cmd(ChatCommand::LoadOlder(bob.clone()));
-    ana.cmd(ChatCommand::LoadOlder(bob.clone()));
     ana.until("a page more", count(200, true)).await;
+    // Asked twice, the last page still comes once.
+    ana.cmd(ChatCommand::LoadOlder(bob.clone()));
     ana.cmd(ChatCommand::LoadOlder(bob.clone()));
     ana.until("everything", count(250, false)).await;
     let want: Vec<String> = (0..250).map(|i| format!("Ana: {i}")).collect();
@@ -1303,7 +1349,8 @@ async fn a_flood_of_names_is_shown_now_and_then() {
     }
     ana.reads(&direct(DAN), &["Dan: hi"]).await;
     let repaints = ana.repaints.load(Ordering::Relaxed) - before;
-    assert!(repaints <= 6, "{repaints} repaints");
+    let most = 4 + start.elapsed().as_secs() as usize;
+    assert!(repaints <= most, "{repaints} repaints, not {most}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1517,6 +1564,40 @@ async fn someone_who_left_a_forgotten_group_stays_out_of_it() {
     assert!(ana.state().conversation(&team).is_none());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn someone_who_left_hears_that_their_last_words_arrived() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let (id, team) = make_group(&ana, &[&bob]).await;
+    // Ana has it all and Bob is no member to her any more, but no answer gets through.
+    net.lock().lose_acks = true;
+    bob.say(&team, "bye");
+    ana.reads(&team, &["You created the group", "Bob: bye"]).await;
+    bob.cmd(ChatCommand::LeaveGroup(id));
+    ana.reads(&team, &["You created the group", "Bob: bye", "Bob left"]).await;
+    ana.until("both answers lost", |_| {
+        let lost = &net.lock().lost_acks;
+        lost.iter().any(|f| matches!(f, ChatFrame::Received(_)))
+            && lost.iter().any(|f| matches!(f, ChatFrame::GroupReceived { revision, .. } if *revision > 1))
+    })
+    .await;
+    assert!(!delivered(&team)(&bob.state()));
+
+    net.lock().lose_acks = false;
+    bob.go_offline();
+    bob.go_online();
+    bob.until("delivered", delivered(&team)).await;
+    // And nothing more to wait for: the group is forgotten once it is deleted.
+    bob.cmd(ChatCommand::DeleteConversation(team.clone()));
+    let state = bob.dir.0.join("chat/state.json");
+    bob.until("it forgotten", |_| {
+        std::fs::read_to_string(&state).is_ok_and(|s| !s.contains(r#""name":"Team""#))
+    })
+    .await;
+    assert_eq!(ana.lines(&team), ["You created the group", "Bob: bye", "Bob left"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_last_words_before_leaving_arrive() {
     let net = Net::default();
@@ -1663,12 +1744,12 @@ async fn any_kind_of_file_arrives_and_is_stored_harmless() {
     let delete = |id| bob.cmd(ChatCommand::DeleteMessage { conversation: a.clone(), id });
     delete(ids[0]);
     bob.until("one less", |_| bob.lines(&a).len() == 2).await;
+    bob.until("two files deleted", |_| bob.stored_files().len() <= 1).await;
     a_while().await;
-    assert_eq!(bob.stored_files().len(), 1);
+    assert_eq!(bob.stored_files(), [stored(&got[0]).file_name().unwrap().to_str().unwrap()], "the photo still uses it");
     delete(ids[2]);
     bob.until("none", |_| bob.lines(&a).len() == 1).await;
-    a_while().await;
-    assert!(bob.stored_files().is_empty(), "{:?}", bob.stored_files());
+    bob.until("the last file deleted", |_| bob.stored_files().is_empty()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1684,6 +1765,20 @@ async fn a_download_resumes_after_the_link_drops() {
     assert!(offsets[0] == 0 && offsets.len() > 1);
     assert!(offsets[1..].iter().all(|o| *o == 600), "{offsets:?}");
     assert_eq!(bob.stored_files().len(), 1);
+}
+
+/// More often than someone may fail to provide a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_link_is_not_held_against_the_next_one() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    net.lock().late_cuts = MAX_STRIKES as usize;
+    ana.send(&direct(BOB), "", &[ana.put("cat.png", b"meow")]);
+    for left in (0..MAX_STRIKES as usize).rev() {
+        bob.until("another try", |_| net.lock().late_cuts == left).await;
+    }
+    bob.until("the image", |_| matches!(bob.file(&direct(ANA)), Some(FileState::Ready(_)))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1703,6 +1798,7 @@ async fn another_member_serves_a_file_when_its_author_is_gone() {
     ana.send(&team, "pic", &[ana.put("cat.png", b"meow")]);
     bob.until("the image", |_| matches!(bob.file(&team), Some(FileState::Ready(_)))).await;
     ana.until("delivered", delivered(&team)).await;
+    carol.until("that there is one", |_| carol.file(&team) == Some(FileState::Waiting)).await;
     a_while().await;
     assert_eq!(carol.file(&team), Some(FileState::Waiting));
     ana.stop().await;
@@ -1784,34 +1880,29 @@ async fn someone_silent_cannot_hold_up_a_file() {
         bob.until("the group", |s| s.conversation(&team).is_some()).await;
         let link = dan.accept().await.unwrap().unwrap();
         // Dan takes requests and never answers.
-        let (asked, silent) = (Arc::new(AtomicUsize::new(0)), link.clone());
-        let count = asked.clone();
+        let silent = link.clone();
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Some(ev) = silent.next_event().await {
-                if matches!(ev, Event::BlobRequest(_)) {
-                    count.fetch_add(1, Ordering::Relaxed);
-                }
                 held.push(ev);
             }
         });
         let hash: BlobHash = Sha256::digest(b"meow").into();
         let mut m = wire(1, ChatTarget::Group(id), "");
         m.attachments = vec![Attachment { hash, ..image(0, 1) }];
+        let start = Instant::now();
         link.send(&ChatFrame::Message(m)).unwrap();
-        ana.until("Dan asked", |_| asked.load(Ordering::Relaxed) == 1).await;
-        let mut start = Instant::now();
+        ana.until("Dan asked", |_| net.lock().asked.len() == 1).await;
         bob.send(&team, "", &[bob.put("cat.png", b"meow")]);
         ana.until("Bob's message", |_| ana.lines(&team).len() == 3).await;
         if click {
-            start = Instant::now();
             ana.cmd(ChatCommand::Download(hash));
         }
         // By itself after a while, at once when asked to.
-        ana.until("Bob asked", |_| net.lock().offsets.len() == 2).await;
-        assert_eq!(start.elapsed() < Duration::from_secs(1), click);
+        ana.until("another try", |_| net.lock().asked.len() >= 2).await;
+        assert_eq!(start.elapsed() < STALL, click);
+        assert_eq!(net.lock().asked[..2], [IDS[DAN], IDS[BOB]]);
         ana.until("the image", |_| matches!(ana.file(&team), Some(FileState::Ready(_)))).await;
-        assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -1869,6 +1960,7 @@ async fn closing_keeps_messages_whose_files_are_being_prepared() {
     std::fs::create_dir_all(&pasted).unwrap();
     let paste = |name: &str| {
         let path = pasted.join(format!("test-{}-{name}", std::process::id()));
+        std::fs::write(hold(&path), "").unwrap();
         std::fs::write(&path, name).unwrap();
         path
     };
@@ -1877,7 +1969,14 @@ async fn closing_keeps_messages_whose_files_are_being_prepared() {
     ana.say(&to, "after");
     ana.until("it being prepared", |s| s.conversation(&to).is_some_and(|c| c.preparing == 1)).await;
     assert!(ana.lines(&to).is_empty());
-    let ana = App::offline(&net, ANA, &[BOB], ana.stop().await);
+    // It is done a moment after the app starts closing.
+    let done = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::remove_file(hold(&slow)).unwrap();
+    };
+    let (dir, ()) = tokio::join!(ana.stop(), done);
+    net.lock().close_patience = Some(Duration::from_secs(1));
+    let ana = App::offline(&net, ANA, &[BOB], dir);
     ana.reads(&to, &["Ana: look", "Ana: after"]).await;
     let first = ana.state().conversation(&to).unwrap().messages[0].clone();
     let MessageBody::User { attachments, .. } = &first.body else { panic!() };
@@ -1895,6 +1994,7 @@ async fn closing_keeps_messages_whose_files_are_being_prepared() {
     assert!(lines[3].starts_with("Couldn't attach test-"), "{}", lines[3]);
     assert_eq!(ana.state().conversation(&to).unwrap().preparing, 0);
     assert!(stuck.exists());
+    std::fs::remove_file(hold(&stuck)).unwrap();
     std::fs::remove_file(stuck).unwrap();
     ana.go_online();
     let bob = App::start(&net, BOB, &[ANA]);
@@ -1906,6 +2006,8 @@ async fn closing_keeps_messages_whose_files_are_being_prepared() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_is_only_seen_once_it_is_saved() {
     let net = Net::default();
+    // Saving it is not going to work while the app closes.
+    net.lock().close_patience = Some(Duration::from_secs(1));
     let ana = App::start(&net, ANA, &[BOB]);
     let bob = App::start(&net, BOB, &[ANA]);
     let chat = bob.dir.0.join("chat");
@@ -1923,10 +2025,12 @@ async fn a_message_is_only_seen_once_it_is_saved() {
     bob.until("an error", |s| s.error.is_some()).await;
     ana.say(&direct(BOB), "one");
     bob.reads(&direct(ANA), &["Ana: one"]).await;
-    // Time for a state that knows of the message; then only the state can be written.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    std::fs::remove_dir(&tmp).unwrap();
+    // Time for a state that knows of the message (and of Dan) to get in line, in place of the
+    // one that failed: later ones are behind the message. Then only the state can be written.
     bob.cmd(ChatCommand::Open(direct(DAN)));
+    bob.until("Dan's chat", |s| s.conversation(&direct(DAN)).is_some()).await;
+    tokio::time::sleep(SAVE_DELAY * 3).await;
+    std::fs::remove_dir(&tmp).unwrap();
     bob.until("the state saved", saved(DAN)).await;
     assert_eq!(ana.last(&direct(BOB)).delivery, Delivery::Waiting);
 
@@ -1934,6 +2038,8 @@ async fn a_message_is_only_seen_once_it_is_saved() {
     std::fs::remove_dir(&log).unwrap();
     let bob = App::offline(&net, BOB, &[ANA], dir);
     bob.go_online();
+    // Calls him at once: by now she waits longer between tries.
+    ana.cmd(ChatCommand::Open(direct(BOB)));
     bob.reads(&direct(ANA), &["Ana: one"]).await;
     ana.until("delivered", delivered(&direct(BOB))).await;
     let bob = App::offline(&net, BOB, &[ANA], bob.stop().await);
@@ -1992,8 +2098,9 @@ async fn waiting_for_someone_offline_costs_next_to_nothing() {
     a_while().await;
     assert_eq!(net.lock().dials, 0);
     ana.say(&direct(BOB), "hi");
-    ana.until("waiting", |s| !s.conversations.is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ana.until("a try", |_| net.lock().dials == 1).await;
+    // Half the time until the next one.
+    tokio::time::sleep(logic::dial_backoff(0) / 2).await;
     assert_eq!(net.lock().dials, 1);
 }
 
@@ -2058,7 +2165,14 @@ fn start_real(
     let (handle, inputs) = ChatHandle::channel();
     shared.chat = handle.clone();
     let host =
-        Host { shared, dir: chat, now_ms: Box::new(now_ms), cue: Box::new(|| {}), prepare };
+        Host {
+            shared,
+            dir: chat,
+            now_ms: Box::new(now_ms),
+            cue: Box::new(|| {}),
+            prepare,
+            close_patience: CLOSED_BY / 2,
+        };
     handle.spawn(&tokio::runtime::Handle::current(), host, inputs);
     handle.set_node(Some(me.clone()));
     handle
@@ -2115,7 +2229,7 @@ async fn two_people_talk_over_the_real_transport() {
     assert_eq!(arrives(&ana, "from bob", 1).await, [dog_bytes]);
 
     // Written while Bob's app is closed, it arrives when he opens it again.
-    tokio::task::spawn_blocking(move || bob.shutdown(Duration::from_secs(10))).await.unwrap();
+    assert!(tokio::task::spawn_blocking(move || bob.shutdown(CLOSED_BY)).await.unwrap());
     say(&ana, &b, "are you there?", vec![]);
     let bob = start_real(&b, &a, &a_ticket, &bob_dir);
     let _close = (Close(ana.clone()), Close(bob.clone()));

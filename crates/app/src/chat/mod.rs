@@ -238,6 +238,7 @@ impl ChatHandle {
             now_ms: Box::new(now_ms),
             cue: Box::new(move || cue.play_message_sound()),
             prepare: crate::attach::prepare,
+            close_patience: service::CLOSE_PATIENCE,
         };
         handle.spawn(rt, host, inputs);
         handle
@@ -300,13 +301,16 @@ impl ChatHandle {
     }
 
     /// Stop the service and wait (at most `timeout`) until everything is saved.
-    pub fn shutdown(&self, timeout: Duration) {
+    /// `false` if it is still not done.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
         let _ = self.control.send(Control::Shutdown);
         if let Some(done) = lock(&self.done).take()
             && done.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         {
             tracing::warn!("the chat service did not stop in time");
+            return false;
         }
+        true
     }
 }
 
