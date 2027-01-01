@@ -309,6 +309,8 @@ pub struct App {
     devices_gen: u64,
     // Calls
     incoming_since: Option<Instant>,
+    /// When something was last typed, anywhere in the app.
+    typed_at: Option<Instant>,
     sources: Loader<Vec<call_video::CaptureSource>>,
     /// The source highlighted in the picker, shared on "Share".
     picker_selected: Option<call_video::CaptureSource>,
@@ -422,6 +424,7 @@ impl App {
             devices: Arc::default(),
             devices_gen: 0,
             incoming_since: None,
+            typed_at: None,
             sources: Loader::default(),
             picker_selected: None,
             picker_draft,
@@ -750,6 +753,15 @@ impl App {
     }
 }
 
+/// Writing text, as opposed to shortcuts and moving around.
+fn is_typing(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Text(_) | egui::Event::Ime(_) => true,
+        egui::Event::Key { key, pressed, .. } => *pressed && *key == Key::Backspace,
+        _ => false,
+    }
+}
+
 /// True when Esc has nothing else to close: no focused widget, no open menu. Read
 /// it before the screens run, since egui's menus close on Esc without consuming it.
 fn esc_is_free(ctx: &egui::Context) -> bool {
@@ -886,6 +898,9 @@ impl eframe::App for App {
         let state = self.shared.snapshot();
         self.poll_devices();
         self.sources.poll();
+        if ctx.input(|i| i.events.iter().any(is_typing)) {
+            self.typed_at = Some(Instant::now());
+        }
         self.shortcuts(&ctx, &state);
         self.begin_chat();
 

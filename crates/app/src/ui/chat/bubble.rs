@@ -1,6 +1,7 @@
 //! One message: laid out relative to its row's top left, then painted. Split so the
 //! list can measure a message without drawing it.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,8 +81,49 @@ pub fn bubble_fill(pal: &Palette, mine: bool, author: &str) -> Color32 {
 type Line = (Pos2, Arc<Galley>);
 
 struct Link {
+    bytes: Range<usize>,
     chars: Range<usize>,
-    url: String,
+}
+
+/// A message's text as it's shown, and the links in it.
+pub struct Body {
+    text: String,
+    links: Vec<Link>,
+}
+
+impl Body {
+    fn new(msg: &Message) -> Self {
+        let text = match &msg.body {
+            MessageBody::User { text, .. } => text::clean(text.trim_end()).into_owned(),
+            MessageBody::System(line) => text::one_liner(line),
+        };
+        let (mut bytes, mut chars) = (0, 0);
+        let links = text::find_links(&text)
+            .into_iter()
+            .map(|r| {
+                let start = chars + text[bytes..r.start].chars().count();
+                chars = start + text[r.clone()].chars().count();
+                bytes = r.end;
+                Link { bytes: r, chars: start..chars }
+            })
+            .collect();
+        Self { text, links }
+    }
+
+    fn url(&self, link: &Link) -> String {
+        self.text[link.bytes.clone()].to_string()
+    }
+}
+
+/// The bodies of a conversation's messages seen so far: what a message says doesn't
+/// change, so it's gone through once instead of every frame.
+#[derive(Default)]
+pub struct Bodies(HashMap<MessageId, Body>);
+
+impl Bodies {
+    pub fn of(&mut self, msg: &Message) -> &Body {
+        self.0.entry(msg.id).or_insert_with(|| Body::new(msg))
+    }
 }
 
 struct Quote {
@@ -108,7 +150,6 @@ struct Bubble {
     quote: Option<Quote>,
     media: Vec<Rect>,
     text: Option<Line>,
-    links: Vec<Link>,
     meta: Meta,
 }
 
@@ -120,7 +161,7 @@ pub struct Layout {
 }
 
 /// Place everything in a message's row, `width` wide.
-pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, row: &Row, width: f32) -> Layout {
+pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, body: &Body, row: &Row, width: f32) -> Layout {
     let pal = look.pal;
     let mut y = 0.0;
     let day = row.day.as_ref().map(|d| {
@@ -129,10 +170,10 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, row: &Row, width: 
         y = at.y + g.size().y + 8.0;
         (at, g)
     });
-    let (text, attachments, reply_to) = match &msg.body {
-        MessageBody::User { text, attachments, reply_to } => (text, attachments, reply_to),
-        MessageBody::System(line) => {
-            let job = centered(&text::one_liner(line), FontId::proportional(12.0), pal.weak, width - 48.0);
+    let (attachments, reply_to) = match &msg.body {
+        MessageBody::User { attachments, reply_to, .. } => (attachments, reply_to),
+        MessageBody::System(_) => {
+            let job = centered(&body.text, FontId::proportional(12.0), pal.weak, width - 48.0);
             let g = p.layout_job(job);
             let h = g.size().y;
             return Layout { height: y + h + 14.0, day, system: Some((pos2(width / 2.0, y + 7.0), g)), bubble: None };
@@ -149,13 +190,7 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, row: &Row, width: 
     // Text under pictures is as wide as they are.
     let max_inner = pictures.as_ref().map_or(max_inner, |(_, s)| s.x + 2.0 * (MEDIA_PAD - PAD.x));
 
-    let body = text::clean(text.trim_end());
-    let (text_g, links) = if body.is_empty() {
-        (None, Vec::new())
-    } else {
-        let (job, links) = text_job(pal, &body, max_inner);
-        (Some(p.layout_job(job)), links)
-    };
+    let text_g = (!body.text.is_empty()).then(|| p.layout_job(text_job(pal, body, max_inner)));
     let name = (theirs_in_group && row.first).then(|| {
         let color = name_color(pal, &msg.author);
         p.layout_job(kit::one_line(&text::one_liner(&msg.author_name), FontId::proportional(12.5), color, max_inner))
@@ -252,7 +287,7 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, row: &Row, width: 
         height: y,
         day,
         system: None,
-        bubble: Some(Bubble { rect, avatar, name, quote, media: cells, text, links, meta }),
+        bubble: Some(Bubble { rect, avatar, name, quote, media: cells, text, meta }),
     }
 }
 
@@ -262,24 +297,20 @@ fn centered(text: &str, font: FontId, color: Color32, width: f32) -> LayoutJob {
     job
 }
 
-fn text_job(pal: &Palette, body: &str, width: f32) -> (LayoutJob, Vec<Link>) {
+fn text_job(pal: &Palette, body: &Body, width: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = width.max(20.0);
     let plain = TextFormat::simple(FontId::proportional(TEXT_SIZE), pal.text);
     let mut link_format = TextFormat::simple(FontId::proportional(TEXT_SIZE), pal.accent_text);
     link_format.underline = Stroke::new(1.0, pal.accent_text.gamma_multiply(0.6));
-    let mut links = Vec::new();
     let mut at = 0;
-    for r in text::find_links(body) {
-        job.append(&body[at..r.start], 0.0, plain.clone());
-        job.append(&body[r.clone()], 0.0, link_format.clone());
-        let start = body[..r.start].chars().count();
-        let url = body[r.clone()].to_string();
-        links.push(Link { chars: start..start + url.chars().count(), url });
-        at = r.end;
+    for link in &body.links {
+        job.append(&body.text[at..link.bytes.start], 0.0, plain.clone());
+        job.append(&body.text[link.bytes.clone()], 0.0, link_format.clone());
+        at = link.bytes.end;
     }
-    job.append(&body[at..], 0.0, plain);
-    (job, links)
+    job.append(&body.text[at..], 0.0, plain);
+    job
 }
 
 /// The name and the excerpt of a quoted message, and an icon for its attachment.
@@ -335,6 +366,8 @@ pub struct Paint<'a> {
     pub confirm_delete: &'a mut Option<MessageId>,
     /// Some message's menu is open.
     pub menu_open: bool,
+    /// A file is being saved or copied; another has to wait.
+    pub file_busy: bool,
     /// Messages that are loaded, so quotes of others aren't offered as links.
     pub loaded: &'a dyn Fn(&MessageId) -> bool,
 }
@@ -347,6 +380,7 @@ pub fn paint(
     look: &Look,
     px: &mut Paint,
     msg: &Message,
+    body: &Body,
     row: &Row,
     layout: Layout,
     origin: Pos2,
@@ -364,8 +398,8 @@ pub fn paint(
         ui.painter().galley(pos + at, g, pal.weak);
     }
     let Some(b) = layout.bubble else { return };
-    let (texts, attachments) = match &msg.body {
-        MessageBody::User { text, attachments, .. } => (text, attachments),
+    let attachments = match &msg.body {
+        MessageBody::User { attachments, .. } => attachments,
         MessageBody::System(_) => return,
     };
     let rect = b.rect.translate(at);
@@ -375,10 +409,10 @@ pub fn paint(
     let mut resp = ui.interact(rect, id.with("bubble"), Sense::click());
     let who = if msg.mine { "You".to_string() } else { text::one_liner(&msg.author_name) };
     resp.widget_info(|| {
-        let what = if texts.trim().is_empty() {
+        let what = if body.text.is_empty() {
             text::attachments_label(&text::attachment_kinds(msg))
         } else {
-            text::clean(texts).into_owned()
+            body.text.clone()
         };
         WidgetInfo::labeled(Role::Label, true, format!("{who}, {}: {what}", text::time_of_day(msg.sent_at_ms)))
     });
@@ -451,12 +485,12 @@ pub fn paint(
         let pos = pos + at;
         let sense = Sense::click_and_drag() - Sense::FOCUSABLE;
         let tr = ui.interact(Rect::from_min_size(pos, g.size()), id.with("text"), sense);
-        let over = tr.hover_pos().and_then(|m| link_at(&g, &b.links, m - pos));
+        let over = tr.hover_pos().and_then(|m| link_at(&g, &body.links, m - pos));
         LabelSelectionState::label_text_selection(ui, &tr, pos, g, pal.text, Stroke::NONE);
         if let Some(link) = over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if tr.clicked() {
-                px.acts.push(Act::OpenLink(link.url.clone()));
+                px.acts.push(Act::OpenLink(body.url(link)));
             }
         }
         if tr.secondary_clicked() {
@@ -485,7 +519,7 @@ pub fn paint(
             }
         }
     }
-    menu(look, px, msg, texts, attachments, &b.links, &resp, target_id);
+    menu(look, px, msg, body, attachments, &resp, target_id);
 }
 
 /// The corners of a grid follow the bubble's; where pictures meet they're tight.
@@ -538,18 +572,17 @@ fn paint_meta(ui: &Ui, look: &Look, msg: &Message, meta: &Meta, at: Vec2, id: eg
     ui.interact(r.expand(3.0), id.with("meta"), Sense::hover()).on_hover_text(tip);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn menu(
     look: &Look,
     px: &mut Paint,
     msg: &Message,
-    body: &str,
+    body: &Body,
     attachments: &[AttachmentView],
-    links: &[Link],
     resp: &egui::Response,
     target_id: egui::Id,
 ) {
     let pal = look.pal;
+    let file_busy = px.file_busy;
     let open = kit::show_context_menu(resp, pal, 210.0, |ui| {
         let mut pick = |ui: &mut Ui, icon: Icon, label: &str, act: Act| {
             if kit::menu_item(ui, pal, Some(icon), label, pal.text).clicked() {
@@ -560,11 +593,11 @@ fn menu(
         if !look.conv.left {
             pick(ui, Icon::Reply, "Reply", Act::Reply(msg.id));
         }
-        if !body.trim().is_empty() {
-            pick(ui, Icon::Copy, "Copy text", Act::CopyText(text::clean(body).into_owned()));
+        if !body.text.is_empty() {
+            pick(ui, Icon::Copy, "Copy text", Act::CopyText(body.text.clone()));
         }
-        if let Some(link) = links.first() {
-            pick(ui, Icon::Copy, "Copy link", Act::CopyText(link.url.clone()));
+        if let Some(link) = body.links.first() {
+            pick(ui, Icon::Copy, "Copy link", Act::CopyText(body.url(link)));
         }
         let target = ui.data(|d| d.get_temp::<usize>(target_id)).unwrap_or(0);
         if let Some(att) = attachments.get(target).or(attachments.first()) {
@@ -574,9 +607,11 @@ fn menu(
                 FileState::Ready(path) => {
                     let show = if att.meta.kind == AttachmentKind::Video { Icon::Play } else { Icon::Photo };
                     pick(ui, show, &format!("Open {kind}"), Act::View(msg.id, i));
-                    pick(ui, Icon::Copy, &format!("Copy {kind}"), Act::CopyFile(path.clone()));
-                    let name = att.meta.name.clone();
-                    pick(ui, Icon::Download, "Save as…", Act::SaveAs { path: path.clone(), name });
+                    ui.add_enabled_ui(!file_busy, |ui| {
+                        pick(ui, Icon::Copy, &format!("Copy {kind}"), Act::CopyFile(path.clone()));
+                        let name = att.meta.name.clone();
+                        pick(ui, Icon::Download, "Save as…", Act::SaveAs { path: path.clone(), name });
+                    });
                 }
                 state => match media::cell_action(state) {
                     CellAction::Cancel => {

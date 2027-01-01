@@ -859,9 +859,6 @@ fn nothing_in_the_chats_runs_off_the_sides() {
         });
         let chats = awkward_chats();
         let conv = chats.conversations[0].clone();
-        let mut titled = (*conv).clone();
-        // Text fields scroll long text on purpose.
-        titled.title = "Group".into();
         rig.app.shared.chat.set_state(chats);
         let sheets = [
             ActiveSheet::None,
@@ -875,12 +872,16 @@ fn nothing_in_the_chats_runs_off_the_sides() {
                 for sheet in &sheets {
                     for list in [false, true] {
                         rig.app.active_sheet = ActiveSheet::None;
-                        rig.app.show_for_test(in_call, (!list).then(|| group.clone()), &titled);
+                        rig.app.show_for_test(in_call, (!list).then(|| group.clone()), &conv);
                         rig.app.active_sheet = sheet.clone();
                         let (texts, _) = rig.run(vec2(w, h), vec![]);
                         assert_eq!(rig.app.active_sheet, *sheet);
                         let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h) + chrome_extra());
-                        let cut = cut_off(&texts, screen);
+                        let mut cut = cut_off(&texts, screen);
+                        if matches!(sheet, ActiveSheet::GroupInfo(_)) {
+                            // The name's field scrolls long text on purpose.
+                            cut.retain(|(t, ..)| t != conv.title.trim_end());
+                        }
                         assert!(cut.is_empty(), "call {in_call}, {sheet:?}, list {list} at {w}x{h}: cut off {cut:#?}");
                     }
                 }

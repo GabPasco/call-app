@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use super::{empty_art, paint_conversation_avatar, text};
 use crate::call::UiState;
-use crate::chat::{ChatCommand, ChatState, Conversation, ConversationId};
+use crate::chat::{ChatState, Conversation, ConversationId};
 use crate::ui::kit::{self, Palette, Tone};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{ActiveSheet, App};
@@ -227,11 +227,7 @@ impl App {
             .on_hover_text("Its messages and files go from this device only.");
         if del.clicked() {
             if sure {
-                self.send_chat(ChatCommand::DeleteConversation(conv.id.clone()));
-                self.chat.drafts.remove(&conv.id);
-                if self.chat.current.as_ref() == Some(&conv.id) {
-                    self.chat.current = None;
-                }
+                self.delete_chat(&conv.id);
                 self.chat.confirm_delete_chat = None;
                 ui.close();
             } else {

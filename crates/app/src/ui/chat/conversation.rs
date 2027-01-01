@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use super::bubble::{self, Act, Look};
+use super::group::Rename;
 use super::{ChatUi, paint_conversation_avatar, text, thread};
 use crate::attach;
 use crate::call::logic::normalize_target;
@@ -247,17 +248,18 @@ impl App {
         let ctx = ui.ctx().clone();
         let covered = self.active_sheet.is_open();
         let still = self.reduce_motion();
-        let ChatUi { thread, images, glow, confirm_delete, .. } = &mut self.chat;
+        let file_busy = self.chat.file_job.loading;
+        let ChatUi { thread, bodies, images, glow, confirm_delete, .. } = &mut self.chat;
         let look = Look { pal, conv, my_id: state.my_id.as_deref().unwrap_or("") };
         let width = area.width() - 2.0 * bubble::SIDE;
         let view_h = area.height();
         let painter = ui.painter().clone();
-        let measure = |msg: &crate::chat::Message, row: &thread::Row| {
-            bubble::lay_out(&painter, &look, msg, row, width).height
+        let mut measure = |msg: &crate::chat::Message, row: &thread::Row| {
+            bubble::lay_out(&painter, &look, msg, bodies.of(msg), row, width).height
         };
 
         thread.update(conv, width, text::local_day(text::now_ms()));
-        let mut offset = thread.settle(view_h, measure);
+        let mut offset = thread.settle(view_h, &mut measure);
         // Page keys move through the messages, also while typing.
         if !covered && !egui::Popup::is_any_open(&ctx) {
             let pages = ctx.input_mut(|i| {
@@ -267,7 +269,7 @@ impl App {
             if pages != 0.0 {
                 let max = (thread.total() - view_h).max(0.0);
                 thread.scrolled_to((offset + pages * view_h * 0.85).clamp(0.0, max), view_h);
-                offset = thread.settle(view_h, measure);
+                offset = thread.settle(view_h, &mut measure);
             }
         }
 
@@ -294,25 +296,36 @@ impl App {
             .show_viewport(ui, |ui, view| {
                 let origin = ui.min_rect().left_top() + vec2(bubble::SIDE, pad);
                 ui.allocate_space(vec2(area.width(), total));
+                // Apart, so that the rows add nothing to the height just taken: with more
+                // below, the end would never be reached and stay faded.
+                let ui = &mut ui.new_child(UiBuilder::new().id_salt("rows").max_rect(ui.max_rect()));
                 if conv.has_older && view.top() < thread::OLDER_H {
                     let at = pos2(area.center().x, origin.y + thread::OLDER_H / 2.0);
                     let font = FontId::proportional(12.0);
                     ui.painter().text(at, egui::Align2::CENTER_CENTER, "Loading older messages…", font, pal.weak);
                 }
                 let loaded = |id: &call_proto::chat::MessageId| thread.has(id);
-                let mut px =
-                    bubble::Paint { images, acts: &mut acts, confirm_delete, menu_open: false, loaded: &loaded };
+                let mut px = bubble::Paint {
+                    images,
+                    acts: &mut acts,
+                    confirm_delete,
+                    menu_open: false,
+                    file_busy,
+                    loaded: &loaded,
+                };
                 for i in thread.visible(view.top(), view_h) {
                     let row = thread.row(i);
                     let msg = &conv.messages[row.msg];
-                    let layout = bubble::lay_out(ui.painter(), &look, msg, row, width);
+                    let body = bodies.of(msg);
+                    let layout = bubble::lay_out(ui.painter(), &look, msg, body, row, width);
                     heights.push((i, layout.height));
                     let at = origin + vec2(0.0, thread.top(i));
                     let g = glowing.filter(|(id, _)| *id == msg.id).map_or(0.0, |(_, g)| g);
-                    ui.push_id(msg.id, |ui| bubble::paint(ui, &look, &mut px, msg, row, layout, at, width, g));
+                    ui.push_id(msg.id, |ui| bubble::paint(ui, &look, &mut px, msg, body, row, layout, at, width, g));
                 }
                 menu_open = px.menu_open;
             });
+        debug_assert!((out.content_size.y - total).abs() < 1.0, "{} tall, not {total}", out.content_size.y);
         if !menu_open {
             *confirm_delete = None;
         }
@@ -410,7 +423,7 @@ impl App {
         self.chat.people = Default::default();
         self.chat.adding = false;
         self.chat.confirm_leave = false;
-        self.chat.group_name = text::one_liner(&conv.title);
+        self.chat.rename = Rename::new(text::one_liner(&conv.title));
         self.active_sheet = ActiveSheet::GroupInfo(id);
     }
 }

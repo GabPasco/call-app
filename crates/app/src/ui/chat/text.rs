@@ -46,11 +46,23 @@ pub fn find_links(text: &str) -> Vec<Range<usize>> {
 /// when the link opened it.
 fn trim_link_end(link: &str) -> &str {
     let mut s = link;
+    // How many more brackets close than open. Counted once: a message can be a link
+    // with thousands of brackets at its end.
+    let extra = |open: char, close: char| {
+        s.chars().map(|c| i32::from(c == close) - i32::from(c == open)).sum::<i32>()
+    };
+    let (mut round, mut square) = (extra('(', ')'), extra('[', ']'));
     while let Some(c) = s.chars().next_back() {
         let drop = match c {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '…' => true,
-            ')' => s.matches(')').count() > s.matches('(').count(),
-            ']' => s.matches(']').count() > s.matches('[').count(),
+            ')' if round > 0 => {
+                round -= 1;
+                true
+            }
+            ']' if square > 0 => {
+                square -= 1;
+                true
+            }
             _ => false,
         };
         if !drop {
@@ -273,6 +285,25 @@ mod tests {
         for none in ["ftp://a.b", "javascript:alert(1)", "file:///c:/x", "https://", "http://.", "xhttps://a.b", "www.a.b"] {
             assert!(links(none).is_empty(), "{none}");
         }
+    }
+
+    #[test]
+    fn a_link_with_a_tail_of_brackets_is_quick() {
+        use call_proto::chat::MAX_CHAT_TEXT_LEN;
+        let fill = |start: &str, tail: &str| {
+            let mut s = start.to_string();
+            s.extend(tail.chars().cycle().take(MAX_CHAT_TEXT_LEN - start.len()));
+            s
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(links(&fill("https://a", ")")), ["https://a"]);
+        assert_eq!(links(&fill("https://a", ")].")), ["https://a"]);
+        let open = format!("https://a{}", "(".repeat(8000));
+        let closed = fill(&open, ")");
+        assert_eq!(links(&closed), [&closed[..open.len() + 8000]]);
+        links(&fill("", "https://a)"));
+        // Counting again for every bracket took seconds here.
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
     }
 
     #[test]

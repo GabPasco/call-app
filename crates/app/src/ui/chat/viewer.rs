@@ -114,6 +114,12 @@ fn attachment(msg: &Message, i: usize) -> Option<&AttachmentView> {
     }
 }
 
+/// The size a preview is shown at: as wide as its sender says the picture is, in the
+/// preview's own shape.
+fn preview_size(preview: Vec2, width: u32) -> Vec2 {
+    if width == 0 || preview.x <= 0.0 { preview } else { preview * (width as f32 / preview.x) }
+}
+
 /// Where a picture of `size` pixels goes in `area`: whole, and a small one not blown up.
 fn place(size: Vec2, area: Rect, pixels_per_point: f32) -> Rect {
     let natural = size / pixels_per_point.max(0.1);
@@ -150,7 +156,7 @@ impl App {
             .area(area)
             .frame(egui::Frame::NONE)
             // Dark in both themes: pictures look best without a bright edge.
-            .backdrop_color(Color32::from_black_alpha((248.0 * t) as u8))
+            .backdrop_color(Color32::from_black_alpha((255.0 * t) as u8))
             .show(ctx, |ui| {
                 ui.multiply_opacity(t);
                 let (rect, back) = ui.allocate_exact_size(bounds.size(), Sense::click());
@@ -206,16 +212,14 @@ impl App {
             self.chat.viewer.stop();
         }
         let frame = self.chat.viewer.video.as_ref().filter(|_| self.chat.viewer.clip.is_some()).and_then(|v| v.texture());
-        let meta_size = vec2(att.meta.width as f32, att.meta.height as f32);
         let picture = match frame {
             Some((tex, size)) => Picture::Ready(tex, size),
             None => self.chat.images.get(&ctx, att, VIEWER_TEX),
         };
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let shown = match picture {
-            Picture::Ready(tex, size) => {
-                // A preview stands in at the size the real one will have.
-                let size = if meta_size.min_elem() > 0.0 && frame.is_none() { meta_size } else { size };
+            Picture::Ready(tex, size) | Picture::Preview(tex, size) => {
+                let size = if matches!(picture, Picture::Preview(..)) { preview_size(size, att.meta.width) } else { size };
                 let r = place(size, area, ctx.pixels_per_point());
                 media::paint_picture(ui.painter(), r, CornerRadius::same(6), tex, full);
                 r
@@ -438,5 +442,8 @@ mod tests {
         let tall = place(vec2(1000.0, 4000.0), area, 2.0);
         assert_eq!(tall.size(), vec2(75.0, 300.0));
         assert_eq!(place(vec2(32.0, 32.0), area, 1.0).size(), vec2(64.0, 64.0));
+        // A preview grows to the width it stands for and keeps its shape.
+        assert_eq!(preview_size(vec2(320.0, 160.0), 3200), vec2(3200.0, 1600.0));
+        assert_eq!(preview_size(vec2(320.0, 160.0), 0), vec2(320.0, 160.0));
     }
 }

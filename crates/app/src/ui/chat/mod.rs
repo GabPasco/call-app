@@ -53,6 +53,7 @@ pub struct ChatUi {
     /// What the service was last told we're looking at.
     viewing: Option<ConversationId>,
     thread: thread::Thread,
+    bodies: bubble::Bodies,
     /// A message lit up by a jump, and since when.
     glow: Option<(MessageId, Instant)>,
     confirm_delete: Option<MessageId>,
@@ -61,17 +62,20 @@ pub struct ChatUi {
     focus_composer: bool,
     /// Height of the composer last frame, to keep the toast above it.
     composer_h: f32,
-    /// The native file dialog, and the conversation it was opened from.
-    picking: Loader<Vec<PathBuf>>,
-    pasting: Loader<Vec<PathBuf>>,
-    files_for: Option<ConversationId>,
+    /// Files from the native dialog and from the clipboard, each with the conversation
+    /// they were asked for in.
+    picking: Loader<(ConversationId, Vec<PathBuf>)>,
+    pasting: Loader<(ConversationId, Vec<PathBuf>)>,
     paste: composer::PasteWatch,
     /// "Save as" and "Copy": what to say when it worked (empty: nothing).
     file_job: Loader<&'static str>,
     images: media::Images,
     filter: String,
     people: group::PeoplePicker,
+    /// The new group's name.
     group_name: String,
+    /// The name field of the group sheet.
+    rename: group::Rename,
     /// The group sheet is choosing people to add.
     adding: bool,
     confirm_leave: bool,
@@ -90,6 +94,7 @@ impl ChatUi {
             on_screen: None,
             viewing: None,
             thread: Default::default(),
+            bodies: Default::default(),
             glow: None,
             confirm_delete: None,
             confirm_delete_chat: None,
@@ -98,13 +103,13 @@ impl ChatUi {
             composer_h: 0.0,
             picking: Loader::default(),
             pasting: Loader::default(),
-            files_for: None,
             paste: Default::default(),
             file_job: Loader::default(),
             images: Default::default(),
             filter: String::new(),
             people: Default::default(),
             group_name: String::new(),
+            rename: Default::default(),
             adding: false,
             confirm_leave: false,
             viewer: Default::default(),
@@ -116,6 +121,7 @@ impl ChatUi {
     fn select(&mut self, id: ConversationId) {
         if self.current.as_ref() != Some(&id) {
             self.thread = Default::default();
+            self.bodies = Default::default();
             self.glow = None;
             self.current = Some(id);
         }
@@ -162,6 +168,15 @@ impl App {
         self.send_chat(ChatCommand::Open(id.clone()));
         self.chat.select(id);
         self.show_chats(in_call);
+    }
+
+    /// Delete a conversation here, with what was being written in it.
+    fn delete_chat(&mut self, id: &ConversationId) {
+        self.send_chat(ChatCommand::DeleteConversation(id.clone()));
+        self.chat.drafts.remove(id);
+        if self.chat.current.as_ref() == Some(id) {
+            self.chat.current = None;
+        }
     }
 
     fn show_chats(&mut self, in_call: bool) {
@@ -690,6 +705,73 @@ mod tests {
         rig.click(quote.1.center(), PointerButton::Primary, kit::WINDOW_MIN);
         let original = demo::with_mira().messages[3].id;
         assert_eq!(rig.app.chat.glow.map(|g| g.0), Some(original));
+    }
+
+    /// Until the files asked for have come.
+    fn wait_for_files(rig: &mut Rig, pasted_only: bool) {
+        let started = Instant::now();
+        while rig.app.chat.pasting.loading || (!pasted_only && rig.app.chat.picking.loading) {
+            assert!(started.elapsed() < Duration::from_secs(10), "no files");
+            std::thread::sleep(Duration::from_millis(5));
+            rig.run(SIZE, vec![]);
+        }
+    }
+
+    #[test]
+    fn files_go_to_the_chat_they_were_asked_for_in() {
+        let mut rig = rig(vec![demo::with_mira(), demo::group()], false);
+        let group = ConversationId::Group(demo::GROUP);
+        let ctx = rig.ctx.clone();
+        // The file dialog is opened at Mira's and left open.
+        rig.app.open_chat(false, mira());
+        let (confirm, dialog) = std::sync::mpsc::channel();
+        composer::fetch(&mut rig.app.chat.picking, &ctx, &mira(), move || Ok(dialog.recv()?));
+        // Meanwhile something is pasted in the group.
+        rig.app.open_chat(false, group.clone());
+        composer::fetch(&mut rig.app.chat.pasting, &ctx, &group, || Ok(vec!["pasted.png".into()]));
+        wait_for_files(&mut rig, true);
+        confirm.send(vec![PathBuf::from("private.png")]).unwrap();
+        wait_for_files(&mut rig, false);
+        let files = |id: &ConversationId| rig.app.chat.drafts[id].files.clone();
+        assert_eq!(files(&group), [PathBuf::from("pasted.png")]);
+        assert_eq!(files(&mira()), [PathBuf::from("private.png")]);
+    }
+
+    #[test]
+    fn a_rename_by_someone_else_is_kept_when_the_sheet_closes() {
+        let mut rig = rig(vec![demo::group()], false);
+        let id = ConversationId::Group(demo::GROUP);
+        rig.app.open_chat(false, id);
+        rig.app.open_group_info(demo::GROUP, &demo::group());
+        rig.run(SIZE, vec![]);
+        let mut renamed = (*demo::group()).clone();
+        renamed.title = "Cabin weekend".into();
+        rig.app.shared.chat.set_state(ChatState { conversations: vec![Arc::new(renamed)], error: None });
+        rig.run(SIZE, vec![]);
+        assert_eq!(rig.app.chat.rename.text, "Cabin weekend", "the field follows");
+        rig.key(Key::Escape, Modifiers::NONE, SIZE);
+        assert_eq!(rig.app.active_sheet, ActiveSheet::None);
+        assert_eq!(rig.app.chat.rename.text, "Cabin weekend");
+    }
+
+    #[test]
+    fn deleting_a_chat_takes_its_draft() {
+        let mut rig = rig(vec![demo::group()], false);
+        let id = ConversationId::Group(demo::GROUP);
+        rig.app.open_chat(false, id.clone());
+        rig.app.chat.drafts.entry(id.clone()).or_default().text = "half a thought".into();
+        rig.app.delete_chat(&id);
+        assert!(rig.app.chat.drafts.is_empty() && rig.app.chat.current.is_none());
+    }
+
+    #[test]
+    fn typing_is_noticed_and_shortcuts_are_not() {
+        let mut rig = rig(vec![demo::with_mira()], false);
+        rig.key(Key::T, Modifiers::COMMAND, SIZE);
+        assert!(rig.app.typed_at.is_none());
+        rig.app.open_chat(false, mira());
+        rig.run(SIZE, vec![Event::Text("on my w".into())]);
+        assert!(rig.app.typed_at.is_some(), "Enter waits before it answers a call");
     }
 
     #[test]

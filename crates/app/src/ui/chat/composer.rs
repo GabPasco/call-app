@@ -16,7 +16,7 @@ use crate::call::NoticeKind;
 use crate::chat::{ChatCommand, Conversation, ConversationId, MessageBody};
 use crate::ui::kit::{self, Palette, Tone};
 use crate::ui::widgets::{self, Icon};
-use crate::ui::App;
+use crate::ui::{App, Loader};
 
 /// The box grows with the text up to this height, then scrolls.
 const MAX_INPUT_H: f32 = 108.0;
@@ -113,6 +113,18 @@ impl PasteWatch {
         }
         files
     }
+}
+
+/// Get files for the conversation `to`, which stays their goal wherever the user goes
+/// meanwhile.
+pub(super) fn fetch(
+    loader: &mut Loader<(ConversationId, Vec<PathBuf>)>,
+    ctx: &egui::Context,
+    to: &ConversationId,
+    get: impl FnOnce() -> anyhow::Result<Vec<PathBuf>> + Send + 'static,
+) {
+    let to = to.clone();
+    loader.start(ctx, move || get().map(|paths| (to, paths)).map_err(|e| format!("{e:#}")));
 }
 
 impl App {
@@ -317,8 +329,7 @@ impl App {
             .inner
             .on_disabled_hover_text(why);
         if attach.clicked() {
-            self.chat.files_for = Some(conv.id.clone());
-            self.chat.picking.start(ui.ctx(), || attach::pick_files().map_err(|e| format!("{e:#}")));
+            fetch(&mut self.chat.picking, ui.ctx(), &conv.id, attach::pick_files);
         }
     }
 
@@ -379,12 +390,8 @@ impl App {
     }
 
     fn paste_files(&mut self, ctx: &egui::Context, id: &ConversationId) {
-        if self.chat.pasting.loading {
-            return;
-        }
-        self.chat.files_for = Some(id.clone());
         let dir = self.shared.chat.paste_dir();
-        self.chat.pasting.start(ctx, move || attach::paste_files(&dir).map_err(|e| format!("{e:#}")));
+        fetch(&mut self.chat.pasting, ctx, id, move || attach::paste_files(&dir));
     }
 
     /// Files picked or pasted go to the conversation they were meant for.
@@ -393,20 +400,16 @@ impl App {
         self.chat.pasting.poll();
         for result in [self.chat.picking.value.take(), self.chat.pasting.value.take()].into_iter().flatten() {
             match result {
-                Ok(paths) if paths.is_empty() => {}
-                Ok(paths) => {
-                    if let Some(id) = self.chat.files_for.clone() {
-                        self.attach_files(id, paths);
-                    }
-                }
+                Ok((_, paths)) if paths.is_empty() => {}
+                Ok((id, paths)) => self.attach_files(id, paths),
                 Err(e) => self.shared.notify(NoticeKind::Error, e),
             }
         }
     }
 
     pub(super) fn attach_files(&mut self, id: ConversationId, paths: Vec<PathBuf>) {
+        self.chat.focus_composer |= self.chat.current.as_ref() == Some(&id);
         let problem = self.chat.drafts.entry(id).or_default().add_files(paths);
-        self.chat.focus_composer = true;
         if let Some(line) = problem {
             self.shared.notify(NoticeKind::Info, line);
         }

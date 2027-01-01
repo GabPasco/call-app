@@ -38,6 +38,8 @@ pub struct Images {
 pub enum Picture {
     /// The texture and its size in pixels.
     Ready(TextureId, Vec2),
+    /// The same for the small preview, standing in for the file.
+    Preview(TextureId, Vec2),
     Loading,
     /// There is a file, but it can't be shown.
     Broken,
@@ -61,7 +63,7 @@ impl Images {
             }
         }
         match self.thumb(ctx, &key, &att.meta) {
-            Some(ImageState::Ready { texture, size }) => Picture::Ready(texture, size),
+            Some(ImageState::Ready { texture, size }) => Picture::Preview(texture, size),
             Some(ImageState::Loading) => Picture::Loading,
             _ if broken => Picture::Broken,
             _ => Picture::Loading,
@@ -187,7 +189,7 @@ pub fn cell(
     p.rect_filled(rect, radius, pal.raised);
     let picture = images.get(ui.ctx(), att, BUBBLE_TEX);
     match picture {
-        Picture::Ready(tex, size) => paint_picture(p, rect, radius, tex, cover_uv(size, rect.size())),
+        Picture::Ready(tex, size) | Picture::Preview(tex, size) => paint_picture(p, rect, radius, tex, cover_uv(size, rect.size())),
         Picture::Loading | Picture::Broken => {
             let icon = match att.meta.kind {
                 AttachmentKind::Image => Icon::Photo,

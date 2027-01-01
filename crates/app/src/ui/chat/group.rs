@@ -57,6 +57,53 @@ fn group_name(input: &str) -> String {
     name.trim_end().to_string()
 }
 
+/// The name field of a group that exists. Others can rename the group while it's open:
+/// the field follows, unless something was typed in it.
+#[derive(Default)]
+pub struct Rename {
+    pub text: String,
+    /// What was last put in the field, or sent from it.
+    from: String,
+    /// The group's name when last looked at.
+    title: String,
+}
+
+impl Rename {
+    pub fn new(title: String) -> Self {
+        Self { text: title.clone(), from: title.clone(), title }
+    }
+
+    fn follow(&mut self, title: String) {
+        if title != self.title {
+            if self.text == self.from {
+                self.text = title.clone();
+            }
+            self.from = title.clone();
+            self.title = title;
+        }
+    }
+
+    /// Back to the group's name.
+    fn reset(&mut self) {
+        *self = Self::new(std::mem::take(&mut self.title));
+    }
+
+    /// The name the user gave, once; `None` when it's still the group's.
+    fn take(&mut self) -> Option<String> {
+        if self.text == self.from {
+            return None;
+        }
+        let name = group_name(&self.text);
+        if name.is_empty() || name == self.title {
+            self.reset();
+            return None;
+        }
+        self.text = name.clone();
+        self.from = name.clone();
+        Some(name)
+    }
+}
+
 /// A row of a sheet's buttons, from the right. As tall as they are: a sheet has no
 /// height to fill.
 fn actions(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -269,6 +316,7 @@ impl App {
             self.close_sheet();
             return;
         };
+        self.chat.rename.follow(text::one_liner(&conv.title));
         let adding = self.chat.adding && !conv.left;
         let count = format!("{} / {MAX_GROUP_MEMBERS}", conv.members.len() + 1);
         let title = if adding { "Add people" } else { "Group info" };
@@ -296,11 +344,9 @@ impl App {
     }
 
     fn save_group_name(&mut self, id: GroupId, conv: &Conversation) {
-        let name = group_name(&self.chat.group_name);
-        let old = text::one_liner(&conv.title);
-        if name.is_empty() || conv.left {
-            self.chat.group_name = old;
-        } else if name != old {
+        if conv.left {
+            self.chat.rename.reset();
+        } else if let Some(name) = self.chat.rename.take() {
             self.send_chat(ChatCommand::RenameGroup { id, name });
         }
     }
@@ -312,12 +358,12 @@ impl App {
             let w = ui.available_width();
             ui.add_enabled_ui(!conv.left, |ui| {
                 let limit = Some(MAX_GROUP_NAME_LEN);
-                let te =
-                    kit::field_limited(ui, pal, &mut self.chat.group_name, "Group name", w, false, "Group name", limit);
+                let text = &mut self.chat.rename.text;
+                let te = kit::field_limited(ui, pal, text, "Group name", w, false, "Group name", limit);
                 if te.lost_focus() {
                     // Esc goes back to the saved name without closing the sheet.
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                        self.chat.group_name = text::one_liner(&conv.title);
+                        self.chat.rename.reset();
                     } else {
                         self.save_group_name(id, conv);
                     }
@@ -358,8 +404,7 @@ impl App {
         if conv.left {
             let del = kit::button(ui, pal, Tone::Plain, Some(Icon::Trash), "Delete chat", vec2(ui.available_width(), 34.0));
             if del.on_hover_text("Its messages and files go from this device only.").clicked() {
-                self.send_chat(ChatCommand::DeleteConversation(conv.id.clone()));
-                self.chat.current = None;
+                self.delete_chat(&conv.id);
                 self.close_sheet();
             }
             return;
@@ -440,6 +485,33 @@ mod tests {
         assert_eq!(group_name(" \n "), "");
         let long = group_name(&"é".repeat(MAX_GROUP_NAME_LEN));
         assert!(long.len() <= MAX_GROUP_NAME_LEN && long.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn renaming_sends_only_what_the_user_typed() {
+        let title = |s: &str| s.to_string();
+        // Someone else renames the group while the sheet is open.
+        let mut r = Rename::new(title("Lake"));
+        r.follow(title("Lake 2027"));
+        assert_eq!((r.take(), r.text.as_str()), (None, "Lake 2027"));
+        // Typed over it: theirs doesn't touch the field, ours is sent, once.
+        r.text = " Our  lake ".into();
+        r.follow(title("Cabin"));
+        assert_eq!(r.take().as_deref(), Some("Our lake"));
+        r.follow(title("Cabin"));
+        assert_eq!((r.take(), r.text.as_str()), (None, "Our lake"), "on its way");
+        r.follow(title("Our lake"));
+        assert_eq!((r.take(), r.text.as_str()), (None, "Our lake"));
+        // Nothing, or the same name spelled with blanks, changes nothing.
+        for same in ["  ", " Our lake "] {
+            r.text = same.into();
+            assert_eq!(r.take(), None);
+            assert_eq!(r.text, "Our lake");
+        }
+        // A name longer than we'd allow isn't "fixed" by looking at it.
+        let long = "x".repeat(MAX_GROUP_NAME_LEN + 9);
+        r.follow(long.clone());
+        assert_eq!((r.take(), r.text), (None, long));
     }
 
     #[test]

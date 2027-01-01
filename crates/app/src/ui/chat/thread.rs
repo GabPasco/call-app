@@ -55,8 +55,8 @@ pub struct Thread {
     anchor: Anchor,
     /// The newest message when the end was last on screen.
     seen: Option<MessageId>,
-    /// The first message when older ones were last asked for.
-    older_asked: Option<MessageId>,
+    /// Older messages were asked for since the conversation last changed.
+    older_asked: bool,
 }
 
 impl Default for Thread {
@@ -71,7 +71,7 @@ impl Default for Thread {
             today: 0,
             anchor: Anchor::Bottom,
             seen: None,
-            older_asked: None,
+            older_asked: false,
         }
     }
 }
@@ -83,9 +83,12 @@ impl Thread {
             *self = Self::default();
         }
         let same_width = (self.width - width).abs() < 0.5;
-        if same_width && self.today == today && self.conv.as_ref().is_some_and(|c| Arc::ptr_eq(c, conv)) {
+        let same_conv = self.conv.as_ref().is_some_and(|c| Arc::ptr_eq(c, conv));
+        if same_width && self.today == today && same_conv {
             return;
         }
+        // Ask again: what came may not have been enough, or what we had was deleted.
+        self.older_asked &= same_conv;
         if !same_width {
             self.heights.clear();
             self.width = width;
@@ -236,17 +239,13 @@ impl Thread {
             .count()
     }
 
-    /// True once per first message when the view gets near the top of what's loaded.
+    /// True when the view is near the top of what's loaded, once per change of the
+    /// conversation.
     pub fn wants_older(&mut self, offset: f32, view_h: f32) -> bool {
-        let Some(conv) = self.conv.as_ref().filter(|c| c.has_older) else {
-            return false;
-        };
-        let first = conv.messages.first().map(|m| m.id);
-        if offset > OLDER_H + view_h || (first.is_some() && self.older_asked == first) {
-            return false;
-        }
-        self.older_asked = first;
-        first.is_some()
+        let more = self.conv.as_ref().is_some_and(|c| c.has_older);
+        let ask = more && offset <= OLDER_H + view_h && !self.older_asked;
+        self.older_asked |= ask;
+        ask
     }
 }
 
@@ -378,6 +377,25 @@ mod tests {
         let first = t.visible(offset, VIEW).start;
         assert_eq!(t.messages()[first].id, msg);
         assert!((t.top(first) - offset - on_screen).abs() < 0.5);
+    }
+
+    #[test]
+    fn older_messages_are_asked_for_until_some_show() {
+        let mut t = Thread::default();
+        // Everything loaded was deleted.
+        t.update(&conversation(0..0, true), 400.0, 0);
+        assert!(t.wants_older(0.0, VIEW));
+        assert!(!t.wants_older(0.0, VIEW), "asked once");
+        // A page without anything to show; then a resize, which is no answer.
+        t.update(&conversation(0..0, true), 400.0, 0);
+        assert!(t.wants_older(0.0, VIEW));
+        let conv = conversation(5..6, true);
+        t.update(&conv, 400.0, 0);
+        assert!(t.wants_older(0.0, VIEW));
+        t.update(&conv, 300.0, 0);
+        assert!(!t.wants_older(0.0, VIEW));
+        t.update(&conversation(0..6, false), 300.0, 0);
+        assert!(!t.wants_older(0.0, VIEW), "that's all there is");
     }
 
     #[test]

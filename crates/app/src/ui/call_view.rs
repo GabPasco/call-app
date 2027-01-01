@@ -24,6 +24,9 @@ use crate::firewall::{FixOutcome, Status as FwStatus};
 /// Incoming calls ignore Enter this long after appearing, so a keypress meant for
 /// something else doesn't answer the call.
 const ACCEPT_KEY_DELAY: Duration = Duration::from_millis(700);
+/// After typing, such as a chat message the call came in on, `Enter` only answers
+/// once the keys have rested this long.
+const ACCEPT_TYPING_PAUSE: Duration = Duration::from_millis(1500);
 /// In full screen, the controls hide after the mouse and keyboard rest this long.
 const FS_IDLE_HIDE: f32 = 2.5;
 /// Width of the Leave button with its name on it.
@@ -212,9 +215,10 @@ impl App {
     /// Enter answers (after a short delay, when no button like "Decline" has focus);
     /// Esc declines.
     pub(super) fn incoming_keys(&mut self, ctx: &egui::Context) {
+        let typed = self.typed_at.map(|t| t.elapsed());
         let ready = self
             .incoming_since
-            .is_some_and(|t| t.elapsed() > ACCEPT_KEY_DELAY);
+            .is_some_and(|t| answer_key_ready(t.elapsed(), typed));
         let nothing_focused = ctx.memory(|m| m.focused().is_none());
         if incoming_enter_accepts(ready, nothing_focused)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
@@ -1503,6 +1507,12 @@ fn stream_tag_max_width(stage_w: f32) -> Option<f32> {
     (avail >= 80.0).then_some(avail)
 }
 
+/// `ringing` for long enough, and the last typing long enough ago, that `Enter` is
+/// meant for the call.
+fn answer_key_ready(ringing: Duration, since_typed: Option<Duration>) -> bool {
+    ringing > ACCEPT_KEY_DELAY && since_typed.is_none_or(|t| t > ACCEPT_TYPING_PAUSE)
+}
+
 /// Bare `Enter` answers an incoming call only after `ACCEPT_KEY_DELAY` and when no
 /// specific button (such as "Decline") currently holds keyboard focus.
 fn incoming_enter_accepts(elapsed_ready: bool, nothing_focused: bool) -> bool {
@@ -2046,6 +2056,15 @@ mod tests {
                 assert!(ny + 6.0 <= rect.bottom() - 4.0, "h={h} note spills past bottom: ny={ny} bot={}", rect.bottom());
             }
         }
+    }
+
+    #[test]
+    fn enter_does_not_answer_in_the_middle_of_typing() {
+        let ms = Duration::from_millis;
+        assert!(answer_key_ready(ms(800), None));
+        assert!(!answer_key_ready(ms(300), None), "the call just came in");
+        assert!(!answer_key_ready(ms(5000), Some(ms(200))), "still typing, unaware of it");
+        assert!(answer_key_ready(ms(5000), Some(ms(1600))));
     }
 
     #[test]

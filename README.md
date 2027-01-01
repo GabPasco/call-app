@@ -67,7 +67,7 @@ The interface automatically follows your system theme (warm paper in light mode,
     <img src="docs/assets/screenshot-share-light.png" alt="Watching a shared screen inside call-app with multi-sharer chips and compact people strip" width="760">
   </picture>
   <br>
-  <sub><strong>Watching a shared screen</strong> — NV12→RGB GPU shader stage, 1-click multi-sharer switching (<code>Watching: Marcus | Elena</code>), and a compact people strip underneath.</sub>
+  <sub><strong>Watching a shared screen</strong> — NV12→RGB GPU shader stage, 1-click multi-sharer switching (<code>Watching: Mira | Theo</code>), and a compact people strip underneath.</sub>
 </div>
 
 <br>

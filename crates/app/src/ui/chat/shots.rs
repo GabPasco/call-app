@@ -6,7 +6,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use call_net::PathKind;
 use eframe::egui::{self, TextureHandle, Vec2, vec2};
 use eframe::egui::epaint::text::{FallbackRequest, FontData, FontInsert, FontPriority, InsertFontFamily};
 use eframe::egui_wgpu::{self, Renderer, wgpu};
@@ -278,5 +280,26 @@ fn shots() {
             call.watched_share = Some(call.peers[0].id.clone());
         }
         shoot(&mut rig, vec2(468.0, 820.0), "call-chat-share");
+
+        // The call itself, as the README shows it.
+        let (mut rig, _keep) = stage(theme, true);
+        *textures.borrow_mut() = renderer().into_inner();
+        if let Some(call) = rig.app.shared.state().call.as_mut() {
+            call.started -= Duration::from_secs(14 * 60 + 32);
+            call.stats.ping_ms = Some(18);
+            call.stats.path = PathKind::Direct;
+            call.peers.push(PeerInfo::new(demo::peer("Priya"), "Priya".into(), PeerStatus::Connected));
+            call.peers[0].audio_level = 0.5;
+            call.peers[0].remote_share = Some((2560, 1440));
+            call.peers[2].muted = true;
+        }
+        shoot(&mut rig, normal, "call-board");
+        if let Some(call) = rig.app.shared.state().call.as_mut() {
+            call.peers[1].remote_share = Some((1920, 1080));
+            call.watched_share = Some(call.peers[0].id.clone());
+        }
+        rig.run(normal, vec![]);
+        rig.app.remote_video.update(&rig.ctx, &demo::screen());
+        shoot(&mut rig, vec2(740.0, 560.0), "call-share");
     }
 }

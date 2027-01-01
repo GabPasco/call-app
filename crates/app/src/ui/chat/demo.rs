@@ -244,6 +244,13 @@ pub fn pictures(ctx: &egui::Context, app: &mut App) -> Vec<TextureHandle> {
         .collect()
 }
 
+/// A frame of a shared screen: a plain one.
+pub fn screen() -> call_video::DecodedFrame {
+    let (width, height) = (1280, 720);
+    let pixels = (width * height) as usize;
+    call_video::DecodedFrame { width, height, y: vec![40; pixels], uv: vec![128; pixels / 2] }
+}
+
 /// A sky, a sun, hills behind hills, and their reflection in some.
 fn landscape(n: u8, [w, h]: [usize; 2]) -> ColorImage {
     let rgb = Color32::from_rgb;
