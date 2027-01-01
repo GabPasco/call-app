@@ -171,7 +171,22 @@ If review feedback or follow-up pushes change the PR's scope, behavior, visuals,
 
 ---
 
-## 6. Complete Example PR (Illustrative)
+## 6. After Opening the PR: Clean the Workspace Build Artifacts
+
+Cargo never deletes old builds from `target/`, so it grows by tens of GB. Once the PR is open and its verification is done, run this from the checkout or worktree you used for the PR:
+
+```powershell
+cargo clean --workspace
+cargo clean --workspace --release
+```
+
+- Run both: the first command only cleans `debug`. They delete this project's crates and keep compiled dependencies, so the next build stays fast.
+- Clean only your own checkout, never another agent's worktree. Do not clean while a build, test, or `call-app.exe` from that `target/` is running; wait for it to finish.
+- Skip this if you built nothing (e.g. docs-only PRs). Repeat it after follow-up pushes that rebuilt the project.
+
+---
+
+## 7. Complete Example PR (Illustrative)
 
 **Title:**
 `fix(video): Fix NV12 UV plane stride on DXVA staging readback`
