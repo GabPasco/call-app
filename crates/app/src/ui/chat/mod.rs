@@ -513,6 +513,8 @@ mod tests {
     use crate::ui::layout_tests::{Rig, collect_texts};
 
     const SIZE: egui::Vec2 = kit::WINDOW_SIZE;
+    /// How long background work may take before the app has to rest.
+    const PATIENCE: Duration = Duration::from_secs(10);
 
     fn rig(conversations: Vec<Arc<Conversation>>, in_call: bool) -> Rig {
         let rig = Rig::new(CallInfo::new("Mira".into(), demo::peer("Mira"), false));
@@ -568,7 +570,7 @@ mod tests {
         // Someone calls: their call has the window.
         rig.app.shared.state().phase =
             Phase::Incoming { peer_name: "Theo".into(), peer_id: demo::peer("Theo"), room_peers: vec![] };
-        let (texts, _) = rig.run(SIZE, vec![]);
+        let texts = rig.run(SIZE, vec![]);
         assert_eq!(rig.app.chat.viewing, None);
         assert!(!shows(&texts, "I'll bring coffee"));
         // In the call the board shows; the chat comes back with the shortcut.
@@ -592,7 +594,7 @@ mod tests {
         rig.key(Key::T, Modifiers::COMMAND, SIZE);
         rig.run(SIZE, vec![Event::Text("half a thought".into())]);
         idle(&rig);
-        let (texts, _) = rig.run(SIZE, vec![]);
+        let texts = rig.run(SIZE, vec![]);
         assert_eq!(rig.app.chat.viewing, Some(mira()));
         assert!(shows(&texts, "half a thought"));
     }
@@ -665,7 +667,7 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         rig.run(SIZE, vec![wheel]);
-        rig.run(SIZE, vec![]).0
+        rig.run(SIZE, vec![])
     }
 
     /// Where the message starting with `n` is drawn.
@@ -687,14 +689,15 @@ mod tests {
         };
         let mut rig = rig(vec![part(1000, 5990, true)], false);
         rig.app.open_chat(false, mira());
-        let (texts, again) = rig.run(SIZE, vec![]);
+        rig.ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
+        let texts = rig.run(SIZE, vec![]);
         assert!(place(&texts, 5989).is_some(), "starts at the newest");
         assert!(texts.len() < 80, "{} texts drawn", texts.len());
-        assert!(again > Duration::from_millis(100), "repaints every {again:?} while idle");
+        rig.rests(SIZE, PATIENCE).unwrap();
 
         // At the end, new messages scroll in, however tall.
         set(&rig, part(1000, 5994, true));
-        let (texts, _) = rig.run(SIZE, vec![]);
+        let texts = rig.run(SIZE, vec![]);
         assert!(place(&texts, 5993).is_some());
         assert!(!texts.iter().any(|(t, ..)| t.contains("new message")));
 
@@ -704,7 +707,7 @@ mod tests {
         let at = place(&texts, seen);
         assert!(place(&texts, 5993).is_none());
         set(&rig, part(500, 5996, true));
-        let (texts, _) = rig.run(SIZE, vec![]);
+        let texts = rig.run(SIZE, vec![]);
         assert_eq!(place(&texts, seen), at);
         let pill = texts.iter().find(|(t, ..)| t.contains("new message")).expect("new messages button");
         let center = pill.1.center();
@@ -717,7 +720,7 @@ mod tests {
         let mut rig = rig(vec![demo::long(300)], false);
         rig.app.open_chat(false, mira());
         for size in [SIZE, kit::WINDOW_MIN, vec2(900.0, 700.0), SIZE] {
-            let (texts, _) = rig.run(size, vec![]);
+            let texts = rig.run(size, vec![]);
             assert!(place(&texts, 299).is_some(), "at {size:?}");
         }
     }
@@ -743,7 +746,7 @@ mod tests {
         let bottom = |texts: &[(String, Rect, Rect)], what: &str| {
             texts.iter().filter(|t| t.0 == what).map(|t| t.1.bottom()).next_back().unwrap()
         };
-        let (before, _) = prepare(&mut rig, 0);
+        let before = prepare(&mut rig, 0);
         // A photo is done before anything shows.
         set(&mut rig, 1);
         let mut out = rig.pass(kit::WINDOW_SIZE, 1.0, vec![]);
@@ -751,22 +754,21 @@ mod tests {
         let mut texts = Vec::new();
         out.shapes.iter().for_each(|s| collect_texts(&s.shape, s.clip_rect, &mut texts));
         assert_eq!(texts, before);
-        let (during, soon) = prepare(&mut rig, 2);
-        assert!(soon.as_millis() < 100, "{soon:?}");
+        let during = prepare(&mut rig, 2);
+        assert!(rig.rests(SIZE, Duration::ZERO).is_err(), "the line doesn't move");
         let last = "See you on Saturday";
         assert!(bottom(&during, last) < bottom(&during, "Preparing 2 files…") - 10.0);
         assert!(bottom(&during, last) < bottom(&before, last), "still at the end");
-        assert!(shows(&prepare(&mut rig, 1).0, "Preparing 1 file…"));
-        let (after, later) = prepare(&mut rig, 0);
-        assert_eq!(after, before);
-        assert!(later.as_secs() > 10, "{later:?}");
+        assert!(shows(&prepare(&mut rig, 1), "Preparing 1 file…"));
+        assert_eq!(prepare(&mut rig, 0), before);
+        rig.rests(SIZE, PATIENCE).unwrap();
     }
 
     #[test]
     fn a_quote_leads_to_its_original() {
         let mut rig = rig(vec![demo::with_mira()], false);
         rig.app.open_chat(false, mira());
-        let (texts, _) = rig.run(kit::WINDOW_MIN, vec![]);
+        let texts = rig.run(kit::WINDOW_MIN, vec![]);
         let quote = texts.iter().find(|(t, ..)| t == "Mira" ).unwrap();
         let quotes: Vec<_> = texts.iter().filter(|(t, r, _)| t == "Mira" && r.top() > 90.0).collect();
         let quote = quotes.first().copied().unwrap_or(quote);
@@ -849,7 +851,7 @@ mod tests {
         rig.app.open_new_group();
         rig.app.chat.group_name = " Board games ".into();
         rig.app.create_group([9; 16], false);
-        let (texts, _) = rig.run(SIZE, vec![]);
+        let texts = rig.run(SIZE, vec![]);
         assert_eq!(rig.app.active_sheet, ActiveSheet::None);
         assert_eq!(rig.app.chat.viewing, Some(ConversationId::Group([9; 16])));
         assert!(shows(&texts, "Board games"), "named before the service reports it");

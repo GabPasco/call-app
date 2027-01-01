@@ -169,34 +169,58 @@ impl Rig {
     }
 
     /// Run the whole app for a frame with `events`, then until it settles. Returns the
-    /// text on screen and how soon the last frame wanted another.
-    pub fn run(&mut self, content: Vec2, events: Vec<egui::Event>) -> (Vec<(String, Rect, Rect)>, Duration) {
+    /// text on screen.
+    pub fn run(&mut self, content: Vec2, events: Vec<egui::Event>) -> Vec<(String, Rect, Rect)> {
         let mut events = Some(events);
-        let (mut texts, mut again) = (Vec::new(), Duration::MAX);
+        let mut texts = Vec::new();
         for _ in 0..5 {
             let mut out = self.pass(content, 1.0, events.take().unwrap_or_default());
             out.textures_delta.clear();
-            again = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
             texts.clear();
             for s in &out.shapes {
                 collect_texts(&s.shape, s.clip_rect, &mut texts);
             }
         }
-        (texts, again)
+        texts
+    }
+
+    /// Check that what is on screen asks for no frames (a text cursor must not blink). One
+    /// frame can't tell: threads that finish something, such as a picture or the first look
+    /// at the audio devices, ask for one whenever that is. So several in a row have to be
+    /// quiet, and it has until `patience` is over, and 50 frames, to get there.
+    pub fn rests(&mut self, content: Vec2, patience: Duration) -> Result<(), String> {
+        let started = Instant::now();
+        let (mut frames, mut quiet) = (0, 0);
+        let mut causes = Vec::new();
+        while quiet < 5 {
+            if frames >= 50 && started.elapsed() >= patience {
+                return Err(format!("still asks for frames after {frames}, last from {causes:?}"));
+            }
+            let mut out = self.pass(content, 1.0, vec![]);
+            out.textures_delta.clear();
+            let again = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+            quiet = if again > Duration::from_secs(10) { quiet + 1 } else { 0 };
+            frames += 1;
+            let asked = self.ctx.repaint_causes();
+            if !asked.is_empty() {
+                causes = asked;
+            }
+        }
+        Ok(())
     }
 
     pub fn click(&mut self, pos: Pos2, button: egui::PointerButton, content: Vec2) -> Vec<(String, Rect, Rect)> {
         let modifiers = egui::Modifiers::NONE;
         self.run(content, vec![egui::Event::PointerMoved(pos)]);
         self.run(content, vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers }]);
-        self.run(content, vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers }]).0
+        self.run(content, vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers }])
     }
 
     pub fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers, content: Vec2) -> Vec<(String, Rect, Rect)> {
         let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
         self.run(content, vec![egui::Event::ModifiersChanged(modifiers), event(true)]);
         let none = egui::Modifiers::NONE;
-        self.run(content, vec![event(false), egui::Event::ModifiersChanged(none)]).0
+        self.run(content, vec![event(false), egui::Event::ModifiersChanged(none)])
     }
 
     /// Draw the call with `sheet` over it in a window with room for `content`.
@@ -921,7 +945,7 @@ fn nothing_in_the_chats_runs_off_the_sides() {
                         rig.app.active_sheet = ActiveSheet::None;
                         rig.app.show_for_test(in_call, (!list).then(|| group.clone()), &conv);
                         rig.app.active_sheet = sheet.clone();
-                        let (texts, _) = rig.run(vec2(w, h), vec![]);
+                        let texts = rig.run(vec2(w, h), vec![]);
                         assert_eq!(rig.app.active_sheet, *sheet);
                         let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h) + chrome_extra());
                         let mut cut = cut_off(&texts, screen);
@@ -956,13 +980,13 @@ fn files_in_a_chat_show_what_they_are_at_every_size() {
         for size in [kit::WINDOW_MIN, kit::WINDOW_SIZE, vec2(1000.0, 700.0)] {
             rig.app.show_for_test(false, None, &conv);
             rig.app.active_sheet = ActiveSheet::None;
-            let (texts, _) = rig.run(size, vec![]);
+            let texts = rig.run(size, vec![]);
             assert!(texts.iter().any(|(t, ..)| t.starts_with("Insurance") && t.ends_with(".pdf")), "the list: {texts:?}");
 
             rig.app.show_for_test(false, Some(conv.id.clone()), &conv);
             rig.app.active_sheet = ActiveSheet::None;
             let size = vec2(size.x, 1700.0);
-            let (texts, _) = rig.run(size, vec![]);
+            let texts = rig.run(size, vec![]);
             let cut = cut_off(&texts, Rect::from_min_size(Pos2::ZERO, size + chrome_extra()));
             assert!(cut.is_empty(), "at {size:?}: {cut:#?}");
             let shown = |start: &str, end: &str| {
@@ -978,7 +1002,7 @@ fn files_in_a_chat_show_what_they_are_at_every_size() {
             let names = (0..10).map(|n| format!("x/Report {n} with a name{}.pdf", " of some length".repeat(14)).into());
             rig.app.attach_for_test(conv.id.clone(), names.collect());
             let small = vec2(size.x, kit::WINDOW_MIN.y);
-            let (texts, _) = rig.run(small, vec![]);
+            let texts = rig.run(small, vec![]);
             let cut = cut_off(&texts, Rect::from_min_size(Pos2::ZERO, small + chrome_extra()));
             assert!(cut.is_empty(), "chips at {small:?}: {cut:#?}");
             assert!(texts.iter().any(|(t, ..)| t.starts_with("Report 0") && t.ends_with(".pdf")));
@@ -999,7 +1023,7 @@ fn home_keeps_room_for_the_name_beside_the_chats_button() {
     rig.app.shared.chat.set_state(super::chat::demo::state());
     for w in [kit::WINDOW_MIN.x, 420.0, kit::WINDOW_SIZE.x, 700.0] {
         let size = vec2(w, kit::WINDOW_SIZE.y);
-        let (texts, _) = rig.run(size, vec![]);
+        let texts = rig.run(size, vec![]);
         let cut = cut_off(&texts, Rect::from_min_size(Pos2::ZERO, size + chrome_extra()));
         assert!(cut.is_empty(), "at {w}: {cut:#?}");
         let name = texts.iter().find(|(t, ..)| t.starts_with("Maximiliana")).expect("our name").1;
