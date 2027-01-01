@@ -128,6 +128,7 @@ impl Talk {
             messages: self.messages,
             has_older: false,
             unread,
+            preparing: 0,
             last_activity_ms: self.at,
             left: false,
         })
@@ -252,7 +253,7 @@ pub fn screen() -> call_video::DecodedFrame {
 }
 
 /// A sky, a sun, hills behind hills, and their reflection in some.
-fn landscape(n: u8, [w, h]: [usize; 2]) -> ColorImage {
+pub fn landscape(n: u8, [w, h]: [usize; 2]) -> ColorImage {
     let rgb = Color32::from_rgb;
     // Top and bottom of the sky, the far and the near hills.
     let (sky, glow, far, near) = match n % 4 {

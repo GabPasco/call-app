@@ -315,6 +315,7 @@ mod tests {
             messages: ids.map(|n| message(n, if n % 3 == 0 { "me" } else { "bob" }, n as i64 * 1000)).collect(),
             has_older,
             unread: 0,
+            preparing: 0,
             last_activity_ms: 0,
             left: false,
         })

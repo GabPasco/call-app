@@ -63,7 +63,6 @@ struct NetState {
 
 /// One connection.
 struct Wire {
-    ends: [String; 2],
     closed: watch::Sender<bool>,
 }
 
@@ -161,10 +160,7 @@ impl Transport for FakeNode {
         tokio::time::sleep(delay).await;
         let mut net = self.net.lock();
         let Some(peer) = net.online.get(target).cloned() else { bail!("offline") };
-        let wire = Arc::new(Wire {
-            ends: [self.id.clone(), target.to_string()],
-            closed: watch::channel(false).0,
-        });
+        let wire = Arc::new(Wire { closed: watch::channel(false).0 });
         net.wires.push(wire.clone());
         drop(net);
         let (a_tx, a_rx) = mpsc::unbounded_channel();

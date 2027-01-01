@@ -21,7 +21,7 @@ use crate::ui::widgets::{self, Icon};
 use crate::ui::{ActiveSheet, App};
 
 /// Largest texture side for a picture here.
-const VIEWER_TEX: u32 = 2560;
+pub const VIEWER_TEX: u32 = 2560;
 /// Room for the toolbar over the picture and the player's bar under it.
 const BAR_H: f32 = 62.0;
 
@@ -76,6 +76,15 @@ impl Viewer {
         if let Some(c) = self.clip.as_ref().filter(|c| c.player.is_playing()) {
             c.player.set_playing(false);
         }
+    }
+
+    /// Where the open clip is, its picture's size, and whether it's going.
+    #[cfg(test)]
+    pub fn playing(&self) -> Option<(std::time::Duration, Vec2, bool)> {
+        let player = &self.clip.as_ref()?.player;
+        assert_eq!(player.error(), None);
+        let (_, size) = self.video.as_ref()?.texture()?;
+        Some((player.position(), size, player.is_playing()))
     }
 
     /// Have the clip of `att` open, and its newest frame ready to draw.
