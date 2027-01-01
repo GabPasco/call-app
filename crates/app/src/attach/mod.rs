@@ -7,8 +7,6 @@
 //! Files and names come from other people: what a file is gets decided by its content,
 //! sizes are bounded before anything is allocated, and a file that can't be decoded is an
 //! error, never a panic.
-// Until the chat service and UI use all of it.
-#![allow(dead_code, unused_imports)]
 
 mod dialogs;
 mod files;

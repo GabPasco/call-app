@@ -70,6 +70,7 @@ impl App {
             messages: Vec::new(),
             has_older: false,
             unread: 0,
+            preparing: 0,
             last_activity_ms: 0,
             left: false,
         })
@@ -101,6 +102,7 @@ impl App {
         let line = ui.available_rect_before_wrap();
         ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, pal.border));
         self.composer(ui, pal, &conv);
+        self.preparing_line(ui, pal, conv.preparing);
         let area = ui.available_rect_before_wrap();
         if conv.messages.is_empty() && !conv.has_older {
             self.empty_conversation(ui, pal, &conv, area);
@@ -242,6 +244,34 @@ impl App {
             }
         };
         super::centered_line(ui, pal, c + vec2(0.0, 46.0), &line, area.width());
+    }
+
+    /// "Preparing 2 files…" while what was just sent is checked and copied, at the foot of
+    /// the messages, where it will appear.
+    fn preparing_line(&self, ui: &mut Ui, pal: &Palette, files: usize) {
+        // Most photos take no time, so this waits a moment before making room.
+        let t = ui.ctx().animate_bool_with_time(egui::Id::unique("chat_preparing"), files > 0, 0.4);
+        let open = if self.reduce_motion() { t.floor() } else { kit::ease_out_cubic((t * 2.0 - 1.0).max(0.0)) };
+        if files == 0 || open <= 0.0 {
+            return;
+        }
+        let line = if files == 1 { "Preparing 1 file…".to_string() } else { format!("Preparing {files} files…") };
+        egui::Panel::bottom("chat_preparing")
+            .exact_size(30.0 * open)
+            .resizable(false)
+            .frame(egui::Frame::new())
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.multiply_opacity(open);
+                let r = ui.max_rect();
+                let g = ui.painter().layout_no_wrap(line, FontId::proportional(12.5), pal.weak);
+                let text = pos2(r.right() - 16.0 - g.size().x, r.top() + 13.0 - g.size().y / 2.0);
+                let spin = Rect::from_center_size(pos2(text.x - 15.0, r.top() + 13.0), Vec2::splat(15.0));
+                let resp = ui.interact(r, ui.scope_id().with("line"), Sense::hover());
+                resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, g.text()));
+                ui.painter().galley(text, g, pal.weak);
+                crate::ui::widgets::spinner(&mut ui.new_child(UiBuilder::new().max_rect(spin)), 15.0, pal.accent_text);
+            });
     }
 
     fn message_list(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, conv: &Arc<Conversation>, area: Rect) {
@@ -519,6 +549,7 @@ mod tests {
             messages: vec![],
             has_older: false,
             unread: 0,
+            preparing: 0,
             last_activity_ms: 0,
             left,
         };

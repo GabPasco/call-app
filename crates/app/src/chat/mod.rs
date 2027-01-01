@@ -7,8 +7,6 @@
 //!
 //! Inside: [`service`] is the background task, [`store`] the disk, [`transport`] the seam
 //! to `call_net::chat`, [`logic`] and [`group`] the pure decisions.
-// Until `ui::chat` uses all of it.
-#![allow(dead_code)]
 
 mod group;
 mod logic;

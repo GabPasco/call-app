@@ -28,7 +28,9 @@ pub(super) struct Rig {
     time: f64,
     /// The window has the keyboard.
     pub focused: bool,
-    _rt: tokio::runtime::Runtime,
+    /// Files let go over the window, for the next pass.
+    pub dropped: Vec<egui::DroppedFileHandle>,
+    _rt: Option<tokio::runtime::Runtime>,
 }
 
 /// What one settled pass painted.
@@ -74,7 +76,7 @@ fn cut_off(texts: &[(String, Rect, Rect)], screen: Rect) -> Vec<&(String, Rect, 
         .collect()
 }
 
-fn collect_texts(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+pub(super) fn collect_texts(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
     match shape {
         Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, clip, out)),
         Shape::Text(t) if !t.galley.text().trim().is_empty() => {
@@ -109,12 +111,19 @@ impl Rig {
             s.my_id = Some("me".into());
             s.call = Some(info);
         }
+        let mut rig = Self::with(shared, rt.handle());
+        rig._rt = Some(rt);
+        rig
+    }
+
+    /// The app around `shared`.
+    pub fn with(shared: Shared, rt: &tokio::runtime::Handle) -> Self {
         let ctx = egui::Context::default();
         kit::apply(&ctx);
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
-        let updater = Updater::new(rt.handle(), shared.clone());
+        let updater = Updater::new(rt, shared.clone());
         let app = App::new(ControllerHandle::detached(shared), updater, &ctx, "call-app".into(), None);
-        Self { ctx, app, time: 0.0, focused: true, _rt: rt }
+        Self { ctx, app, time: 0.0, focused: true, dropped: Vec::new(), _rt: None }
     }
 
     /// One frame of the whole app, as eframe runs it, in a focused window.
@@ -125,6 +134,7 @@ impl Rig {
         self.time += 0.1;
         let mut input =
             egui::RawInput { time: Some(self.time), screen_rect: Some(screen), events, ..Default::default() };
+        input.dropped_files = std::mem::take(&mut self.dropped);
         let window = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
         window.native_pixels_per_point = Some(scale);
         window.focused = Some(self.focused);

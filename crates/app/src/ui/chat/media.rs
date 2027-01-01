@@ -20,7 +20,7 @@ use crate::ui::widgets::{self, Icon};
 /// Space between the pictures of a grid.
 const GAP: f32 = 3.0;
 /// Largest texture side for a picture in a bubble and for its thumbnail.
-const BUBBLE_TEX: u32 = 800;
+pub const BUBBLE_TEX: u32 = 800;
 const THUMB_TEX: u32 = 320;
 
 /// Textures for the chat's pictures, with the small preview standing in until the

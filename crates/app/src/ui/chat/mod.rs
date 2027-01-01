@@ -10,6 +10,10 @@ mod composer;
 mod conversation;
 #[cfg(test)]
 pub(super) mod demo;
+#[cfg(test)]
+mod e2e;
+#[cfg(test)]
+mod fixtures;
 mod group;
 mod list;
 mod media;
@@ -482,7 +486,7 @@ mod tests {
     use super::*;
     use crate::call::{CallInfo, Phase};
     use crate::chat::ChatState;
-    use crate::ui::layout_tests::Rig;
+    use crate::ui::layout_tests::{Rig, collect_texts};
 
     const SIZE: egui::Vec2 = kit::WINDOW_SIZE;
 
@@ -692,6 +696,46 @@ mod tests {
             let (texts, _) = rig.run(size, vec![]);
             assert!(place(&texts, 299).is_some(), "at {size:?}");
         }
+    }
+
+    #[test]
+    fn files_being_prepared_show_under_the_messages_without_hiding_any() {
+        let mut rig = rig(vec![demo::with_mira()], false);
+        rig.app.open_chat(false, mira());
+        // Nothing but the line may ask for frames: no blinking text cursor.
+        rig.app.shared.edit_config(|c| c.reduce_motion = false);
+        rig.ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
+        let set = |rig: &mut Rig, files| {
+            let mut conv = (*demo::with_mira()).clone();
+            conv.preparing = files;
+            let state = ChatState { conversations: vec![Arc::new(conv)], error: None };
+            rig.app.shared.chat.set_state(state);
+        };
+        let prepare = |rig: &mut Rig, files| {
+            set(rig, files);
+            rig.run(kit::WINDOW_SIZE, vec![]);
+            rig.run(kit::WINDOW_SIZE, vec![])
+        };
+        let bottom = |texts: &[(String, Rect, Rect)], what: &str| {
+            texts.iter().filter(|t| t.0 == what).map(|t| t.1.bottom()).next_back().unwrap()
+        };
+        let (before, _) = prepare(&mut rig, 0);
+        // A photo is done before anything shows.
+        set(&mut rig, 1);
+        let mut out = rig.pass(kit::WINDOW_SIZE, 1.0, vec![]);
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|s| collect_texts(&s.shape, s.clip_rect, &mut texts));
+        assert_eq!(texts, before);
+        let (during, soon) = prepare(&mut rig, 2);
+        assert!(soon.as_millis() < 100, "{soon:?}");
+        let last = "See you on Saturday";
+        assert!(bottom(&during, last) < bottom(&during, "Preparing 2 files…") - 10.0);
+        assert!(bottom(&during, last) < bottom(&before, last), "still at the end");
+        assert!(shows(&prepare(&mut rig, 1).0, "Preparing 1 file…"));
+        let (after, later) = prepare(&mut rig, 0);
+        assert_eq!(after, before);
+        assert!(later.as_secs() > 10, "{later:?}");
     }
 
     #[test]

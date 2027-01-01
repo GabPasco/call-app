@@ -4,6 +4,7 @@
 //! (default: `chat-shots` at the top of the repository).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +14,9 @@ use eframe::egui::{self, TextureHandle, Vec2, vec2};
 use eframe::egui::epaint::text::{FallbackRequest, FontData, FontInsert, FontPriority, InsertFontFamily};
 use eframe::egui_wgpu::{self, Renderer, wgpu};
 
-use super::demo;
+use super::{demo, e2e};
 use crate::call::{CallInfo, PeerInfo, PeerStatus, Phase};
-use crate::chat::ConversationId;
+use crate::chat::{ChatState, ConversationId};
 use crate::config::{Contact, ThemeMode};
 use crate::ui::layout_tests::Rig;
 use crate::ui::{ActiveSheet, chrome_extra, kit};
@@ -41,6 +42,15 @@ impl Camera {
         Self { device, queue, dir }
     }
 
+    fn upload(&self, renderer: &mut Renderer, textures: &mut egui::TexturesDelta) {
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                renderer.update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        textures.clear();
+    }
+
     /// Settle the whole app at `content`, draw it and save it as `name`.
     fn shoot(&self, rig: &mut Rig, renderer: &mut Renderer, content: Vec2, name: &str) {
         let size = content + chrome_extra();
@@ -49,12 +59,7 @@ impl Camera {
         let mut last = None;
         for _ in 0..6 {
             let mut out = rig.pass(content, SCALE, Vec::new());
-            for (id, deltas) in &out.textures_delta.set {
-                for delta in deltas {
-                    renderer.update_texture(&self.device, &self.queue, *id, delta);
-                }
-            }
-            out.textures_delta.clear();
+            self.upload(renderer, &mut out.textures_delta);
             last = Some(out);
         }
         let out = last.unwrap();
@@ -151,6 +156,28 @@ fn stage(theme: ThemeMode, in_call: bool) -> (Rig, Vec<TextureHandle>) {
     }));
     let pictures = demo::pictures(&rig.ctx.clone(), &mut rig.app);
     (rig, pictures)
+}
+
+/// The same story the end-to-end test tells, with files as large as people's.
+#[test]
+#[ignore = "writes screenshots to look at"]
+fn real_shots() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let cam = rt.block_on(Camera::new());
+    for (theme, t) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let mut world = e2e::World::new(&["Ana", "Bo", "Cleo"], theme);
+        world.people.iter_mut().for_each(|p| p.scale = SCALE);
+        let mut renderers = HashMap::new();
+        let files = e2e::Files { photo: 700, video: (1280, 720, 5) };
+        e2e::story(&mut world, &files, &mut |p, moment| {
+            // Someone who opened the app again starts over with the textures too.
+            let renderer = renderers
+                .entry((p.name, moment == "list"))
+                .or_insert_with(|| Renderer::new(&cam.device, FORMAT, Default::default()));
+            cam.upload(renderer, &mut p.textures);
+            cam.shoot(&mut p.rig, renderer, p.size, &format!("real-{moment}-{t}"));
+        });
+    }
 }
 
 #[test]
@@ -255,6 +282,14 @@ fn shots() {
         rig.app.shared.chat.set_state(state.clone());
         rig.run(normal, vec![egui::Event::PointerMoved(egui::pos2(300.0, 255.0))]);
         shoot(&mut rig, normal, "scrolled-up");
+        // Files on their way out.
+        let mut conv = (*demo::with_mira()).clone();
+        conv.preparing = 2;
+        rig.app.shared.chat.set_state(ChatState { conversations: vec![Arc::new(conv)], error: None });
+        rig.app.chat.thread.jump_to_bottom();
+        for size in [normal, min] {
+            shoot(&mut rig, size, "preparing");
+        }
         // A group we left.
         let mut conv = (*state.conversations[1]).clone();
         conv.left = true;
