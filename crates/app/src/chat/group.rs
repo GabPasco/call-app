@@ -67,6 +67,22 @@ impl Departed {
         new > self.version
             && gone <= new.departures().saturating_sub(self.version.departures())
     }
+
+    /// `info` from `peer` outranks our leaving without knowing of it, so it put us back in
+    /// the others' list: the same state without us. Always the same for the same `info`.
+    pub fn leave_again(&self, info: GroupInfo, peer: &str, me: &str) -> Option<GroupInfo> {
+        if Version::of(&info) <= self.version || !has(&info, peer) || self.is_invitation(&info) {
+            return None;
+        }
+        let mut group = Group {
+            info,
+            left: false,
+            synced: BTreeMap::new(),
+            dropped: BTreeSet::new(),
+            edits: Vec::new(),
+        };
+        group.edit(Edit::Leave, me).then_some(group.info)
+    }
 }
 
 /// A change we made.
@@ -632,6 +648,13 @@ mod tests {
         assert!(!departed.is_invitation(&net.group("c").info));
         net.edit("c", add(&["e"]));
         assert!(!departed.is_invitation(&net.group("c").info));
+        // That one needs an answer, which outranks it; the state from before doesn't.
+        let info = net.group("c").info.clone();
+        let answer = departed.leave_again(info.clone(), "c", "a").unwrap();
+        assert!(!has(&answer, "a") && Version::of(&answer) > Version::of(&info));
+        assert_eq!(departed.leave_again(answer, "c", "a"), None);
+        assert_eq!(departed.leave_again(info, "x", "a"), None);
+        assert_eq!(departed.leave_again(Net::new(&team, &team).agreed(), "c", "a"), None);
         // Added again by someone who knew, also after others left.
         let mut net = Net::new(&team, &team);
         let departed = forgotten(&mut net);

@@ -118,9 +118,9 @@ pub struct SavedConversation {
     pub unanswered: usize,
     #[serde(default)]
     pub unanswered_bytes: u64,
-    /// The line saying that there is no room for more of them.
+    /// Position and length of the line saying that there is no room for more of them.
     #[serde(default)]
-    pub notice: Option<MessageId>,
+    pub notice_at: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
