@@ -840,6 +840,7 @@ dependencies = [
  "iroh",
  "iroh-tickets",
  "noq-proto",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",
