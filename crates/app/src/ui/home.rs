@@ -11,6 +11,7 @@ use super::widgets::{self, Icon};
 use super::{App, keys, shortcut_text};
 use crate::call::logic::{normalize_target, short_id};
 use crate::call::{Command, Phase, UiState};
+use crate::chat::ConversationId;
 use crate::config::Contact;
 use crate::update::Status as UpdateStatus;
 
@@ -87,13 +88,15 @@ impl App {
     pub(super) fn home(&mut self, ui: &mut Ui, state: &UiState) {
         let pal = kit::palette(ui.ctx());
         let ctx = ui.ctx().clone();
+        // The chats button has its name on it when there's room for it and ours.
+        let chats_w = if ui.available_width() >= 420.0 { kit::button_width(ui, true, "Chats", 36.0) } else { 36.0 };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Hi,").size(24.0).color(pal.weak));
-                    let w = (ui.available_width() - 100.0).max(80.0);
+                    let w = (ui.available_width() - 106.0 - chats_w).max(80.0);
                     self.name_label(ui, pal, 24.0, w);
                 });
                 let (c, text, tip) = network_status(pal, state);
@@ -107,10 +110,12 @@ impl App {
                     self.toggle_settings();
                 }
                 self.pin_button(ui, pal, 36.0);
+                self.home_chats_button(ui, pal, state, chats_w > 36.0);
             });
         });
         ui.add_space(8.0);
         self.network_strip(ui, pal, state);
+        self.chat_error_strip(ui, pal);
         self.update_strip(ui, pal);
 
         // The dial box.
@@ -538,12 +543,16 @@ impl App {
         }
     }
 
-    /// Right-click menu on a saved contact: rename, copy their ID, remove.
+    /// Right-click menu on a saved contact: message, rename, copy their ID, remove.
     /// Returns true while it is open.
     fn contact_menu(&mut self, resp: &Response, pal: &Palette, c: &Contact) -> bool {
         kit::show_context_menu(resp, pal, 220.0, |ui| {
             kit::menu_person(ui, pal, &c.name, &c.id, &short_id(&c.id));
             kit::menu_separator(ui, pal);
+            if kit::menu_item(ui, pal, Some(Icon::Chat), "Message", pal.text).clicked() {
+                self.open_chat(false, ConversationId::Direct(c.id.clone()));
+                ui.close();
+            }
             if kit::menu_item(ui, pal, Some(Icon::Edit), "Rename", pal.text).clicked() {
                 self.open_rename_contact(c.id.clone(), c.name.clone());
                 ui.close();
@@ -572,7 +581,7 @@ impl App {
     }
 
     /// The node failed or is still starting: one strip, with Retry when offline.
-    fn network_strip(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState) {
+    pub(super) fn network_strip(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState) {
         match &state.phase {
             Phase::Failed { error } => {
                 kit::strip_detail(
