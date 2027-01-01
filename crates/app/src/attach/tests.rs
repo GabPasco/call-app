@@ -199,6 +199,18 @@ fn file_names_are_made_safe() {
     ] {
         assert_eq!(safe_file_name(name), want, "{name:?}");
     }
+    // What a long name is cut to doesn't end in a dot, nor in an extension it didn't have.
+    let x = |n| "x".repeat(n);
+    for (name, want) in [
+        (x(119) + "." + &x(50), x(119)),
+        (x(118) + " ." + &x(50), x(118)),
+        (x(116) + ".exercise-book", x(116)),
+        (x(115) + "...." + &x(50) + ".png", x(115) + ".png"),
+        (x(300) + ".jpeg", x(115) + ".jpeg"),
+    ] {
+        assert_eq!(safe_file_name(&name), want, "{name:?}");
+        assert_eq!(safe_file_name(&want), want, "already safe");
+    }
     for long in ["é".repeat(300) + ".jpeg", "x".repeat(300), format!("a.{}", "b".repeat(300))] {
         let safe = safe_file_name(&long);
         assert!((1..=121).contains(&safe.len()), "{} bytes", safe.len());

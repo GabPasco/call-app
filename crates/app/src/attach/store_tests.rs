@@ -46,6 +46,23 @@ fn gif(frames: &[[u8; 4]], delay_ms: u32) -> Vec<u8> {
     out
 }
 
+/// A GIF of one-pixel frames that claims to be `w × h`: 66 bytes with two frames.
+fn claims(w: u16, h: u16, frames: usize) -> Vec<u8> {
+    let mut v = [b"GIF89a".as_slice(), &w.to_le_bytes(), &h.to_le_bytes(), &[0x80, 0, 0, 250, 0, 0, 0, 0, 250]].concat();
+    for _ in 0..frames {
+        v.extend([0x21, 0xF9, 4, 0, 2, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0]);
+    }
+    v.push(0x3B);
+    v
+}
+
+fn is_animated(store: &ImageStore, key: &str) -> bool {
+    match &store.entries[key].state {
+        State::Ready { animation, .. } => animation.is_some(),
+        _ => panic!("{key} isn't shown"),
+    }
+}
+
 #[test]
 fn shows_images_at_their_size_within_the_texture_limit() {
     let d = Dir::new("store-show");
@@ -129,13 +146,21 @@ fn images_scrolled_past_are_not_decoded() {
     for id in 1..=4 {
         queue.push(load(id));
     }
-    queue.push(Job::NextFrame(9));
-    assert_eq!(queue.cancel(|id| id == 2 || id == 9), [2]);
-    // Animations first, then the newest.
-    assert!(matches!(queue.pop(), Some(Job::NextFrame(9))));
-    for want in [4, 3, 1] {
-        assert!(matches!(queue.pop(), Some(Job::Load { id, .. }) if id == want));
+    for id in 7..=9 {
+        queue.push(Job::NextFrame(id));
     }
+    queue.push(Job::Forget(5));
+    assert_eq!(queue.cancel(|id| id == 2 || id == 9), [2]);
+    // Freeing first; then animations in order and images, the newest first, take turns.
+    let order: Vec<_> = (0..7)
+        .map(|_| match queue.pop().unwrap() {
+            Job::Forget(id) => ("forget", id),
+            Job::NextFrame(id) => ("frame", id),
+            Job::Load { id, .. } => ("load", id),
+        })
+        .collect();
+    let want = [("forget", 5), ("frame", 7), ("load", 4), ("frame", 8), ("load", 3), ("frame", 9), ("load", 1)];
+    assert_eq!(order, want);
     queue.close();
     assert!(queue.pop().is_none());
 }
@@ -183,7 +208,7 @@ fn gifs_play_in_a_loop_only_while_drawn() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let worker = store.worker.as_ref().unwrap();
-    assert!(lock(&worker.queue.jobs).0.is_empty());
+    assert!(lock(&worker.queue.jobs).waiting.is_empty());
     assert!(worker.done.len() <= 1);
 }
 
@@ -195,11 +220,81 @@ fn a_gif_of_one_frame_is_a_picture_and_a_cut_one_still_shows() {
     let whole = gif(&[[250, 0, 0, 255], [0, 250, 0, 255], [0, 0, 250, 255]], 50);
     let cut = bytes(whole[..whole.len() - 30].to_vec());
     settle(&ctx, &mut store, "cut", &cut, 100);
-    let animated = |key| match &store.entries[key].state {
-        State::Ready { animation, .. } => animation.is_some(),
-        _ => panic!("{key} isn't shown"),
-    };
-    assert!(!animated("one") && animated("cut"));
+    assert!(!is_animated(&store, "one") && is_animated(&store, "cut"));
+}
+
+#[test]
+fn animations_count_with_all_the_memory_they_hold() {
+    let d = Dir::new("store-canvas");
+    let ctx = egui::Context::default();
+    let mut store = ImageStore::default();
+    let source = ImageSource::File(d.file("a.gif", &claims(2000, 2000, 2)));
+    settle(&ctx, &mut store, "0", &source, 100);
+    assert!(is_animated(&store, "0"));
+    let each = 2000 * 2000 * 4;
+    assert!((each..each + 100_000).contains(&store.entries["0"].bytes()), "{}", store.entries["0"].bytes());
+
+    // Scrolling through many leaves only as many decoders as fit in the budget.
+    for i in 1..20 {
+        settle(&ctx, &mut store, &i.to_string(), &source, 100);
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        pass(&ctx, |c| store.get(c, "19", &source, 100));
+        let open = store.worker.as_ref().unwrap().queue.open.load(std::sync::atomic::Ordering::Relaxed);
+        if store.entries.len() <= BUDGET / each && open <= BUDGET / each {
+            break;
+        }
+        assert!(Instant::now() < end, "{open} decoders for {} images", store.entries.len());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn animations_too_large_to_play_are_pictures() {
+    let d = Dir::new("store-large-gif");
+    let ctx = egui::Context::default();
+    let mut store = ImageStore::default();
+    // The second is as large as what can be sent.
+    for (key, w, h) in [("a", 2049, 2048), ("b", 8900, 8900)] {
+        let path = d.file(key, &claims(w, h, 2));
+        assert!(crate::attach::prepare(&path).is_ok());
+        let ImageState::Ready { size, .. } = settle(&ctx, &mut store, key, &ImageSource::File(path), 100) else {
+            panic!("{key} can be sent but not shown")
+        };
+        assert_eq!(size, egui::vec2(w.into(), h.into()));
+        assert!(!is_animated(&store, key));
+        assert!(store.entries[key].bytes() <= 100 * 100 * 4);
+    }
+}
+
+#[test]
+fn images_load_next_to_heavy_animations() {
+    let d = Dir::new("store-heavy");
+    let ctx = egui::Context::default();
+    let mut store = ImageStore::default();
+    // Frames of 20 ms that take longer than that to decode here, or close to it.
+    let heavy = ImageSource::File(d.file("heavy", &claims(2048, 2048, 50)));
+    let keys = ["h1", "h2", "h3"];
+    for key in keys {
+        settle(&ctx, &mut store, key, &heavy, 300);
+    }
+    let png = bytes(encoded(two_halves(30, 30), ImageFormat::Png));
+    let start = Instant::now();
+    for i in 0..10 {
+        let key = format!("png{i}");
+        while !matches!(
+            pass(&ctx, |c| {
+                keys.iter().for_each(|k| drop(store.get(c, k, &heavy, 300)));
+                store.get(c, &key, &png, 100)
+            }),
+            ImageState::Ready { .. }
+        ) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{key} never loaded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(keys.iter().all(|k| is_animated(&store, k)), "they go on");
 }
 
 #[test]

@@ -24,6 +24,11 @@ const MAX_PREVIEW_SIDE: u32 = 1024;
 /// Most memory for one decoded picture (16-bit RGBA within the limits is refused).
 const MAX_DECODED_BYTES: u64 = 400 * 1024 * 1024;
 
+/// Largest animation played (2048×2048); beyond it, only the first picture is shown. The
+/// decoder keeps a whole canvas for as long as it plays, and goes over all of it for every
+/// frame, however small the file and the frame are.
+pub(super) const MAX_ANIMATED_PIXELS: u64 = 2048 * 2048;
+
 /// Animation frames faster than this are shown at [`DEFAULT_FRAME_TIME`], as browsers do.
 const MIN_FRAME_TIME: Duration = Duration::from_millis(20);
 const DEFAULT_FRAME_TIME: Duration = Duration::from_millis(100);
@@ -59,6 +64,13 @@ fn limits(source: &ImageSource) -> Limits {
     l.max_image_width = Some(side);
     l.max_image_height = Some(side);
     l.max_alloc = Some(MAX_DECODED_BYTES);
+    l
+}
+
+/// The same for an animation, whose decoder holds up to three canvases at once.
+fn animation_limits(source: &ImageSource) -> Limits {
+    let mut l = limits(source);
+    l.max_alloc = Some(3 * 4 * MAX_ANIMATED_PIXELS);
     l
 }
 
@@ -183,7 +195,8 @@ pub(super) struct Animation {
 }
 
 impl Animation {
-    /// `None` if the format or this file isn't animated, judging by its header.
+    /// `None` if the format or this file isn't animated, judging by its header, or is too
+    /// large to play.
     pub(super) fn open(source: &ImageSource, format: ImageFormat, max_side: u32) -> Result<Option<Self>> {
         let Some((size, frames)) = frames(source, format)? else { return Ok(None) };
         Ok(Some(Self { source: source.clone(), format, max_side, size, frames }))
@@ -191,6 +204,11 @@ impl Animation {
 
     pub(super) fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Bytes the decoder keeps while it exists.
+    pub(super) fn canvas_bytes(&self) -> usize {
+        self.size.0 as usize * self.size.1 as usize * 4
     }
 
     /// The next frame, until the last. Damage ends it early.
@@ -211,21 +229,29 @@ impl Animation {
     }
 }
 
-/// An animated picture's size and frames.
+fn playable(decoder: &impl ImageDecoder) -> bool {
+    let (w, h) = decoder.dimensions();
+    u64::from(w) * u64::from(h) <= MAX_ANIMATED_PIXELS
+}
+
+/// An animated picture's size and frames, if it is one we play.
 fn frames(source: &ImageSource, format: ImageFormat) -> Result<Option<((u32, u32), Frames<'static>)>> {
     match format {
         ImageFormat::Gif => {
             let mut d = GifDecoder::new(open(source)?).map_err(readable)?;
-            d.set_limits(limits(source)).map_err(readable)?;
+            if !playable(&d) {
+                return Ok(None);
+            }
+            d.set_limits(animation_limits(source)).map_err(readable)?;
             check_size(&d)?;
             Ok(Some((d.dimensions(), d.into_frames())))
         }
         ImageFormat::WebP => {
             let mut d = WebPDecoder::new(open(source)?).map_err(readable)?;
-            if !d.has_animation() {
+            if !d.has_animation() || !playable(&d) {
                 return Ok(None);
             }
-            d.set_limits(limits(source)).map_err(readable)?;
+            d.set_limits(animation_limits(source)).map_err(readable)?;
             check_size(&d)?;
             Ok(Some((d.dimensions(), d.into_frames())))
         }

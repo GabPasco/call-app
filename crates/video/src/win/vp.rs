@@ -60,6 +60,8 @@ pub(crate) struct Converter {
     /// and array slice. The views keep their textures alive, so a key can't be reused
     /// while cached.
     input_views: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
+    /// Most views kept; any beyond are stale.
+    max_views: usize,
 }
 
 // SAFETY: the video device/context are interfaces of a multithread-protected D3D11
@@ -72,7 +74,8 @@ impl Converter {
     /// path on the receiving side (and openh264's converter) assumes.
     pub(crate) fn new(dev: &Device, width: u32, height: u32) -> Result<Self> {
         let colors = (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
-        Self::with_colors(dev, width, height, colors)
+        // The capture pool only has a couple of textures, large ones.
+        Self::with_colors(dev, width, height, colors, 8)
     }
 
     /// For decoded NV12 or P010, whose colors stay as they are: the same color space on
@@ -83,7 +86,8 @@ impl Converter {
         } else {
             DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
         };
-        Self::with_colors(dev, width, height, (space, space))
+        // Decoders have a couple dozen slices, all of one texture.
+        Self::with_colors(dev, width, height, (space, space), 32)
     }
 
     fn with_colors(
@@ -91,6 +95,7 @@ impl Converter {
         width: u32,
         height: u32,
         colors: (DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_TYPE),
+        max_views: usize,
     ) -> Result<Self> {
         Ok(Self {
             video_device: dev.device.cast().context("device has no video support")?,
@@ -102,6 +107,7 @@ impl Converter {
             output_view: None,
             colors,
             input_views: Vec::new(),
+            max_views,
         })
     }
 
@@ -239,9 +245,7 @@ impl Converter {
         unsafe { self.video_device.CreateVideoProcessorInputView(input, enumerator, &desc, Some(&mut view)) }
             .context("create video processor input view")?;
         let view = view.context("no input view")?;
-        // The capture pool only has a couple of textures, and decoders a couple dozen
-        // slices; anything beyond is stale.
-        if self.input_views.len() >= 32 {
+        if self.input_views.len() >= self.max_views {
             self.input_views.remove(0);
         }
         self.input_views.push((key, view.clone()));

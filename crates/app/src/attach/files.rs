@@ -24,7 +24,16 @@ pub fn safe_file_name(name: &str) -> String {
         _ => (clean, None),
     };
     let room = MAX_NAME_LEN - ext.map_or(0, |e| e.len() + 1);
-    let stem = stem[..floor_char_boundary(stem, room)].trim_end();
+    let mut kept = &stem[..floor_char_boundary(stem, room)];
+    if ext.is_none()
+        && kept.len() < stem.len()
+        && let Some((before, end)) = kept.rsplit_once('.')
+        && end.len() <= 10
+    {
+        // What the cut made look like an extension isn't one: ".exercise" isn't ".exe".
+        kept = before;
+    }
+    let stem = kept.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     if stem.is_empty() {
         return match ext {
             Some(ext) => format!("file.{ext}"),

@@ -417,6 +417,172 @@ fn write_tagged_mp4(path: &Path, w: u32, h: u32, color: YuvColor) -> Result<()> 
     Ok(())
 }
 
+/// Gray pictures of 100 ms each as a WebM-style Matroska file the way browsers record it:
+/// written in one go, with sizes unknown and no index. `duration` in ms, if it has one.
+/// Only the first picture is a keyframe. With silent AAC sound when `sound`.
+fn mkv_without_index(levels: &[u8], duration: Option<f64>, sound: bool) -> Vec<u8> {
+    use openh264::encoder::Encoder;
+    use openh264::formats::YUVSlices;
+    fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
+        [id, &(0x0100_0000_0000_0000 | data.len() as u64).to_be_bytes(), data].concat()
+    }
+    let number = |id: &[u8], v: u32| element(id, &v.to_be_bytes());
+    const UNKNOWN: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    const SIDE: usize = 64;
+
+    let mut encoder = Encoder::new().unwrap();
+    let (mut parameters, mut pictures) = (Vec::new(), Vec::new());
+    for &level in levels {
+        let (y, c) = (vec![level; SIDE * SIDE], vec![128; SIDE * SIDE / 4]);
+        let slices = YUVSlices::new((&y, &c, &c), (SIDE, SIDE), (SIDE, SIDE / 2, SIDE / 2));
+        let stream = encoder.encode(&slices).unwrap().to_vec();
+        // Start codes become lengths; the parameter sets (7, 8) go to the header.
+        let mut picture = Vec::new();
+        for nal in split_nals(&stream) {
+            match nal[0] & 31 {
+                7 | 8 => parameters.push(nal.to_vec()),
+                _ => picture.extend([&(nal.len() as u32).to_be_bytes(), nal].concat()),
+            }
+        }
+        pictures.push(picture);
+    }
+    let (sps, pps) = (&parameters[0], &parameters[1]);
+    let avcc = [
+        &[1, sps[1], sps[2], sps[3], 0xFF, 0xE1],
+        (sps.len() as u16).to_be_bytes().as_slice(),
+        sps,
+        &[1],
+        &(pps.len() as u16).to_be_bytes(),
+        pps,
+    ]
+    .concat();
+    let size = [number(&[0xB0], SIDE as u32), number(&[0xBA], SIDE as u32)].concat();
+    let video = [
+        number(&[0xD7], 1),
+        number(&[0x73, 0xC5], 1),
+        number(&[0x83], 1),
+        element(&[0x86], b"V_MPEG4/ISO/AVC"),
+        element(&[0x63, 0xA2], &avcc),
+        element(&[0xE0], &size),
+    ]
+    .concat();
+    let format = [element(&[0xB5], &48_000f32.to_be_bytes()), number(&[0x9F], 2)].concat();
+    let audio = [
+        number(&[0xD7], 2),
+        number(&[0x73, 0xC5], 2),
+        number(&[0x83], 2),
+        element(&[0x86], b"A_AAC"),
+        // AAC-LC, 48 kHz, stereo.
+        element(&[0x63, 0xA2], &[0x11, 0x90]),
+        element(&[0xE1], &format),
+    ]
+    .concat();
+    let mut tracks = element(&[0xAE], &video);
+    if sound {
+        tracks.extend(element(&[0xAE], &audio));
+    }
+    let mut info = [
+        number(&[0x2A, 0xD7, 0xB1], 1_000_000),
+        element(&[0x4D, 0x80], b"test"),
+        element(&[0x57, 0x41], b"test"),
+    ]
+    .concat();
+    if let Some(ms) = duration {
+        info.extend(element(&[0x44, 0x89], &ms.to_be_bytes()));
+    }
+    let ebml = [
+        number(&[0x42, 0x86], 1),
+        number(&[0x42, 0xF7], 1),
+        number(&[0x42, 0xF2], 4),
+        number(&[0x42, 0xF3], 8),
+        element(&[0x42, 0x82], b"matroska"),
+        number(&[0x42, 0x87], 4),
+        number(&[0x42, 0x85], 2),
+    ]
+    .concat();
+    let mut out = element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml);
+    out.extend([&[0x18, 0x53, 0x80, 0x67], UNKNOWN.as_slice()].concat());
+    out.extend(element(&[0x15, 0x49, 0xA9, 0x66], &info));
+    out.extend(element(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+    for (i, picture) in pictures.iter().enumerate() {
+        out.extend([&[0x1F, 0x43, 0xB6, 0x75], UNKNOWN.as_slice()].concat());
+        out.extend(number(&[0xE7], i as u32 * 100));
+        // Track number, time within the cluster, keyframe or not.
+        out.extend(element(&[0xA3], &[&[0x81, 0, 0, if i == 0 { 0x80 } else { 0 }], picture.as_slice()].concat()));
+        // A block of AAC is 1024 samples, and these six bytes are a silent one.
+        for at in (0..).map(|n| n * 1024 / 48).skip_while(|at| *at < i * 100).take_while(|at| sound && *at < i * 100 + 100) {
+            let block = [0x82, 0, (at - i * 100) as u8, 0x80, 0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+            out.extend(element(&[0xA3], &block));
+        }
+    }
+    out
+}
+
+/// The NAL units of an Annex B stream.
+fn split_nals(stream: &[u8]) -> Vec<&[u8]> {
+    let starts: Vec<usize> = (0..stream.len().saturating_sub(3)).filter(|&i| stream[i..i + 3] == [0, 0, 1]).collect();
+    let ends = starts.iter().skip(1).copied().chain([stream.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&s, e)| {
+            let nal = &stream[s + 3..e];
+            &nal[..nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)]
+        })
+        .collect()
+}
+
+#[test]
+fn recordings_without_an_index_can_be_seeked_and_replayed() {
+    let _one = one_at_a_time();
+    let levels: Vec<u8> = (0..20).map(|i| 50 + i * 9).collect();
+    for (i, (duration, sound)) in [(Some(2000.0), false), (None, false), (None, true)].into_iter().enumerate() {
+        let t = Temp::with(&format!("recorded-{i}.mkv"), &mkv_without_index(&levels, duration, sound));
+        let info = probe(&t.0).unwrap();
+        assert_eq!((info.width, info.height, info.has_audio), (64, 64, sound));
+        assert_eq!(info.duration.is_zero(), duration.is_none());
+        let (w, h, _) = poster(&t.0, 64).unwrap();
+        assert_eq!((w, h), (64, 64));
+
+        for mut r in both(&t.0, 64) {
+            // This file must be one that Windows won't seek in, or it tests nothing.
+            // SAFETY: as in `seek`.
+            let moved = unsafe { r.inner.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0i64)) };
+            assert!(moved.is_err(), "the fixture has an index after all");
+            for _ in 0..2 {
+                // Forward, back, to the start, and again once everything was played.
+                for (to, at) in [(1250, 1200), (430, 400), (0, 0)] {
+                    r.seek(Duration::from_millis(to)).unwrap();
+                    let (got, frame) = first_picture(&mut r);
+                    assert!((ms(got) - at).abs() <= 2, "seeking to {to} showed the picture at {got:?}");
+                    let (want, luma) = (levels[at as usize / 100], frame.y[64 * 32 + 32]);
+                    assert!(luma.abs_diff(want) <= 4, "luma {luma} instead of {want} at {to}");
+                }
+                let mut left = 0;
+                while let Some(s) = r.next().unwrap() {
+                    left += matches!(s, ClipSample::Video { .. }) as usize;
+                }
+                assert_eq!(left, 19);
+            }
+            if sound {
+                r.seek(Duration::from_millis(730)).unwrap();
+                let at = loop {
+                    match r.read_audio().unwrap() {
+                        ClipRead::Sample(ClipSample::Audio { at, .. }) => break at,
+                        ClipRead::End => panic!("no sound"),
+                        _ => {}
+                    }
+                };
+                assert!((ms(at) - 730).abs() <= 2, "sound from {at:?}");
+            }
+            // Moving to the CPU seeks too.
+            r.seek(Duration::from_millis(900)).unwrap();
+            r.inner.restart_on_cpu().unwrap();
+            assert!((ms(first_picture(&mut r).0) - 900).abs() <= 2);
+        }
+    }
+}
+
 #[test]
 fn colors_are_read_as_the_file_says() {
     let _one = one_at_a_time();

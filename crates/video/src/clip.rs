@@ -101,15 +101,26 @@ pub fn probe(path: &Path) -> Result<ClipInfo> {
 
 /// A representative early frame scaled to fit `max_side`, as tightly packed RGBA.
 pub fn poster(path: &Path, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let mut reader = ClipReader::open(path, max_side)?;
+    let start = (reader.info().duration / 10).min(Duration::from_secs(1));
+    let mut frame = Ok(None);
+    if !start.is_zero() {
+        frame = reader.seek(start).and_then(|()| bright_frame(&mut reader));
+    }
+    if !matches!(frame, Ok(Some(_))) {
+        // Nothing readable there: take the start.
+        frame = ClipReader::open(path, max_side).and_then(|mut r| bright_frame(&mut r));
+    }
+    let frame = frame?.context("This video has no pictures")?;
+    Ok((frame.width, frame.height, frame.to_rgba()))
+}
+
+/// The next picture that isn't black, or the very next if they all are for a while.
+fn bright_frame(reader: &mut ClipReader) -> Result<Option<DecodedFrame>> {
     /// Frames looked at to get past a fade from black.
     const LOOK_AT: usize = 30;
     /// Mean luma under which a frame counts as black (black itself is 16).
     const DARK: u64 = 28;
-    let mut reader = ClipReader::open(path, max_side)?;
-    let start = (reader.info().duration / 10).min(Duration::from_secs(1));
-    if !start.is_zero() {
-        reader.seek(start)?;
-    }
     let mut first = None;
     let mut seen = 0;
     while seen < LOOK_AT {
@@ -118,8 +129,7 @@ pub fn poster(path: &Path, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
                 seen += 1;
                 let luma = frame.y.iter().map(|&y| u64::from(y)).sum::<u64>() / frame.y.len().max(1) as u64;
                 if luma > DARK {
-                    first = Some(frame);
-                    break;
+                    return Ok(Some(frame));
                 }
                 first.get_or_insert(frame);
             }
@@ -127,8 +137,7 @@ pub fn poster(path: &Path, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
             ClipRead::End => break,
         }
     }
-    let frame = first.context("This video has no pictures")?;
-    Ok((frame.width, frame.height, frame.to_rgba()))
+    Ok(first)
 }
 
 /// One decoded piece of a clip, in presentation order per stream.

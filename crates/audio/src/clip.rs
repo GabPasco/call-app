@@ -243,10 +243,19 @@ impl ClipOutput {
         Duration::from_micros(frames * 1_000_000 / u64::from(self.shared.rate))
     }
 
+    /// The device is gone: nothing more will be heard from this output. Cheap.
+    pub fn is_lost(&self) -> bool {
+        self.shared.device_lost.load(Ordering::Acquire)
+    }
+
     /// The device is gone, or another one should be used now (the system default moved, or
     /// the configured device is back): open a new output. Cheap.
+    ///
+    /// Unless it [is lost](Self::is_lost) this one still works, and the answer comes from
+    /// the watcher's last scan: for up to a second after a change, a new output can be
+    /// told to move to the device that was just unplugged.
     pub fn needs_reopen(&self) -> bool {
-        if self.shared.device_lost.load(Ordering::Acquire) {
+        if self.is_lost() {
             return true;
         }
         let devices = crate::watch::snapshot();

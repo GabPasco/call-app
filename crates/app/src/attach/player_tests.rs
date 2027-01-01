@@ -15,9 +15,16 @@ struct World {
     queued: RefCell<VecDeque<f32>>,
     /// Left channel of everything heard since the last flush.
     heard: RefCell<Vec<f32>>,
+    /// Frames heard in all.
+    total: Cell<usize>,
     device_running: Cell<bool>,
-    device_changed: Cell<bool>,
+    /// Outputs ask to be replaced until then.
+    mismatch_until: Cell<Duration>,
+    /// Attempts to open an output, and how many more of them fail.
     opened: Cell<usize>,
+    failing: Cell<usize>,
+    /// Outputs up to this one are dead.
+    lost: Cell<usize>,
 }
 
 impl World {
@@ -27,10 +34,20 @@ impl World {
             now: Cell::default(),
             queued: RefCell::default(),
             heard: RefCell::default(),
+            total: Cell::default(),
             device_running: Cell::default(),
-            device_changed: Cell::default(),
+            mismatch_until: Cell::default(),
             opened: Cell::default(),
+            failing: Cell::default(),
+            lost: Cell::default(),
         })
+    }
+
+    /// The device in use goes away. What its replacement is told stays old for a while.
+    fn unplug(&self, mismatch: Duration) {
+        self.lost.set(self.opened.get());
+        self.device_running.set(false);
+        self.mismatch_until.set(self.now.get() + mismatch);
     }
 
     fn instant(&self) -> Instant {
@@ -44,13 +61,15 @@ impl World {
             for _ in frames(self.now.get())..frames(until) {
                 let Some(l) = self.queued.borrow_mut().pop_front() else { break };
                 self.heard.borrow_mut().push(l);
+                self.total.set(self.total.get() + 1);
             }
         }
         self.now.set(until);
     }
 }
 
-struct FakeSound(Rc<World>);
+/// An output, by its number.
+struct FakeSound(Rc<World>, usize);
 
 impl Sound for FakeSound {
     fn push(&self, pcm: &[f32]) -> usize {
@@ -60,7 +79,7 @@ impl Sound for FakeSound {
         n * 2
     }
     fn set_playing(&self, playing: bool) {
-        self.0.device_running.set(playing);
+        self.0.device_running.set(playing && !self.is_lost());
     }
     fn set_volume(&self, _: f32) {}
     fn flush(&self) {
@@ -73,8 +92,11 @@ impl Sound for FakeSound {
     fn buffered(&self) -> Duration {
         Duration::from_micros(self.0.queued.borrow().len() as u64 * 1_000_000 / RATE)
     }
+    fn is_lost(&self) -> bool {
+        self.1 <= self.0.lost.get()
+    }
     fn needs_reopen(&self) -> bool {
-        self.0.device_changed.get()
+        self.is_lost() || self.0.now.get() < self.0.mismatch_until.get()
     }
 }
 
@@ -126,10 +148,11 @@ fn playback(world: &Rc<World>, pictures: Vec<u64>, sound: Vec<(u64, u64)>, durat
         info,
         Box::new(move || {
             w.opened.set(w.opened.get() + 1);
-            w.device_changed.set(false);
-            w.queued.borrow_mut().clear();
-            w.heard.borrow_mut().clear();
-            Some(FakeSound(w.clone()))
+            if w.failing.get() > 0 {
+                w.failing.set(w.failing.get() - 1);
+                return None;
+            }
+            Some(FakeSound(w.clone(), w.opened.get()))
         }),
     )
 }
@@ -282,24 +305,79 @@ fn a_slow_decoder_stays_in_sync() {
     assert!(seen.windows(2).all(|w| w[1].real - w[0].real <= 500), "{seen:?}");
 }
 
-#[test]
-fn follows_the_output_device_and_lives_without_one() {
+/// Play a ten-second film to its end after `change` happened at three seconds. Gives the
+/// sound that was missing, in ms, having checked that the pictures didn't suffer.
+fn sound_lost_by(change: impl FnOnce(&World)) -> (Rc<World>, i64) {
     let world = World::new();
     let (pictures, sound) = film(10);
     let mut p = playback(&world, pictures.clone(), sound, 10_000);
     run(&mut p, &world, MS * 3000);
-    world.device_changed.set(true);
-    let (seen, _) = run(&mut p, &world, MS * 3500);
-    assert_eq!(world.opened.get(), 2);
-    on_time(&seen[1..], &pictures);
-    let position = p.position(world.instant()).as_millis();
-    assert!((3300..3550).contains(&position), "went on from there, at {position}");
-    // It goes again right away: give up on sound, not on the pictures.
-    world.device_changed.set(true);
+    change(&world);
     let (seen, next) = run(&mut p, &world, MS * 60_000);
-    assert_eq!((next, world.opened.get()), (Next::Ended, 2));
-    on_time(&seen[1..], &pictures);
+    assert_eq!(next, Next::Ended);
+    // Moving to another output shows the picture at the position again.
+    let fresh: Vec<_> = seen.windows(2).filter(|w| w[1].picture > w[0].picture).map(|w| w[1]).collect();
+    on_time(&fresh, &pictures);
     assert_eq!(seen.last().unwrap().picture as usize, pictures.len() - 1);
+    assert!((9_990..10_300).contains(&world.now.get().as_millis()), "{:?}", world.now.get());
+    let missing = (480_000 - world.total.get() as i64) / 48;
+    (world, missing)
+}
+
+#[test]
+fn sound_moves_to_the_next_device_when_one_is_unplugged() {
+    // The watcher still lists the old one for 300 ms, so the new one is told to move too.
+    let (world, missing) = sound_lost_by(|w| w.unplug(MS * 300));
+    assert_eq!(world.opened.get(), 2, "the one that works was kept");
+    assert!(missing.abs() < 20, "{missing} ms of sound missing");
+    // The same, and it is unplugged as well a moment later: silent for two seconds at most.
+    let (world, missing) = sound_lost_by(|w| {
+        w.unplug(MS * 300);
+        w.lost.set(2);
+    });
+    assert_eq!(world.opened.get(), 3);
+    assert!((1900..2150).contains(&missing), "{missing} ms of sound missing");
+}
+
+#[test]
+fn sound_comes_back_after_outputs_fail_to_open() {
+    let (world, missing) = sound_lost_by(|w| {
+        w.unplug(Duration::ZERO);
+        w.failing.set(1);
+    });
+    assert_eq!(world.opened.get(), 3);
+    assert!((1900..2150).contains(&missing), "{missing} ms of sound missing");
+    // With none at all the pictures go on.
+    let (world, missing) = sound_lost_by(|w| {
+        w.unplug(Duration::ZERO);
+        w.failing.set(usize::MAX);
+    });
+    assert!((4..=6).contains(&world.opened.get()), "{} attempts", world.opened.get());
+    assert!((6_900..7_100).contains(&missing), "{missing} ms of sound missing");
+}
+
+#[test]
+fn sound_follows_a_device_that_should_be_used_instead() {
+    // The system default moved: one change, and nothing is lost.
+    let (world, missing) = sound_lost_by(|w| w.mismatch_until.set(w.now.get() + MS));
+    assert!(world.opened.get() <= 2 && missing.abs() < 20, "{missing} ms, {} opened", world.opened.get());
+    // The replacement should move too, forever: keep what works.
+    let (world, missing) = sound_lost_by(|w| w.mismatch_until.set(Duration::MAX));
+    assert!((4..=6).contains(&world.opened.get()), "{} attempts", world.opened.get());
+    assert!(missing.abs() < 20, "{missing} ms of sound missing");
+}
+
+#[test]
+fn absurd_sound_timestamps_end_the_sound() {
+    for at in [u64::from(u32::MAX), 90_000_000] {
+        let world = World::new();
+        let (pictures, _) = film(2);
+        let mut p = playback(&world, pictures.clone(), vec![(0, 500), (at, 20), (at + 20, 20)], 2000);
+        let (seen, next) = run(&mut p, &world, MS * 60_000);
+        assert_eq!((next, seen.len()), (Next::Ended, pictures.len()));
+        on_time(&seen, &pictures);
+        assert_eq!(world.total.get(), 500 * 48);
+    }
 }
 
 #[test]

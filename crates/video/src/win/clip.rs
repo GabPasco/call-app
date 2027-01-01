@@ -44,6 +44,8 @@ pub(crate) enum Track {
 struct Picture {
     at: Duration,
     sample: IMFSample,
+    /// The next picture's may already be another.
+    format: Format,
 }
 
 pub(crate) struct Reader {
@@ -182,14 +184,30 @@ impl Reader {
         self.held = None;
         self.after_held = None;
         // SAFETY: plain COM call with a VT_I8 position, as the null time format wants.
-        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(to_mf(to))) }
-            .context("This video can't be skipped through")?;
+        let moved = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(to_mf(to))) };
+        if let Err(e) = moved {
+            // Recordings that browsers make, or that were cut short, have no index, and
+            // Windows then refuses any position, even the start. Read up to it instead.
+            tracing::debug!("no seeking in this video, reading it from the start: {e}");
+            self.reopen().context("This video can't be skipped through")?;
+        }
         self.video_from = Some(to);
         self.audio_from = Some(to);
         self.video_at = to;
         self.audio_at = to;
         self.video_end = false;
         self.audio_end = !self.info.has_audio;
+        Ok(())
+    }
+
+    /// Back to the start with a new reader, on the same GPU.
+    fn reopen(&mut self) -> Result<()> {
+        let open = |gpu| Self::open_on(&self.path, self.container, self.max_side, gpu);
+        let new = match self.gpu.take() {
+            Some(gpu) => open(Some(gpu)).or_else(|_| open(None))?,
+            None => open(None)?,
+        };
+        *self = new;
         Ok(())
     }
 
@@ -234,7 +252,7 @@ impl Reader {
         if let Some(sample) = read.sample {
             self.any_picture = true;
             self.video_at = read.at;
-            let picture = Picture { at: read.at, sample };
+            let picture = Picture { at: read.at, sample, format: self.format };
             let Some(from) = self.video_from else { return self.show(picture) };
             if picture.at <= from {
                 // Maybe the one on screen at `from`; the next one tells.
@@ -313,27 +331,27 @@ impl Reader {
         let mut frame = match buffer.cast::<IMFDXGIBuffer>() {
             Ok(dxgi) => {
                 let (texture, index) = texture_of(&dxgi)?;
-                self.scale_on_gpu(&texture, index)?
+                self.scale_on_gpu(&texture, index, &p.format)?
             }
-            Err(_) => self.format.read(&p.sample)?,
+            Err(_) => p.format.read(&p.sample)?,
         };
         if (frame.width, frame.height) != self.out {
             frame = scale_nv12(&frame, self.out.0, self.out.1)?;
         }
-        recolor(&mut frame, self.format.color);
+        recolor(&mut frame, p.format.color);
         Ok(ClipRead::Sample(ClipSample::Video { at: p.at, frame: rotate(frame, self.rotation) }))
     }
 
     /// Scale a decoded texture on the GPU and read the result back.
-    fn scale_on_gpu(&mut self, texture: &ID3D11Texture2D, index: u32) -> Result<DecodedFrame> {
+    fn scale_on_gpu(&mut self, texture: &ID3D11Texture2D, index: u32, format: &Format) -> Result<DecodedFrame> {
         let gpu = self.gpu.as_mut().context("a GPU picture from a CPU decoder")?;
         let (w, h) = self.out;
-        let visible = self.format.layout.visible;
+        let visible = format.layout.visible;
         ensure!(visible.2 > 0 && visible.3 > 0, "This video file is damaged");
-        if self.format.kind == Kind::Nv12 && (visible.2, visible.3) == (w, h) {
+        if format.kind == Kind::Nv12 && (visible.2, visible.3) == (w, h) {
             return gpu.read_texture(texture, index, visible);
         }
-        let full_range = self.format.color.full_range;
+        let full_range = format.color.full_range;
         if self.scaler.as_ref().is_none_or(|(range, _)| *range != full_range) {
             self.scaler = Some((full_range, Converter::for_decoded(&gpu.device, w, h, full_range)?));
         }
@@ -376,6 +394,7 @@ enum Kind {
 }
 
 /// What the reader puts out, from its current media type.
+#[derive(Debug, Clone, Copy)]
 struct Format {
     kind: Kind,
     layout: Layout,

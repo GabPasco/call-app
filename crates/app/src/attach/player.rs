@@ -30,8 +30,11 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 /// How long the last picture stays when the file doesn't say, and at most.
 const LAST_PICTURE: Duration = Duration::from_millis(40);
 const MAX_LAST_PICTURE: Duration = Duration::from_secs(10);
-/// An output that needs replacing again sooner than this isn't worth following.
+/// Outputs are opened no more often than this. Right after a change, what Windows says
+/// about the devices is still old.
 const REOPEN_AGAIN: Duration = Duration::from_secs(2);
+/// Latest moment in a clip that sound is played at: one further on is a broken timestamp.
+const LONGEST: Duration = Duration::from_secs(24 * 3600);
 
 /// Interleaved 48 kHz stereo.
 const RATE: u64 = 48_000;
@@ -202,21 +205,27 @@ fn play(shared: &Shared, ctx: &egui::Context, path: &PathBuf, device: Option<Str
         let next = playback.step(Instant::now())?;
 
         let mut s = lock(&shared.state);
+        let mut repaint = false;
         // A seek that came meanwhile already moved the position.
         if s.seek.is_none() {
             s.position = playback.shown_position(Instant::now());
             if matches!(next, Next::Ended) && s.playing {
                 s.playing = false;
                 s.ended = true;
-                ctx.request_repaint();
+                repaint = true;
             }
         }
         if let Some(frame) = playback.due.take() {
             // If the last one wasn't picked up, nobody is looking (the window is hidden):
             // don't keep waking the UI. Any repaint picks up the newest.
-            if s.frame.replace(frame).is_none() {
-                ctx.request_repaint();
-            }
+            repaint |= s.frame.replace(frame).is_none();
+        }
+        if repaint {
+            // Never while holding the lock: egui takes its own, which the UI may hold while
+            // it waits for ours.
+            drop(s);
+            ctx.request_repaint();
+            s = lock(&shared.state);
         }
         let wait = match next {
             Next::Again => continue,
@@ -275,6 +284,7 @@ trait Sound {
     fn flush(&self);
     fn played(&self) -> Duration;
     fn buffered(&self) -> Duration;
+    fn is_lost(&self) -> bool;
     fn needs_reopen(&self) -> bool;
 }
 
@@ -296,6 +306,9 @@ impl Sound for ClipOutput {
     }
     fn buffered(&self) -> Duration {
         ClipOutput::buffered(self)
+    }
+    fn is_lost(&self) -> bool {
+        ClipOutput::is_lost(self)
     }
     fn needs_reopen(&self) -> bool {
         ClipOutput::needs_reopen(self)
@@ -329,6 +342,7 @@ struct Playback<R, S> {
     info: ClipInfo,
     open_sound: Box<dyn FnMut() -> Option<S>>,
     sound: Option<S>,
+    /// When an output was last opened to replace another, or tried to be.
     reopened: Option<Instant>,
     /// Wanted by the user.
     playing: bool,
@@ -460,21 +474,38 @@ impl<R: Source, S: Sound> Playback<R, S> {
         Ok(self.wait(now))
     }
 
-    /// The output device went away or another should be used: continue there.
+    /// The output device went away, came back, or another should be used: continue there.
     fn follow_device(&mut self, now: Instant) -> Result<()> {
-        if !self.sound.as_ref().is_some_and(Sound::needs_reopen) {
+        if !self.info.has_audio {
             return Ok(());
         }
-        let at = self.position(now);
-        self.sound = None;
-        if self.reopened.is_none_or(|t| now.saturating_duration_since(t) >= REOPEN_AGAIN) {
+        let lost = self.sound.as_ref().is_some_and(Sound::is_lost);
+        if self.sound.is_none() && self.reopened.is_none() {
+            // Opening failed from the start: try again in a while.
             self.reopened = Some(now);
-            self.sound = (self.open_sound)();
-            if let Some(s) = &self.sound {
+        }
+        // One that works is kept until then, even if it isn't the right one.
+        let may_open = self.reopened.is_none_or(|t| now.saturating_duration_since(t) >= REOPEN_AGAIN);
+        if may_open && self.sound.as_ref().is_none_or(Sound::needs_reopen) {
+            self.reopened = Some(now);
+            let new = (self.open_sound)();
+            // One that should move on just the same is no better than one that works.
+            if let Some(s) = new.filter(|s| self.sound.is_none() || lost || !s.needs_reopen()) {
+                let at = self.position(now);
                 s.set_volume(self.volume);
+                self.sound = Some(s);
+                return self.seek(at);
             }
         }
-        self.seek(at)
+        if lost {
+            // The pictures go on by themselves until there is an output again.
+            self.clock = Clock::Wall { at: self.position(now), since: self.running.then_some(now) };
+            self.sound = None;
+            self.sound_end = true;
+            self.pcm.clear();
+            self.silence = 0;
+        }
+        Ok(())
     }
 
     /// Read or move one piece into the buffers. `Again` if it did something.
@@ -530,6 +561,7 @@ impl<R: Source, S: Sound> Playback<R, S> {
     fn read_sound(&mut self) -> Result<()> {
         let Clock::Sound { from } = self.clock else { return Ok(()) };
         match self.reader.read_audio()? {
+            ClipRead::Sample(ClipSample::Audio { at, .. }) if at > LONGEST => self.sound_end = true,
             ClipRead::Sample(ClipSample::Audio { at, mut pcm }) => {
                 let expected = from + Duration::from_micros(self.sound_len * 1_000_000 / RATE);
                 let frames = |d: Duration| (d.as_micros() as u64).saturating_mul(RATE) / 1_000_000;

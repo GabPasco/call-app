@@ -14,10 +14,15 @@ use image::RgbaImage;
 use super::picture::{self, Animation, Frame};
 use crate::call::lock;
 
-/// Memory for textures (4 bytes per pixel). What is on screen is kept even beyond it.
+/// Memory for textures (4 bytes per pixel) and what animations need to go on. What is on
+/// screen is kept even beyond it.
 const BUDGET: usize = 128 * 1024 * 1024;
 /// How soon to look again for an animation frame that should be there but isn't.
 const LATE_FRAME: Duration = Duration::from_millis(15);
+
+/// An animation frame shows for at least this many times what the next took to decode, so
+/// a heavy one plays slower instead of taking the thread for itself.
+const REST: u32 = 2;
 
 /// Where an image's bytes are.
 #[derive(Clone)]
@@ -68,6 +73,8 @@ struct Playing {
     due: Instant,
     /// The one after it, decoded ahead.
     next: Option<(ColorImage, Duration)>,
+    /// Memory its decoder holds on the worker.
+    canvas: usize,
 }
 
 impl Default for ImageStore {
@@ -147,9 +154,11 @@ impl ImageStore {
                     *state = State::Ready {
                         texture: ctx.load_texture(format!("chat image {key}"), l.image, TextureOptions::LINEAR),
                         size: l.size,
-                        animation: l
-                            .animation
-                            .map(|(shown_for, next)| Playing { due: Instant::now() + shown_for, next: Some(next) }),
+                        animation: l.animation.map(|a| Playing {
+                            due: Instant::now() + a.lasts,
+                            next: Some(a.next),
+                            canvas: a.canvas,
+                        }),
                     };
                 }
                 (Done::NextFrame { frame, .. }, State::Ready { animation, .. }) => match (frame, &mut *animation) {
@@ -187,8 +196,10 @@ impl Entry {
     fn bytes(&self) -> usize {
         match &self.state {
             State::Ready { texture, animation, .. } => {
-                let next = animation.as_ref().and_then(|a| a.next.as_ref()).map_or(0, |(i, _)| i.pixels.len() * 4);
-                texture.byte_size() + next
+                let playing = animation.as_ref().map_or(0, |a| {
+                    a.canvas + a.next.as_ref().map_or(0, |(i, _)| i.pixels.len() * 4)
+                });
+                texture.byte_size() + playing
             }
             _ => 0,
         }
@@ -232,32 +243,50 @@ enum Done {
 struct Loaded {
     image: ColorImage,
     size: egui::Vec2,
-    /// How long `image` shows, and the frame after it.
-    animation: Option<(Duration, (ColorImage, Duration))>,
+    animation: Option<Animated>,
 }
 
-/// Jobs in the order they come, closed when the store goes away.
+struct Animated {
+    /// How long the first frame shows, and the one after it.
+    lasts: Duration,
+    next: (ColorImage, Duration),
+    canvas: usize,
+}
+
+/// Jobs in the order they come.
 #[derive(Default)]
 struct Queue {
-    jobs: Mutex<(Vec<Job>, bool)>,
+    jobs: Mutex<Jobs>,
     ready: Condvar,
+    /// Animations the worker has open.
+    #[cfg(test)]
+    open: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct Jobs {
+    waiting: Vec<Job>,
+    /// The last one taken was an animation's frame.
+    frame_was_last: bool,
+    /// The store went away.
+    closed: bool,
 }
 
 impl Queue {
     fn push(&self, job: Job) {
-        lock(&self.jobs).0.push(job);
+        lock(&self.jobs).waiting.push(job);
         self.ready.notify_one();
     }
 
     fn close(&self) {
-        lock(&self.jobs).1 = true;
+        lock(&self.jobs).closed = true;
         self.ready.notify_one();
     }
 
     /// Take out the loads `unwanted` picks; their ids.
     fn cancel(&self, unwanted: impl Fn(u64) -> bool) -> Vec<u64> {
         let mut out = Vec::new();
-        lock(&self.jobs).0.retain(|j| match j {
+        lock(&self.jobs).waiting.retain(|j| match j {
             Job::Load { id, .. } if unwanted(*id) => {
                 out.push(*id);
                 false
@@ -267,19 +296,28 @@ impl Queue {
         out
     }
 
-    /// Wait for a job. Animations first (they are quick, and late frames show), then the
-    /// newest image: that's the one being looked at after scrolling. `None` once closed.
+    /// Wait for a job; `None` once closed. Freeing memory goes first. Then animations (they
+    /// are quick, and late frames show) take turns with loading, so that neither can hold up
+    /// the other. Of the images to load, the newest: that's the one being looked at after
+    /// scrolling.
     fn pop(&self) -> Option<Job> {
         let mut jobs = lock(&self.jobs);
         loop {
-            if jobs.1 {
+            if jobs.closed {
                 return None;
             }
-            if let Some(i) = jobs.0.iter().position(|j| !matches!(j, Job::Load { .. })) {
-                return Some(jobs.0.remove(i));
-            }
-            if let Some(j) = jobs.0.pop() {
-                return Some(j);
+            let first = |is: fn(&Job) -> bool| jobs.waiting.iter().position(is);
+            let frame = first(|j| matches!(j, Job::NextFrame(_)));
+            let load = jobs.waiting.iter().rposition(|j| matches!(j, Job::Load { .. }));
+            let turn = if jobs.frame_was_last { load.or(frame) } else { frame.or(load) };
+            if let Some(i) = first(|j| matches!(j, Job::Forget(_))).or(turn) {
+                let job = jobs.waiting.remove(i);
+                match job {
+                    Job::Forget(_) => {}
+                    Job::NextFrame(_) => jobs.frame_was_last = true,
+                    Job::Load { .. } => jobs.frame_was_last = false,
+                }
+                return Some(job);
             }
             jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
         }
@@ -312,7 +350,10 @@ impl Drop for Worker {
 
 fn work(queue: &Queue, tx: &Sender<Done>, ctx: &egui::Context) {
     let mut animations: HashMap<u64, Animation> = HashMap::new();
-    while let Some(job) = queue.pop() {
+    loop {
+        #[cfg(test)]
+        queue.open.store(animations.len(), std::sync::atomic::Ordering::Relaxed);
+        let Some(job) = queue.pop() else { return };
         let done = match job {
             Job::Forget(id) => {
                 animations.remove(&id);
@@ -336,7 +377,10 @@ fn work(queue: &Queue, tx: &Sender<Done>, ctx: &egui::Context) {
             }
             Job::NextFrame(id) => {
                 let Some(a) = animations.get_mut(&id) else { continue };
+                let started = Instant::now();
                 let frame = super::guarded(|| Ok(a.next_looping())).ok().flatten();
+                let rest = started.elapsed() * REST;
+                let frame = frame.map(|(image, lasts)| (image, lasts.max(rest)));
                 if frame.is_none() {
                     animations.remove(&id);
                 }
@@ -362,16 +406,18 @@ fn load(source: &ImageSource, max_side: u32) -> Result<(Loaded, Option<Animation
         }
     }
     let format = picture::format_of(&head).context("not an image")?;
-    if let Some(mut a) = Animation::open(source, format, max_side)? {
-        let size = a.size();
-        let first = a.next().context("no frames")?;
-        let size = egui::vec2(size.0 as f32, size.1 as f32);
+    // An animation whose first frame can't be had may still do as a picture.
+    if let Some(mut a) = Animation::open(source, format, max_side)?
+        && let Some(first) = a.next()
+    {
+        let size = egui::vec2(a.size().0 as f32, a.size().1 as f32);
         // One frame is just a picture.
         let Some(second) = a.next() else {
             return Ok((Loaded { image: to_egui(first).0, size, animation: None }, None));
         };
         let (image, lasts) = to_egui(first);
-        return Ok((Loaded { image, size, animation: Some((lasts, to_egui(second))) }, Some(a)));
+        let animation = Animated { lasts, next: to_egui(second), canvas: a.canvas_bytes() };
+        return Ok((Loaded { image, size, animation: Some(animation) }, Some(a)));
     }
     let picture = picture::load(source, format)?;
     let (w, h) = picture.size();

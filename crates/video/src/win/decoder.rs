@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer2, MF2DBuffer_LockFlags_Read, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType,
     IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MFCreateDXGIDeviceManager,
@@ -395,8 +395,8 @@ impl Layout {
             .checked_mul(plane_rows.saturating_add(plane_rows.div_ceil(2)))
             .context("decoded frame size overflow")?;
         anyhow::ensure!(len >= needed, "decoded buffer too small ({len} < {needed})");
-        // SAFETY: `ptr` has at least `needed` readable bytes, covering both planes.
-        unsafe { copy_planes(ptr, pitch, plane_rows, self.visible) }
+        // SAFETY: `ptr` has `len` readable bytes (our caller's promise).
+        unsafe { copy_planes(ptr, len, pitch, plane_rows, self.visible) }
     }
 }
 
@@ -411,24 +411,27 @@ pub(super) fn read_sample(sample: &IMFSample, gpu: Option<&mut Gpu>, layout: &La
     {
         return gpu.read_back(&dxgi, visible);
     }
-    if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-        // SAFETY: the 2D buffer is locked only while copying out of it.
+    if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+        // SAFETY: the 2D buffer is locked only while copying out of it. `scan0` lies in the
+        // `len` bytes from `start`, so what follows it there is readable.
         unsafe {
-            let mut scan0 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            b2.Lock2D(&mut scan0, &mut pitch).context("lock decoded frame")?;
-            let result = if pitch <= 0 {
-                Err(anyhow::anyhow!("bottom-up NV12 is not supported"))
-            } else {
+            let (mut scan0, mut start) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut pitch, mut len) = (0i32, 0u32);
+            b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut len)
+                .context("lock decoded frame")?;
+            let before = (scan0 as usize).checked_sub(start as usize);
+            let result = match before.and_then(|b| (len as usize).checked_sub(b)) {
+                _ if pitch <= 0 => Err(anyhow::anyhow!("bottom-up NV12 is not supported")),
                 // System memory NV12: the chroma plane follows the coded height of luma.
-                copy_planes(scan0, pitch as usize, layout.frame.1 as usize, visible)
+                Some(len) => copy_planes(scan0, len, pitch as usize, layout.frame.1 as usize, visible),
+                None => Err(anyhow::anyhow!("decoded picture outside its buffer")),
             };
             let _ = b2.Unlock2D();
             return result;
         }
     }
     // Plain linear memory buffer (e.g. our `MFCreateMemoryBuffer` output when
-    // decoding without DXVA, or a software MFT that does not expose `IMF2DBuffer`).
+    // decoding without DXVA, or a software MFT that does not expose `IMF2DBuffer2`).
     // SAFETY: the buffer is locked only while copying out of it, and we check that
     // its valid length covers both NV12 planes before reading.
     unsafe {
@@ -509,7 +512,8 @@ impl Gpu {
                 Err(anyhow::anyhow!("mapped staging texture returned null pointer"))
             } else {
                 // Mapped NV12: the chroma plane follows `Height` rows of luma.
-                copy_planes(mapped.pData.cast(), mapped.RowPitch as usize, staging_desc.Height as usize, visible)
+                let (pitch, rows) = (mapped.RowPitch as usize, staging_desc.Height as usize);
+                copy_planes(mapped.pData.cast(), pitch * (rows + rows / 2), pitch, rows, visible)
             };
             ctx.Unmap(staging, 0);
             result
@@ -531,18 +535,23 @@ pub(super) fn texture_of(buffer: &IMFDXGIBuffer) -> Result<(ID3D11Texture2D, u32
 /// of `pitch` bytes, then the interleaved chroma plane) into a tight [`DecodedFrame`].
 ///
 /// # Safety
-/// `scan0` must point to `pitch * plane_rows * 3 / 2` readable bytes.
+/// `scan0` must point to `len` readable bytes. Everything else is checked.
 unsafe fn copy_planes(
     scan0: *const u8,
+    len: usize,
     pitch: usize,
     plane_rows: usize,
     visible: (u32, u32, u32, u32),
 ) -> Result<DecodedFrame> {
     let (x0, y0, w, h) = visible;
     let (x0, y0, w, h) = (x0 as usize & !1, y0 as usize & !1, w as usize, h as usize);
+    anyhow::ensure!(w > 0 && h > 0, "decoded picture has no size");
     anyhow::ensure!(y0 + h <= plane_rows && x0 + w <= pitch, "visible area outside the frame");
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     anyhow::ensure!(x0 + cw * 2 <= pitch, "visible chroma outside the frame");
+    // The last byte read is at the end of the last chroma row.
+    let needed = plane_rows.checked_add(y0 / 2 + ch).and_then(|rows| rows.checked_mul(pitch)).map(|end| end - pitch + x0 + cw * 2);
+    anyhow::ensure!(needed.is_some_and(|n| n <= len), "decoded buffer too small ({len} bytes)");
     let mut y = Vec::with_capacity(w * h);
     let mut uv = Vec::with_capacity(cw * 2 * ch);
     // SAFETY: every row read lies inside the planes, as checked above.
@@ -578,5 +587,31 @@ impl Drop for MfDecoder {
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_are_never_read_past_their_buffer() {
+        // 4×4 visible at (2, 2) in a 8×8 picture with a pitch of 10: 80 bytes of luma, then
+        // chroma up to the sixth byte of its third row.
+        let buf: Vec<u8> = (0..120).collect();
+        let needed = 80 + 2 * 10 + 6;
+        let copy = |len: usize, rows, visible| {
+            assert!(len <= buf.len());
+            // SAFETY: `len` bytes of `buf` are readable.
+            unsafe { copy_planes(buf.as_ptr(), len, 10, rows, visible) }
+        };
+        let f = copy(needed, 8, (2, 2, 4, 4)).unwrap();
+        assert_eq!((f.y[0], f.y[15], f.uv[0], f.uv[7]), (22, 55, 92, 105));
+        assert!(copy(needed - 1, 8, (2, 2, 4, 4)).is_err());
+        // A media type that claims more than there is.
+        for (rows, visible) in [(1088, (2, 2, 4, 4)), (usize::MAX, (0, 0, 2, 2)), (8, (0, 0, 4, 10)), (8, (8, 0, 4, 4))] {
+            assert!(copy(120, rows, visible).is_err(), "{rows} rows, {visible:?}");
+        }
+        assert!(copy(120, 8, (0, 0, 0, 0)).is_err());
     }
 }
