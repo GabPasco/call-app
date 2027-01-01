@@ -12,6 +12,7 @@ Source of truth: `crates/proto/src/lib.rs` and `crates/net/src/`.
 - **Congestion control:** **BBRv3** (`noq_proto::congestion::Bbr3Config`) instead of Cubic. BBR paces at measured bottleneck bandwidth and keeps router queues short, avoiding bufferbloat spikes during screen shares.
 - **Hard send cap: `1.5 Mbps` per connection** (`call_net::MAX_SEND_KBPS = 1500`), sized for the public iroh relays. `crates/net/src/rate_cap.rs` wraps BBRv3 and clamps the pacing rate it reports to `187 500 B/s`; the QUIC pacer follows that rate, so each connection never sends faster than the cap on average (bursts stay within the pacer's ~10 ms budget) at any RTT, including keyframe bursts, encoder overshoot and retransmissions. It counts QUIC packet bytes (UDP payload). The app budgets its media below it (see *Bandwidth budget* below), so the pacer is a safety net rather than the thing that decides what gets dropped. `Node::bind_local` (tests only) is left uncapped.
 - **Idle timeout:** `10 s` (`call_net::IDLE_TIMEOUT`).
+- **Chat** uses the same endpoint under its own ALPN, on connections of its own: see *Chat* below. Nothing about calls depends on it.
 - **Connection target:** Either an `EndpointTicket` (NodeId + relay + direct addresses) or a bare `EndpointId` (saved contacts resolved via iroh discovery).
 
 ## Multiplexing on One QUIC Connection
@@ -94,9 +95,40 @@ Polled ~1× per second using `LinkSample { rtt_ms, lost_delta, sent_delta, dropp
 - **Both peers sharing at once (no wire change, same ceilings):** the two directions are independent end to end. Each peer runs its own `ScreenSharer` + `BitrateController` and its own `VideoReceiver`; frames travel on uni streams opened by their sender; `ScreenShareStarted` / `ScreenShareStopped` describe the sender's own share and `RequestKeyframe` always targets the peer's (only) share, so no message is ambiguous. `MAX_SEND_KBPS` caps each *sender's* pacer, so a peer sends at most voice `52` + share `1300` + ~`45` kbps of packet headers whether or not the other one shares, and receives at most the same; each relay client uploads only its own direction. The only extra our side sends is acknowledgements for the peer's share: at the cap that is ~156 packets/s, one ~60-byte ACK per two, so ≤ ~`37` kbps worst case and usually less, since ACKs ride on our own outgoing packets. That still fits (`1352 + 45 + 37 ≈ 1434 ≤ 1500` kbps, checked by `both_sharing_fits_each_direction` in `crates/app/src/config.rs`). Each access link then carries ≤ 1.5 Mbps up and ≤ 1.5 Mbps down, the same per-direction load one-way sharing already needs (sharer up, viewer down), so the share ceilings are **not** lowered while both share: that would cost quality on every link that carries both directions without relieving any bottleneck the cap leaves. Caveat: `rtt_ms` is a round trip, so a queue the peer's share builds on its own (weak, < 1.5 Mbps) uplink also delays our ACKs and can read as congestion on our share; both controllers may then step down together. That errs toward low latency, and the loss and frame-drop signals stay per direction (`lost_packets` and `video_frames_dropped` count only our own sends).
 - **FPS before resolution:** Shares run at up to `60 fps` (`HARDWARE_MAX_FPS`; the software fallback also tops out at 60). Under congestion, step down FPS (`→ 30` below `800 kbps`, `→ 15` below `450 kbps`, `→ 10` below `330 kbps`; recover with hysteresis at `≥ 380` / `≥ 550` / `≥ 1000 kbps`) before sacrificing resolution. The full rate runs from `1 Mbps`, so a `60 fps` share holds 60 at the top of the budget.
 
+## Chat (`crates/proto/src/chat.rs`, `crates/net/src/chat.rs`)
+
+Text, groups and attachments travel on a separate QUIC connection with the ALPN `b"call-app-chat/1"` (`CHAT_ALPN`), whether or not there is a call. `PROTOCOL_VERSION` doesn't cover it; `CHAT_VERSION = 1` is sent in `ChatFrame::Hello`. A version of the app without chat rejects the ALPN in the TLS handshake, which `Node::dial_chat` reports as `ChatUnsupported`.
+
+- **Accepting (`crates/net/src/router.rs`):** one task runs all incoming handshakes and hands them out by ALPN, calls to `Node::accept` and chat links to `Node::accept_chat`. Each kind has its own handshake limit (`32`) and queue (`32`; when the app doesn't take them, further ones are closed with `"busy"`), so neither can hold up the other. The ALPN is read ahead from the client's first packet, because chat uses other QUIC settings than calls.
+- **QUIC settings:** the same BBRv3 and `1.5 Mbps` send cap per connection as a call; idle timeout `15 s` with iroh's 5 s keepalives; no unidirectional streams or datagrams; receive window `128 KiB` per stream and `1 MiB` per connection, small so that reading an attachment slowly soon slows its sender.
+- **Who is speaking:** always the endpoint id verified by QUIC (`ChatLink::remote_id`). Messages have no author field.
+
+### Frame Stream (1 Bidirectional Stream, Priority `10`)
+
+- The dialer opens it and writes `b"CHAT"` (`CHAT_PREAMBLE`), within `PREAMBLE_TIMEOUT`. Then both directions carry `[len: u32 BE][postcard ChatFrame…]`, at most `MAX_CHAT_FRAME_LEN = 256 KiB`. A larger length closes the connection.
+- **Frames (`ChatFrame`):** `Hello { version, display_name, ticket }` first from each side; `Message(WireMessage)`; `Received(Vec<MessageId>)`; `Group(GroupInfo)` (a group's full state); `GroupReceived { id, revision }`; `Extension { kind, data }`.
+- **Checks:** `ChatFrame::decode` and `encode` both apply `ChatFrame::checked`, so the app only sees frames within bounds. Labels (names, file names, excerpts) are shortened on character boundaries, and names lose control characters and invisible direction overrides; times and durations are clamped; oversized tickets are dropped. Frames with too much text (`16 KiB`), too many attachments (`10`) or members (`32`), sizes out of range (attachment `1 B–200 MiB`, thumbnail `16 KiB`, `1–32768 px` per side), ids that aren't 64 lowercase hex digits, or a revision above `u64::MAX / 2` are rejected.
+- **Frames that can't be read or are rejected are skipped**, and bytes after a frame's last field are ignored. New frame variants and fields at the very end of a frame are therefore compatible additions.
+- **Memory:** the reader stops after 8 frames the app hasn't taken (flow control then holds the peer back). The sender queues at most `8 MiB` (`MAX_QUEUED_BYTES`), then `send` fails with `ChatQueueFull`.
+- **Closing:** the sender finishes the stream, waits up to `1 s` for the peer to acknowledge everything queued, then closes the connection. Acknowledged by QUIC isn't stored by the app: that is what `Received` is for.
+
+### Attachments (1 Bidirectional Stream per Request, Priority `0`)
+
+| Direction | Bytes |
+|---|---|
+| Request | `[0x01][sha256: 32 bytes][offset: u64 BE]`, then end of stream |
+| Reply | `[total size: u64 BE]`, then chunks `[len: u16 BE][bytes…]` from `offset` to the end, then end of stream |
+
+- **Refusal** is a stream reset instead of a reply: `0x20` not available (or not for this peer), `0x21` too many requests, `0x22` failed on the way. Other request kinds than `0x01` are answered with `0x20`.
+- **Empty chunks** (`len = 0`) say "held back, still here". The sender writes one every `8 s` while its transfer limit makes it wait, so the receiver's stall timeout (`30 s` of silence) never fires during a pause. A receiver that pauses stops reading and doesn't count that time. The sender has no timeout of its own: a peer that doesn't read may be paused, and a dead one ends the connection.
+- **Limits:** the receiver runs at most `4` downloads per link (`MAX_FETCHES`), the sender takes at most `8` requests per link (`MAX_REQUESTS`).
+- **Integrity:** the reply's total must equal the size in the message, a chunk may not go past it, and the SHA-256 of the whole file on disk is checked at the end, including bytes from earlier attempts. On a mismatch the partial file is deleted.
+- **Transfer limit (`Node::set_chat_transfer_limit`, `crates/net/src/limiter.rs`):** one token bucket per direction for all links together, in pieces worth `50 ms`. It applies to sending and to reading, so either side can make room for its own call; `0` pauses. Up to one stream window per download may still arrive after the receiver pauses. Frames are never limited.
+
 ## Rules for Changing the Protocol
 
 1. **Non-breaking vs breaking:** `postcard` encodes enum variants by discriminant order and structs positionally. Reordering variants, changing field types/order, or changing datagram/video header layouts is **breaking**.
 2. **Bump `PROTOCOL_VERSION`** in `crates/proto/src/lib.rs` on any incompatible wire change (including adding new `Control` variants that peers might receive without negotiation).
 3. **Add round-trip tests** in `crates/proto/src/lib.rs` covering every new message, flag bit, and error/bounds case (`MAX_CONTROL_LEN`, `MAX_VIDEO_FRAME_LEN`).
-4. **Update this document** in the same commit/PR.
+4. **Chat is versioned apart from calls:** compatible additions are listed under *Frame Stream* above; anything else (reordered variants, changed fields, another stream layout) needs a new ALPN (`call-app-chat/2`), not a new `PROTOCOL_VERSION`. Add its tests in `crates/proto/src/chat.rs` and `crates/net/tests/chat.rs`.
+5. **Update this document** in the same commit/PR.
