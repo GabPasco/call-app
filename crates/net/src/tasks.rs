@@ -6,24 +6,31 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use call_proto::{AudioPacket, AudioStream, Control, EncodedFrame, MAX_VIDEO_FRAME_LEN};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 use iroh::endpoint::{
-    Connection, ConnectionError, ReadError, ReadExactError, ReadToEndError, RecvStream, SendStream,
-    VarInt,
+    Connection, ConnectionError, ReadError, ReadExactError, RecvStream, SendStream, VarInt,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
-use crate::{NetEvent, Shared};
+use crate::{MAX_CONCURRENT_UNI_STREAMS, NetEvent, Shared};
 
 /// Application close codes.
 pub(crate) const CLOSE_NORMAL: u32 = 0;
 pub(crate) const CLOSE_PROTOCOL_ERROR: u32 = 1;
 /// Error code used when resetting a superseded video stream.
 const VIDEO_RESET_CODE: u32 = 0x10;
-/// Cap on simultaneous in-flight incoming video stream reads per connection.
-const MAX_CONCURRENT_VIDEO_READS: usize = 8;
+/// Most bytes of unfinished incoming video frames kept per connection. Enough for the
+/// largest frame, and far more than the call cap can have on the way.
+const MAX_VIDEO_READ_BYTES: usize = 32 * 1024 * 1024;
+const VIDEO_READ_CHUNK: usize = 64 * 1024;
+/// How long a complete frame waits for the app to take the ones before it: after a stall
+/// more arrive at once than the channel holds, and dropping any would cost a keyframe.
+/// (The app hands them straight to the decoder, whose own queue, `QUEUE_LEN` in
+/// call-video, is then the limit.)
+const VIDEO_CHANNEL_WAIT: Duration = Duration::from_millis(500);
+const VIDEO_CHANNEL_POLL: Duration = Duration::from_millis(5);
 
 /// Send priorities: control data goes out before video data.
 pub(crate) const CONTROL_PRIORITY: i32 = 10;
@@ -35,6 +42,14 @@ const VIDEO_PRIORITY: i32 = 0;
 /// before an unacknowledged delta frame is judged late (see [`stale_after`]).
 const SUPERSEDE_SLACK_MIN: Duration = Duration::from_millis(50);
 const SUPERSEDE_SLACK_MAX: Duration = Duration::from_millis(150);
+/// How many times in a row a lost packet may be resent before its frame counts as late,
+/// and the most time that adds (see [`recovery_time`]).
+const RECOVERY_ROUNDS: u32 = 3;
+const MAX_RECOVERY: Duration = Duration::from_secs(1);
+/// A link whose ACKs pause for longer than this has stalled (see [`note_stall`]); a slow one
+/// keeps delivering some. Longest pause forgiven.
+const MIN_STALL: Duration = Duration::from_millis(100);
+const MAX_STALL: Duration = Duration::from_secs(1);
 /// Allowance for QUIC's default `max_ack_delay` (25 ms) before the peer's ACK returns.
 const ACK_DELAY_ALLOWANCE: Duration = Duration::from_millis(25);
 /// Per-step cap on `dt` when stretching in-flight `done_at` during a window throttle
@@ -235,13 +250,57 @@ pub(crate) async fn audio_receiver(
     }
 }
 
-/// Accepts one unidirectional stream per video frame and reads them concurrently.
+#[derive(Debug)]
+enum ReadFrameError {
+    Read(ReadError),
+    TooLong,
+    /// The peer's unfinished frames already hold [`MAX_VIDEO_READ_BYTES`].
+    OverBudget,
+}
+
+/// Reads a whole frame, taking what it holds from `budget`; the permit gives it back.
+async fn read_frame(
+    recv: &mut RecvStream,
+    budget: &Arc<Semaphore>,
+) -> Result<(Vec<u8>, OwnedSemaphorePermit), ReadFrameError> {
+    let take = |bytes: usize| budget.clone().try_acquire_many_owned(bytes as u32).map_err(|_| ReadFrameError::OverBudget);
+    let mut buf = Vec::new();
+    let mut held = take(0)?;
+    while let Some(chunk) = recv.read_chunk(VIDEO_READ_CHUNK).await.map_err(ReadFrameError::Read)? {
+        if buf.len() + chunk.len() > MAX_VIDEO_FRAME_LEN {
+            return Err(ReadFrameError::TooLong);
+        }
+        held.merge(take(chunk.len())?);
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, held))
+}
+
+/// Hands a frame to the app, waiting a little for room. `false` if it was dropped.
+async fn deliver_frame(tx: &Sender<EncodedFrame>, mut frame: EncodedFrame, shared: &Shared) -> bool {
+    let deadline = Instant::now() + VIDEO_CHANNEL_WAIT;
+    loop {
+        match tx.try_send(frame) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(f)) if Instant::now() < deadline && shared.accept_video.load(Ordering::Acquire) => {
+                frame = f;
+            }
+            Err(_) => return false,
+        }
+        tokio::time::sleep(VIDEO_CHANNEL_POLL).await;
+    }
+}
+
+/// Accepts one unidirectional stream per video frame and reads them concurrently. At most
+/// [`MAX_CONCURRENT_UNI_STREAMS`] are read or waiting for the app at a time: QUIC's own
+/// limit doesn't count the waiting ones, which a peer could pile up with tiny frames.
 pub(crate) async fn video_receiver(
     conn: Connection,
     tx: Sender<EncodedFrame>,
     shared: Arc<Shared>,
 ) {
-    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VIDEO_READS));
+    let budget = Arc::new(Semaphore::new(MAX_VIDEO_READ_BYTES));
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
     loop {
         let mut recv = match conn.accept_uni().await {
             Ok(r) => r,
@@ -254,36 +313,43 @@ pub(crate) async fn video_receiver(
             let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
             continue;
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
             break;
         };
         if !shared.accept_video.load(Ordering::Acquire) {
             let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
             continue;
         }
+        let budget = budget.clone();
         let tx = tx.clone();
         let shared = shared.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            match recv.read_to_end(MAX_VIDEO_FRAME_LEN).await {
-                Ok(buf) => match EncodedFrame::from_bytes(&buf) {
+            let _slot = slot;
+            match read_frame(&mut recv, &budget).await {
+                Ok((buf, _held)) => match EncodedFrame::from_bytes(&buf) {
                     Ok(frame) => {
-                        if tx.try_send(frame).is_err() {
+                        drop(buf);
+                        if !deliver_frame(&tx, frame, &shared).await {
                             shared.video_rx_dropped.fetch_add(1, Ordering::Relaxed);
                             debug!("video channel full, dropping frame");
                         }
                     }
                     Err(e) => debug!("bad video frame: {e}"),
                 },
-                Err(ReadToEndError::Read(ReadError::Reset(_))) => {
+                Err(ReadFrameError::Read(ReadError::Reset(_))) => {
                     shared.video_rx_reset.fetch_add(1, Ordering::Relaxed);
                     trace!("video frame reset by sender");
                 }
-                Err(ReadToEndError::TooLong) => {
+                Err(ReadFrameError::TooLong) => {
                     warn!("video frame exceeds {MAX_VIDEO_FRAME_LEN} bytes, ignoring");
                     let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
                 }
-                Err(e) => trace!("video stream ended: {e}"),
+                Err(ReadFrameError::OverBudget) => {
+                    shared.video_rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    warn!("unfinished video frames exceed {MAX_VIDEO_READ_BYTES} bytes, dropping one");
+                    let _ = recv.stop(VarInt::from_u32(VIDEO_RESET_CODE));
+                }
+                Err(ReadFrameError::Read(e)) => trace!("video stream ended: {e}"),
             }
         });
     }
@@ -310,6 +376,10 @@ struct Sending {
     scheduled_rate: Option<u64>,
     /// Cumulative `done_at` shift already granted while `cwnd / rtt` throttled sending.
     extended: Duration,
+    /// A packet was lost since this frame was handed over, maybe one of its own.
+    losing: bool,
+    /// Longest pause in the peer's ACKs while this frame was in flight (see [`note_stall`]).
+    stalled: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +393,10 @@ enum ResetReason {
 #[derive(Debug, Clone, Copy)]
 struct PathRates {
     rtt: Duration,
+    /// Packets lost on the path so far.
+    lost_packets: u64,
+    /// ACK frames received on the path so far.
+    acks: u64,
     cwnd: Option<u64>,
     /// Video's share (`VIDEO_RATE_SHARE`) of `cwnd / rtt`, bytes/s.
     window_rate: Option<u64>,
@@ -361,7 +435,7 @@ fn compute_path_rates(rtt: Duration, cwnd: Option<u64>, bandwidth_bps: Option<u6
         (Some(bw), None) => Some(bw),
         (None, _) => None,
     };
-    PathRates { rtt, cwnd, window_rate, effective_rate }
+    PathRates { rtt, lost_packets: 0, acks: 0, cwnd, window_rate, effective_rate }
 }
 
 /// Round-trip time, congestion window and estimated video send rates (bytes/s) of
@@ -371,10 +445,16 @@ fn path_rates(conn: &Connection) -> PathRates {
     match paths.iter().find(|p| p.is_selected()) {
         Some(p) => {
             let s = p.stats();
-            compute_path_rates(s.rtt, Some(s.cwnd), s.bandwidth_estimate)
+            PathRates {
+                lost_packets: s.lost_packets,
+                acks: s.frame_rx.acks + s.frame_rx.path_acks,
+                ..compute_path_rates(s.rtt, Some(s.cwnd), s.bandwidth_estimate)
+            }
         }
         None => PathRates {
             rtt: DEFAULT_RTT,
+            lost_packets: 0,
+            acks: 0,
             cwnd: None,
             window_rate: None,
             effective_rate: None,
@@ -388,6 +468,28 @@ fn path_rates(conn: &Connection) -> PathRates {
 fn stale_after(rtt: Duration) -> Duration {
     let jitter = (rtt / 2).clamp(SUPERSEDE_SLACK_MIN, SUPERSEDE_SLACK_MAX);
     rtt + jitter + ACK_DELAY_ALLOWANCE
+}
+
+/// Extra time for a frame that may have lost a packet: QUIC notices 9/8 of a round trip
+/// after sending it and sends it again, and that one can get lost too. Waiting costs less
+/// than resetting the frame: nothing after it can be decoded, so the viewer would need a
+/// keyframe, which takes a round trip to ask for, about half a second to send, and is
+/// itself large enough to lose packets.
+fn recovery_time(rtt: Duration) -> Duration {
+    (rtt * 9 / 8 * RECOVERY_ROUNDS).min(MAX_RECOVERY)
+}
+
+/// Note how long the peer's ACKs (the last one came at `last_ack`) have paused while each
+/// frame was in flight. A relay carries the call over TCP, which at times delivers nothing
+/// for a few hundred ms and then everything at once: the frames in flight aren't held up by
+/// a slow link, and resetting them gains nothing.
+fn note_stall<'a>(in_flight: impl IntoIterator<Item = &'a mut Sending>, now: Instant, last_ack: Instant) {
+    for f in in_flight {
+        let pause = now.saturating_duration_since(last_ack.max(f.sent_at));
+        if pause > MIN_STALL {
+            f.stalled = f.stalled.max(pause.min(MAX_STALL));
+        }
+    }
 }
 
 /// Not-yet-sent delta-frame bytes allowed before backlog shedding starts resetting
@@ -539,7 +641,6 @@ fn select_inflight_resets(
     // freshly sent delta behind it to be reset immediately.
     let mut delta_unsent: u64 =
         (0..in_flight.len()).filter(|&i| !in_flight[i].keyframe).map(unsent).sum();
-    let stale_limit = stale_after(rtt);
     let backlog_age = min_backlog_age(rtt);
     let mut to_reset = Vec::new();
     for (idx, f) in in_flight.iter().enumerate() {
@@ -551,7 +652,7 @@ fn select_inflight_resets(
             f.sent_at,
             f.done_at,
             now,
-            stale_limit,
+            stale_after(rtt) + f.stalled + if f.losing { recovery_time(rtt) } else { Duration::ZERO },
             backlogged,
             backlog_age,
         ) else {
@@ -581,6 +682,8 @@ pub(crate) async fn video_sender(
     // flight, so the counter never runs down.
     let mut next_priority = VIDEO_PRIORITY;
     let mut last_check: Option<Instant> = None;
+    let mut lost_packets = 0;
+    let (mut acks, mut last_ack) = (0, Instant::now());
     loop {
         let first = tokio::select! {
             f = rx.recv() => match f {
@@ -605,6 +708,15 @@ pub(crate) async fn video_sender(
             let now = Instant::now();
             let dt = last_check.map_or(Duration::ZERO, |prev| now.saturating_duration_since(prev));
             last_check = Some(now);
+            if rates.lost_packets != lost_packets {
+                lost_packets = rates.lost_packets;
+                in_flight.iter_mut().for_each(|f| f.sending.losing = true);
+            }
+            if rates.acks != acks {
+                acks = rates.acks;
+                last_ack = now;
+            }
+            note_stall(in_flight.iter_mut().map(|f| &mut f.sending), now, last_ack);
             extend_inflight_while_throttled(
                 in_flight.iter_mut().map(|f| &mut f.sending),
                 dt,
@@ -669,6 +781,8 @@ pub(crate) async fn video_sender(
                 done_at: expected_done(after, now, bytes, rates.effective_rate),
                 scheduled_rate: rates.effective_rate,
                 extended: Duration::ZERO,
+                losing: false,
+                stalled: Duration::ZERO,
             };
             let frame_id = frame.frame_id;
             let task = tokio::spawn(send_frame(conn.clone(), frame, priority, cancel_rx));
@@ -741,6 +855,8 @@ mod tests {
                     done_at,
                     scheduled_rate: rate,
                     extended: Duration::ZERO,
+                    losing: false,
+                    stalled: Duration::ZERO,
                 }
             })
             .collect()
@@ -843,6 +959,48 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_may_have_lost_a_packet_gets_time_to_recover() {
+        let rate = Some(187_500);
+        let now = Instant::now();
+        let rtt = Duration::from_millis(300);
+        // Small frames handed over 500 ms to 1.7 s ago on a 300 ms path.
+        let ago = |ms| now - Duration::from_millis(ms);
+        let mut sending = chain(&[(false, 1_000, ago(1_700)), (false, 1_000, ago(700)), (false, 1_000, ago(520))], rate);
+        let late = |s: &[Sending]| reset_indices(select_inflight_resets(s, false, now, rtt, Some(50_000), rate));
+        // Nothing lost: the link is too slow for them.
+        assert_eq!(late(&sending), vec![0, 1, 2]);
+        // Something lost: one needs 9/8 RTT + RTT, and twice that if it is lost again.
+        sending.iter_mut().for_each(|f| f.losing = true);
+        assert_eq!(late(&sending), vec![0]);
+    }
+
+    #[test]
+    fn a_stalled_link_is_not_a_slow_one() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let rate = Some(187_500);
+        let rtt = Duration::from_millis(200);
+        let late = |s: &[Sending], now| reset_indices(select_inflight_resets(s, false, now, rtt, Some(50_000), rate));
+        // ACKs paused from 100 to 400 ms; the frame is acknowledged 500 ms after it was sent.
+        let mut stalled = chain(&[(false, 1_000, t0)], rate);
+        for ms in (33..=462).step_by(33) {
+            let last_ack = if ms < 400 { at(ms.min(100)) } else { at(ms) };
+            note_stall(&mut stalled, at(ms), last_ack);
+            assert!(late(&stalled, at(ms)).is_empty(), "reset after {ms} ms");
+        }
+        // The same frame on a link that keeps acknowledging others (40 ms apart) is late.
+        let mut slow = chain(&[(false, 1_000, t0)], rate);
+        for ms in (33..=462).step_by(33) {
+            note_stall(&mut slow, at(ms), at(ms - ms % 40));
+        }
+        assert_eq!(slow[0].stalled, Duration::ZERO);
+        assert_eq!(late(&slow, at(462)), vec![0]);
+        // A link that stays dead doesn't hold on to frames forever.
+        note_stall(&mut stalled, at(5_000), at(100));
+        assert_eq!(late(&stalled, at(5_000)), vec![0]);
+    }
+
+    #[test]
     fn frames_queued_behind_a_finished_one_keep_their_schedule() {
         // A 32 KiB keyframe (~175 ms at 187.5 KB/s) with small frames handed over behind
         // it. Once it is through and acknowledged it leaves the list; the frames that
@@ -890,6 +1048,8 @@ mod tests {
                 done_at: expected_done(after, now, bytes, rate),
                 scheduled_rate: rate,
                 extended: Duration::ZERO,
+                losing: false,
+                stalled: Duration::ZERO,
             });
         }
         let end = at(600 * 33);
@@ -927,6 +1087,10 @@ mod tests {
         let zero_rtt = compute_path_rates(Duration::ZERO, Some(10_000), Some(1_500_000));
         assert_eq!(zero_rtt.effective_rate, Some(150_000));
         assert_eq!(compute_path_rates(rtt, Some(5_808), None).effective_rate, None);
+
+        // `recovery_time` covers three losses in a row of one packet, up to 1 s.
+        assert_eq!(recovery_time(Duration::from_millis(40)), Duration::from_millis(135));
+        assert_eq!(recovery_time(Duration::from_millis(400)), MAX_RECOVERY);
 
         // `stale_after` covers RTT + bounded jitter + 25 ms ACK delay.
         assert_eq!(stale_after(Duration::from_millis(40)), Duration::from_millis(115));

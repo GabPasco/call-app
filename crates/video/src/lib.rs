@@ -443,7 +443,8 @@ impl VideoReceiver {
     /// decoder), and deltas ahead of a gap are held until the missing frame or a newer
     /// keyframe arrives. `on_need_keyframe` is called (rate-limited, at most every
     /// ~500 ms) when the decoder is stuck: a decode error or silent output stall, a
-    /// gap lasting ~150 ms, or no keyframe yet after the same wait.
+    /// gap lasting 150 ms or more (see [`set_rtt`](Self::set_rtt)), or no keyframe yet
+    /// after the same wait.
     ///
     /// A decoder call that never returns is noticed by [`push`](Self::push) after a few
     /// seconds: decoding then restarts on a new thread with a keyframe request. The
@@ -459,6 +460,14 @@ impl VideoReceiver {
     /// Queue a frame for decoding. Non-blocking; any thread.
     pub fn push(&self, frame: EncodedFrame) {
         self.inner.push(frame);
+    }
+
+    /// Round-trip time to the peer whose share is being received, in ms (0 = unknown).
+    /// A lost packet takes at least another round trip to arrive, so this sets how long
+    /// a missing frame is waited for before asking for a keyframe. Call it about once a
+    /// second; cheap and non-blocking, from any thread.
+    pub fn set_rtt(&self, rtt_ms: u32) {
+        self.inner.set_rtt(rtt_ms);
     }
 
     /// Forget the stream: the share ended, or the next frames are from another share or
@@ -491,9 +500,12 @@ pub struct LinkSample {
 /// by default (the share's slice of the call's 1.5 Mbps cap).
 /// Reduce fps (full → 30 → 15 → 10) when the bitrate is low, before resolution.
 ///
-/// Congestion = loss ratio > 2%, RTT > 1.5× (and > 20 ms above) a smoothed
-/// baseline, or dropped frames > max(10% of current fps, 2) per sample
+/// Congestion = smoothed loss ratio > 2%, RTT > 1.5× (and > 20 ms above) a smoothed
+/// baseline twice in a row, or dropped frames > max(10% of current fps, 2) per sample
 /// (feed one sample per second); any non-zero drop holds the bitrate steady.
+/// Loss alone cuts once and then waits 5 samples: if it stays, it's the path's own, so
+/// the bitrate comes back, up to the ceiling minus that loss (what is resent needs room),
+/// and only loss above 1.5× that + 2% counts from then on.
 /// fps drops to 30 below 800 kbps (returns at ≥ 1000), to 15 below 450 kbps
 /// (returns at ≥ 550), and to 10 below 330 kbps (returns at ≥ 380).
 pub struct BitrateController {

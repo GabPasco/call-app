@@ -63,8 +63,15 @@ const EVENTS_CHANNEL_CAP: usize = 256;
 const AUDIO_CHANNEL_CAP: usize = 64;
 /// Capacity of the incoming video channel (frames).
 const VIDEO_CHANNEL_CAP: usize = 16;
-/// Maximum simultaneous incoming unidirectional QUIC streams (video frames) per peer.
-const MAX_CONCURRENT_UNI_STREAMS: u32 = 16;
+/// Maximum simultaneous incoming unidirectional QUIC streams (video frames) per peer. A
+/// frame holds its stream until it's all here, a round trip or more, and QUIC only tells
+/// the sender about freed ones a few at a time: 60 fps at 300 ms takes over 20, and twice
+/// that while a lost packet is resent or a relay stalls.
+const MAX_CONCURRENT_UNI_STREAMS: u32 = 64;
+/// Audio waiting to go out while the link is blocked, bytes (noq counts ~32 more for each
+/// packet). The oldest is dropped first: this holds 0.6 to 2.7 s, where QUIC's default of
+/// 1 MiB would keep a whole outage of stale voice and send it before anything new.
+const AUDIO_SEND_BUFFER: usize = 16 * 1024;
 /// Maximum direct IP addresses kept from an untrusted peer ticket.
 const MAX_TICKET_IPS: usize = 8;
 /// Force-close a connection this long after `close()` if the graceful path stalls.
@@ -162,6 +169,7 @@ fn call_transport_config_with_cap(max_kbps: u32) -> iroh::endpoint::QuicTranspor
     iroh::endpoint::QuicTransportConfig::builder()
         .max_idle_timeout(Some(idle))
         .max_concurrent_uni_streams(iroh::endpoint::VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
+        .datagram_send_buffer_size(AUDIO_SEND_BUFFER)
         .congestion_controller_factory(Arc::new(rate_cap::CappedBbr3Config::new(max_kbps)))
         .build()
 }
@@ -802,10 +810,109 @@ mod tests {
         assert_eq!(sanitize_peer_ticket(&only_evil, &id.to_string(), false), None);
     }
 
+    /// A peer can't fill our memory with frames it never finishes, and the rest still work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unfinished_frames_have_a_byte_budget() {
+        let host = Node::bind_local(None).await.unwrap();
+        let guest = Node::bind_local(None).await.unwrap();
+        let ticket = host.ticket().await.unwrap();
+        let accept = tokio::spawn({
+            let host = host.clone();
+            async move { host.accept().await }
+        });
+        let call = guest.dial(&ticket).await.unwrap();
+        let peer = accept.await.unwrap().unwrap().unwrap();
+        // Three times 15 MiB, each within the frame limit: the budget fits two.
+        let part = vec![0u8; 15 * 1024 * 1024];
+        let mut open = vec![];
+        for _ in 0..2 {
+            let mut stream = call.inner.conn.open_uni().await.unwrap();
+            stream.write_all(&part).await.unwrap();
+            open.push(stream);
+        }
+        let mut third = call.inner.conn.open_uni().await.unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(20), async {
+            third.write_all(&part).await.is_err() || third.stopped().await.is_ok()
+        });
+        assert!(refused.await.expect("the third is refused"));
+        assert_eq!(peer.diagnostics().video_rx_dropped, 1);
+        call.send_video(frame(7, 1_000));
+        let rx = peer.video_rx();
+        let got = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10))).await.unwrap();
+        assert_eq!(got.unwrap().frame_id, 7);
+        drop(open);
+        call.close("done");
+    }
+
+    /// Nor can it pile up work with tiny frames that the app is slow to take.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_frames_are_limited() {
+        let host = Node::bind_local(None).await.unwrap();
+        let guest = Node::bind_local(None).await.unwrap();
+        let ticket = host.ticket().await.unwrap();
+        let accept = tokio::spawn({
+            let host = host.clone();
+            async move { host.accept().await }
+        });
+        let call = guest.dial(&ticket).await.unwrap();
+        let peer = accept.await.unwrap().unwrap().unwrap();
+        let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        let (before, mut most) = (tasks(), 0);
+        // Nobody takes frames from the channel, which holds `VIDEO_CHANNEL_CAP`.
+        let end = std::time::Instant::now() + Duration::from_millis(400);
+        let mut sent = 0;
+        while std::time::Instant::now() < end {
+            let open = tokio::time::timeout(Duration::from_millis(50), call.inner.conn.open_uni());
+            if let Ok(stream) = open.await {
+                let mut stream = stream.unwrap();
+                stream.write_all(&frame(sent, 1).to_bytes()).await.unwrap();
+                stream.finish().unwrap();
+                sent += 1;
+            }
+            most = most.max(tasks());
+        }
+        let limit = MAX_CONCURRENT_UNI_STREAMS as usize;
+        assert!(sent as usize > VIDEO_CHANNEL_CAP + limit, "only {sent} sent");
+        assert!(most <= before + limit + 8, "{before} tasks grew to {most}");
+        // Once the app takes them, what waited arrives.
+        let rx = peer.video_rx();
+        let got = tokio::task::spawn_blocking(move || {
+            std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(1)).ok()).count()
+        });
+        assert!(got.await.unwrap() > VIDEO_CHANNEL_CAP);
+        call.close("done");
+    }
+
+    /// As call-video's `TimerResolution` does during a share: with Windows' default 15.6 ms
+    /// ticks, which Windows 11 also goes back to for a process without a visible window,
+    /// the pacer only gets to half the cap.
+    #[cfg(windows)]
+    fn raise_timer_resolution() {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(ms: u32) -> u32;
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessInformation(process: *mut std::ffi::c_void, class: i32, info: *const [u32; 3], size: u32) -> i32;
+        }
+        // PROCESS_POWER_THROTTLING_STATE: version 1, control IGNORE_TIMER_RESOLUTION, off.
+        let state = [1u32, 4, 0];
+        // SAFETY: `state` has the layout and size of the struct that class 4
+        // (ProcessPowerThrottling) takes and outlives the call; the pseudo handle is always
+        // valid. Both settings end with the test process.
+        unsafe {
+            SetProcessInformation(GetCurrentProcess(), 4, &state, size_of_val(&state) as u32);
+            timeBeginPeriod(1);
+        }
+    }
+
     /// A call that tries to send ~25 Mbps of video plus voice is held to the cap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn send_rate_is_capped() {
         const CAP_KBPS: u32 = 1_500;
+        #[cfg(windows)]
+        raise_timer_resolution();
         let host = Node::bind_local_with(None, Some(call_transport_config_with_cap(CAP_KBPS)))
             .await
             .unwrap();
@@ -840,8 +947,12 @@ mod tests {
         let kbps = (call.stats().sent_bytes - b0) as f64 * 8.0 / 1000.0 / secs;
         // UDP payload is counted; allow a little for UDP-level accounting and timer slack.
         assert!(kbps <= f64::from(CAP_KBPS) * 1.1, "sent {kbps:.0} kbps over {secs:.2} s");
-        // The link is still used, not starved (on loopback BBR settles at half the cap).
-        assert!(kbps >= f64::from(CAP_KBPS) * 0.4, "only sent {kbps:.0} kbps");
+        // The link is still used, not starved.
+        assert!(kbps >= f64::from(CAP_KBPS) * 0.7, "only sent {kbps:.0} kbps, 1 ms sleeps take {:?}", {
+            let t = std::time::Instant::now();
+            (0..10).for_each(|_| std::thread::sleep(Duration::from_millis(1)));
+            t.elapsed() / 10
+        });
         eprintln!("capped at {CAP_KBPS} kbps: sent {kbps:.0} kbps over {secs:.2} s");
         // Voice keeps flowing under the cap (datagrams go out ahead of video) and
         // frames still arrive.

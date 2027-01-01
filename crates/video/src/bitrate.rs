@@ -20,8 +20,14 @@ const FAST_INCREASE: f64 = 1.15;
 const FAST_CLEAN_SAMPLES: u32 = 2;
 /// Consecutive cautious increases without congestion before re-enabling fast ramp.
 const CAUTIOUS_STREAK_TO_REENABLE_FAST: u32 = 3;
-/// Loss ratio above which a sample counts as congested.
+/// Loss beyond what the path is known to lose anyway that makes us send less.
 const LOSS_THRESHOLD: f64 = 0.02;
+/// Weight of a new sample in the smoothed loss ratio: a second carries only 50 to 200
+/// packets, so one sample says little.
+const LOSS_SMOOTHING: f64 = 0.3;
+/// Samples at the lower bitrate before [`LossTrial`] is judged: the smoothed loss then
+/// consists almost only of packets sent since.
+const TRIAL_SAMPLES: u32 = 5;
 /// RTT above `baseline * RTT_RISE` (and at least `RTT_MIN_RISE_MS` above it) is congestion.
 const RTT_RISE: f64 = 1.5;
 const RTT_MIN_RISE_MS: f64 = 20.0;
@@ -41,16 +47,19 @@ const TO_15_UP: u32 = 380;
 ///
 /// Tracks an asymmetric EWMA (`alpha = 0.5` on drops, `0.05` on rises) so a queue
 /// building up keeps reading as rising while a real path change is absorbed over ~20 s.
+/// A queue lasts, so one high sample alone, normal on Wi-Fi and mobile, isn't one.
 /// Kept separate so a group sharer can track one baseline per watching peer rather than
 /// collapsing heterogeneous RTTs into a single max.
 #[derive(Debug, Clone, Default)]
 pub struct RttTracker {
     baseline: Option<f64>,
+    /// The previous sample was high.
+    was_high: bool,
 }
 
 impl RttTracker {
-    /// Fold a 1 Hz RTT sample into the baseline; returns `true` if the RTT spiked
-    /// enough above baseline to indicate queueing congestion.
+    /// Fold a 1 Hz RTT sample into the baseline; returns `true` if the RTT has been far
+    /// enough above baseline for two samples in a row to indicate queueing congestion.
     pub fn observe(&mut self, rtt_ms: u32) -> bool {
         if rtt_ms == 0 {
             return false;
@@ -62,16 +71,36 @@ impl RttTracker {
                 false
             }
             Some(base) => {
-                let rising = rtt > base * RTT_RISE && rtt - base > RTT_MIN_RISE_MS;
+                let high = rtt > base * RTT_RISE && rtt - base > RTT_MIN_RISE_MS;
+                let was_high = std::mem::replace(&mut self.was_high, high);
                 let alpha = if rtt < base { 0.5 } else { 0.05 };
                 self.baseline = Some(base + alpha * (rtt - base));
-                rising
+                high && was_high
             }
         }
     }
 
     pub fn reset(&mut self) {
-        self.baseline = None;
+        *self = Self::default();
+    }
+}
+
+/// Packet loss without other signs of congestion may be ours or the path's (bad Wi-Fi,
+/// mobile). Sending less tells: it only helps against our own.
+#[derive(Debug, Clone)]
+struct LossTrial {
+    /// Bitrate and loss before the cut.
+    kbps: u32,
+    loss: f64,
+    samples: u32,
+}
+
+impl LossTrial {
+    /// Whether the loss stayed closer to what it was than to what a full link would lose
+    /// now: that one drops what it can't carry, `1 - capacity / rate`.
+    fn is_random(&self, loss_now: f64) -> bool {
+        let if_ours = ((self.loss - (1.0 - DECREASE)) / DECREASE).max(0.0);
+        loss_now > (self.loss + if_ours) / 2.0
     }
 }
 
@@ -89,6 +118,10 @@ pub(crate) struct Controller {
     clean_samples: u32,
     /// Smoothed "uncongested" RTT in ms; used by single-link `update`.
     rtt: RttTracker,
+    /// Smoothed loss ratio, and how much of it is there whatever we send.
+    loss: f64,
+    background_loss: f64,
+    trial: Option<LossTrial>,
 }
 
 impl Controller {
@@ -111,6 +144,9 @@ impl Controller {
             ladder: [full, full.min(30), full.min(15), full.min(10)],
             clean_samples: 0,
             rtt: RttTracker::default(),
+            loss: 0.0,
+            background_loss: 0.0,
+            trial: None,
         };
         c.level = c.next_level();
         c
@@ -133,17 +169,32 @@ impl Controller {
     /// shares that track an [`RttTracker`] per watching peer).
     pub(crate) fn update_with_rtt(&mut self, s: LinkSample, rtt_rising: bool) -> Option<(u32, u32)> {
         let before = (self.bitrate_kbps, self.fps());
+        self.track_loss(&s);
 
-        if self.is_congested(&s, rtt_rising) {
+        if rtt_rising || self.is_dropping(&s) {
+            self.trial = None;
+            self.cut();
+        } else if let Some(trial) = self.trial.as_mut().filter(|t| t.samples + 1 < TRIAL_SAMPLES) {
+            trial.samples += 1;
+            let clean = loss_ratio(&s).is_none_or(|l| l <= LOSS_THRESHOLD) && s.dropped_frames_delta == 0;
+            self.clean_samples = if clean { self.clean_samples + 1 } else { 0 };
+        } else if let Some(trial) = self.trial.take_if(|t| t.is_random(self.loss)) {
+            self.background_loss = self.loss;
             self.clean_samples = 0;
-            self.fast_ramp = false;
-            self.cautious_increases = 0;
-            self.bitrate_kbps = scale(self.bitrate_kbps, DECREASE, self.max_kbps);
+            self.bitrate_kbps = trial.kbps.min(self.ceiling());
+        } else if self.loss > self.background_loss * 1.5 + LOSS_THRESHOLD {
+            // The smoothed loss lags behind. That matters when a cut can't end our own loss,
+            // as that would then look as if the cut hadn't helped.
+            let loss = loss_ratio(&s).filter(|&l| l > 1.0 - DECREASE).unwrap_or(0.0).max(self.loss);
+            self.trial = Some(LossTrial { kbps: self.bitrate_kbps, loss, samples: 0 });
+            self.cut();
         } else if s.dropped_frames_delta > 0 {
+            self.trial = None;
             // Mild frame dropping isn't enough to cut bitrate yet, but the link is near
             // capacity: hold steady instead of ramping higher.
             self.clean_samples = 0;
         } else {
+            self.trial = None;
             self.clean_samples += 1;
             let (needed, factor) = if self.fast_ramp {
                 (FAST_CLEAN_SAMPLES, FAST_INCREASE)
@@ -152,7 +203,7 @@ impl Controller {
             };
             if self.clean_samples >= needed {
                 self.clean_samples = 0;
-                self.bitrate_kbps = scale(self.bitrate_kbps, factor, self.max_kbps);
+                self.bitrate_kbps = scale(self.bitrate_kbps, factor, self.ceiling());
                 if !self.fast_ramp && self.max_kbps > FAST_RAMP_ABOVE_KBPS {
                     self.cautious_increases += 1;
                     if self.cautious_increases >= CAUTIOUS_STREAK_TO_REENABLE_FAST {
@@ -168,16 +219,30 @@ impl Controller {
         (after != before).then_some(after)
     }
 
-    /// Checks the sample for congestion given whether any watching peer's RTT is rising.
-    fn is_congested(&self, s: &LinkSample, rtt_rising: bool) -> bool {
-        let loss = s.sent_delta > 0 && (s.lost_delta as f64 / s.sent_delta as f64) > LOSS_THRESHOLD;
+    fn cut(&mut self) {
+        self.clean_samples = 0;
+        self.fast_ramp = false;
+        self.cautious_increases = 0;
+        self.bitrate_kbps = scale(self.bitrate_kbps, DECREASE, self.max_kbps);
+    }
 
-        // More than ~10% of frames dropped in a second (at least > 2 frames) means the
-        // link can't keep up at this bitrate.
-        let drop_limit = (u64::from(self.fps()) / 10).max(2);
-        let dropping = s.dropped_frames_delta > drop_limit;
+    fn track_loss(&mut self, s: &LinkSample) {
+        let Some(ratio) = loss_ratio(s) else { return };
+        self.loss += LOSS_SMOOTHING * (ratio - self.loss);
+        if self.loss < self.background_loss {
+            self.background_loss += 0.1 * (self.loss - self.background_loss);
+        }
+    }
 
-        loss || rtt_rising || dropping
+    /// What is lost is sent again, which must fit the link (and the call's cap) too.
+    fn ceiling(&self) -> u32 {
+        ((f64::from(self.max_kbps) * (1.0 - self.background_loss)) as u32).max(MIN_KBPS)
+    }
+
+    /// More than ~10% of frames dropped in a second (at least > 2 frames) means the link
+    /// can't keep up at this bitrate.
+    fn is_dropping(&self, s: &LinkSample) -> bool {
+        s.dropped_frames_delta > (u64::from(self.fps()) / 10).max(2)
     }
 
     /// fps level for the current bitrate, with hysteresis relative to the current level.
@@ -201,6 +266,11 @@ impl Controller {
     }
 }
 
+/// `None` if nothing was sent.
+fn loss_ratio(s: &LinkSample) -> Option<f64> {
+    (s.sent_delta > 0).then(|| (s.lost_delta as f64 / s.sent_delta as f64).min(1.0))
+}
+
 fn scale(kbps: u32, factor: f64, max_kbps: u32) -> u32 {
     ((kbps as f64 * factor).round() as u32).clamp(MIN_KBPS, max_kbps)
 }
@@ -214,6 +284,14 @@ mod tests {
     }
     fn lossy() -> LinkSample {
         LinkSample { lost_delta: 50, ..clean() }
+    }
+    /// Loss with frames falling behind: the link is full.
+    fn congested() -> LinkSample {
+        LinkSample { dropped_frames_delta: 10, ..lossy() }
+    }
+    /// Loses `loss` of the packets.
+    fn losing(loss: f64) -> LinkSample {
+        LinkSample { lost_delta: (loss * 500.0).round() as u64, ..clean() }
     }
 
     #[test]
@@ -249,7 +327,61 @@ mod tests {
     fn backs_off_on_loss() {
         let mut c = ctl();
         assert_eq!(c.update(lossy()), Some((800, 30)));
-        assert_eq!(c.update(lossy()), Some((640, 30)));
+        // Whether sending less helps takes a few seconds to tell...
+        assert_eq!(c.update(lossy()), None);
+        // ...unless frames fall behind too.
+        assert_eq!(c.update(congested()), Some((640, 30)));
+    }
+
+    #[test]
+    fn loss_that_sending_less_does_not_help_is_lived_with() {
+        for loss in [0.03, 0.05, 0.1] {
+            let mut c = Controller::new(ShareSettings { bitrate_kbps: 1300, ..Default::default() });
+            let mut lowest = MAX_KBPS;
+            for _ in 0..60 {
+                c.update(losing(loss));
+                lowest = lowest.min(c.bitrate_kbps());
+            }
+            assert_eq!(lowest, 1040, "{loss}: cut once to find out");
+            // What is resent needs room under the cap.
+            let ceiling = f64::from(MAX_KBPS) * (1.0 - loss);
+            assert!((f64::from(c.bitrate_kbps()) - ceiling).abs() < 20.0, "{loss}: {} kbps", c.bitrate_kbps());
+            // The path clears up: so does the ceiling.
+            for _ in 0..60 {
+                c.update(clean());
+            }
+            assert!(c.bitrate_kbps() > MAX_KBPS * 99 / 100, "{}", c.bitrate_kbps());
+        }
+    }
+
+    #[test]
+    fn loss_from_sending_more_than_the_link_takes_is_backed_off() {
+        // Drops what exceeds 700 kbps, with no queue and no late frames to show for it.
+        for random in [0.0, 0.03] {
+            let mut c = Controller::new(ShareSettings { bitrate_kbps: 1300, ..Default::default() });
+            let mut late = vec![];
+            for i in 0..120 {
+                let over = (1.0 - 700.0 / f64::from(c.bitrate_kbps())).max(0.0);
+                c.update(losing(over + random));
+                if i >= 30 {
+                    late.push(c.bitrate_kbps());
+                }
+            }
+            let mean = late.iter().sum::<u32>() / late.len() as u32;
+            assert!((560..=800).contains(&mean), "{random}: {mean} kbps, {late:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_high_rtt_is_not_a_queue() {
+        let mut rtt = RttTracker::default();
+        for sample in [200, 200, 450, 200, 450, 210, 200, 450, 200] {
+            assert!(!rtt.observe(sample), "{sample}");
+        }
+        assert!(!rtt.observe(450));
+        assert!(rtt.observe(450));
+        rtt.reset();
+        assert!(!rtt.observe(450));
     }
 
     #[test]
@@ -274,6 +406,7 @@ mod tests {
         let mut c = ctl();
         assert_eq!(c.update(clean()), None); // baseline 40 ms
         assert_eq!(c.update(LinkSample { rtt_ms: 55, ..clean() }), None); // +37%: fine
+        assert_eq!(c.update(LinkSample { rtt_ms: 120, ..clean() }), None); // maybe a hiccup
         assert_eq!(c.update(LinkSample { rtt_ms: 120, ..clean() }), Some((800, 30)));
     }
 
@@ -299,6 +432,7 @@ mod tests {
 
         // Now Peer A builds a queue (20 ms -> 90 ms) while Peer B stays healthy at 120 ms:
         // per-peer tracking detects Peer A's spike instead of being masked by Peer B.
+        assert!(!(peer_a.observe(90) | peer_b.observe(120)));
         let rising = peer_a.observe(90) | peer_b.observe(120);
         assert!(rising);
         assert_eq!(c.update_with_rtt(clean(), rising), Some((1040, 60)));
@@ -335,8 +469,8 @@ mod tests {
         );
         assert_eq!(c.fps(), 60);
         // 1000 -> 800 (stays 60) -> 640 (drops to 30, not straight to 15).
-        assert_eq!(c.update(lossy()), Some((800, 60)));
-        assert_eq!(c.update(lossy()), Some((640, 30)));
+        assert_eq!(c.update(congested()), Some((800, 60)));
+        assert_eq!(c.update(congested()), Some((640, 30)));
         // Stays at 30 fps in hysteresis band 800..1000, returns to 60 at >= 1000.
         let mut ups = vec![];
         while c.bitrate_kbps() < 1100 {
@@ -379,10 +513,10 @@ mod tests {
     fn clamps() {
         let mut c = ctl();
         for _ in 0..50 {
-            c.update(lossy());
+            c.update(congested());
         }
         assert_eq!(c.bitrate_kbps(), MIN_KBPS);
-        assert_eq!(c.update(lossy()), None, "already at the floor");
+        assert_eq!(c.update(congested()), None, "already at the floor");
 
         let mut c = ctl();
         for _ in 0..500 {
@@ -400,7 +534,7 @@ mod tests {
         let mut c = ctl();
         let mut fps_seen = vec![];
         while c.bitrate_kbps() > MIN_KBPS {
-            c.update(lossy());
+            c.update(congested());
             fps_seen.push((c.bitrate_kbps(), c.fps()));
         }
         // 1000→800→640→512→410→328→300
@@ -428,7 +562,7 @@ mod tests {
         let mut c = Controller::new(ShareSettings { fps: 12, ..Default::default() });
         assert_eq!(c.fps(), 12);
         for _ in 0..50 {
-            c.update(lossy());
+            c.update(congested());
         }
         assert_eq!(c.fps(), 10);
         let c = Controller::new(ShareSettings { fps: 5, ..Default::default() });

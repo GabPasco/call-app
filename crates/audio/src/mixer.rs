@@ -22,6 +22,10 @@ use crate::jitter::{JitterBuffer, JitterStats, Playout};
 pub const OUT_CHANNELS: usize = 2;
 /// Time-compressed frame length (5% faster) used to drain excess delay.
 const COMPRESSED_FRAME: usize = FRAME_SAMPLES * 95 / 100;
+/// A frame with a peak below this (-50 dB) is a pause, which can be shortened a lot without
+/// anyone noticing.
+const PAUSE_PEAK: f32 = 0.003;
+const COMPRESSED_PAUSE: usize = FRAME_SAMPLES / 2;
 /// Shared-audio playback is dropped after this long without a packet.
 const SHARE_IDLE: Duration = Duration::from_secs(3);
 /// A peer without packets for this long (and nothing buffered) is skipped when mixing.
@@ -120,7 +124,8 @@ impl StreamPlayback {
         let frame = &self.pcm[..n * self.channels];
         if compress && n == FRAME_SAMPLES {
             counters.compressed_frames += 1;
-            time_compress(frame, self.channels, COMPRESSED_FRAME, &mut self.compressed);
+            let len = if peak(frame) < PAUSE_PEAK { COMPRESSED_PAUSE } else { COMPRESSED_FRAME };
+            time_compress(frame, self.channels, len, &mut self.compressed);
             self.queued.extend_from_slice(&self.compressed);
         } else {
             self.queued.extend_from_slice(frame);

@@ -491,6 +491,12 @@ pub enum LogEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         attempt: Option<u32>,
     },
+    /// Voice to this peer started or stopped being sent twice because of packet loss.
+    VoiceCopies {
+        peer_id: String,
+        on: bool,
+        loss_pct: f32,
+    },
     Sample(Box<CallSample>),
     Log {
         level: String,

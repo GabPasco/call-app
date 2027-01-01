@@ -39,10 +39,17 @@ unsafe extern "system" {
 /// Raises this process's timer resolution to 1 ms while it lives. The encoder paces
 /// frames with condvar timeouts, which otherwise round up to the 15.6 ms system tick:
 /// at 60 fps (a 16.7 ms frame interval) that makes nearly every wait overshoot a frame.
+/// Sending needs it too: QUIC's pacer allows bursts of 10 ms and forfeits what it
+/// oversleeps, so with 15.6 ms ticks a call can't send more than ~750 kbps, and BBR
+/// takes that for the path's rate.
 pub(crate) struct TimerResolution;
 
 impl TimerResolution {
     pub(crate) fn raise() -> Option<Self> {
+        if let Err(e) = keep_timer_resolution_in_background() {
+            // Windows 10 doesn't know the flag, and doesn't ignore the resolution either.
+            tracing::debug!("can't keep the timer resolution in the background: {e}");
+        }
         // SAFETY: plain winmm call; 0 (TIMERR_NOERROR) means it must be paired with timeEndPeriod.
         (unsafe { timeBeginPeriod(1) } == 0).then_some(Self)
     }
@@ -52,6 +59,31 @@ impl Drop for TimerResolution {
     fn drop(&mut self) {
         // SAFETY: pairs the successful timeBeginPeriod(1) in `raise`.
         unsafe { timeEndPeriod(1) };
+    }
+}
+
+/// Windows 11 ignores a raised timer resolution while the process's windows are minimized
+/// or covered, which is normal for someone who shares a game: opt out of that. It stays
+/// set, since it does nothing without a raised resolution.
+fn keep_timer_resolution_in_background() -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0, // off: don't ignore it
+    };
+    // SAFETY: the pointer and size describe `state`, which outlives the call; the pseudo
+    // handle of the current process is always valid.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
     }
 }
 
@@ -278,4 +310,37 @@ fn settings<T: TryInto<GraphicsCaptureItemType>>(
         ColorFormat::Bgra8,
         sink,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+    };
+
+    use super::*;
+
+    #[test]
+    fn timer_resolution_survives_the_background() {
+        if let Err(e) = keep_timer_resolution_in_background() {
+            eprintln!("not supported here: {e}");
+            return;
+        }
+        let mut state =
+            PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
+        // SAFETY: the pointer and size describe `state`, which outlives the call; the
+        // pseudo handle of the current process is always valid.
+        unsafe {
+            GetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw mut state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        }
+        .expect("readable once set");
+        assert_eq!(state.ControlMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+        assert_eq!(state.StateMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0, "{state:?}");
+    }
 }

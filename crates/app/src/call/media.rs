@@ -23,8 +23,9 @@ use call_video::{
 use crossbeam_channel::{Receiver, Select, Sender, tick, unbounded};
 
 use super::logic::{
-    ShareUpdateAction, aggregate_link_sample, choose_group_share_codec, decide_share_update, kbps,
-    link_sample, loss_pct, share_bitrate_bounds, video_kbps,
+    LossWatch, OutageWatch, ShareUpdateAction, VoiceCopies, aggregate_link_sample,
+    choose_group_share_codec, decide_share_update, kbps, link_sample, loss_pct,
+    share_bitrate_bounds, video_kbps,
 };
 use super::{NoticeKind, PeerStats, Shared, lock};
 use crate::call_log::{
@@ -132,6 +133,15 @@ type SharedAudioSnapshot = Arc<Mutex<Option<AudioSnapshot>>>;
 /// Snapshot of outgoing `Call` handles shared with encoder/capture worker threads.
 /// Readers only clone the inner `Arc` under the lock and release it before sending.
 type CallTargets = Arc<Mutex<Arc<Vec<Call>>>>;
+
+/// Everyone who gets our microphone, read like [`CallTargets`].
+type VoiceTargets = Arc<Mutex<Arc<Vec<VoiceTarget>>>>;
+
+struct VoiceTarget {
+    call: Call,
+    /// Their link loses packets: send each one twice (see [`VoiceCopies`]).
+    copies: bool,
+}
 
 /// Currently watched remote sharer `(peer_id, call)`, used by the decoder's
 /// `on_need_keyframe` callback to request keyframes only from that peer.
@@ -266,10 +276,12 @@ struct AudioPeer {
     voice_open: bool,
     share_rx: Receiver<call_net::AudioPacket>,
     share_open: bool,
+    loss: LossWatch,
+    copies: bool,
 }
 
 fn start_engine(
-    targets: &CallTargets,
+    targets: &VoiceTargets,
     shared: &Shared,
     cfg: AudioConfig,
     l: Levels,
@@ -279,10 +291,15 @@ fn start_engine(
 ) -> Option<AudioEngine> {
     let denoise = cfg.denoise;
     let targets = targets.clone();
+    let mut copies = VoiceCopies::default();
     let on_packet = Box::new(move |pkt| {
         let peers = Arc::clone(&lock(&targets));
-        for call in peers.iter() {
-            call.send_audio(&pkt);
+        let copy = copies.next(&pkt);
+        for p in peers.iter() {
+            p.call.send_audio(&pkt);
+            if let Some(copy) = copy.as_ref().filter(|_| p.copies) {
+                p.call.send_audio(copy);
+            }
         }
     });
     match AudioEngine::start(cfg, on_packet) {
@@ -397,7 +414,7 @@ fn restart_engine(
     engine: &mut Option<AudioEngine>,
     engine_gen: &mut u64,
     reason: &str,
-    targets: &CallTargets,
+    targets: &VoiceTargets,
     shared: &Shared,
     cfg: AudioConfig,
     levels: Levels,
@@ -443,9 +460,42 @@ fn restart_engine(
     );
 }
 
-fn update_audio_targets(targets: &CallTargets, peers: &[AudioPeer]) {
-    let list: Vec<Call> = peers.iter().map(|p| p.call.clone()).collect();
+fn update_audio_targets(targets: &VoiceTargets, peers: &[AudioPeer]) {
+    let list: Vec<VoiceTarget> = peers
+        .iter()
+        .map(|p| VoiceTarget { call: p.call.clone(), copies: p.copies })
+        .collect();
     *lock(targets) = Arc::new(list);
+}
+
+/// About once a second: turn copies of the voice on or off for each peer, by the loss
+/// measured on the way to them.
+fn update_voice_copies(
+    targets: &VoiceTargets,
+    peers: &mut [AudioPeer],
+    call_log: Option<&CallLogHandle>,
+) {
+    let mut changed = false;
+    LossWatch::update_all(peers.iter_mut().map(|p| (&mut p.loss, p.call.stats())));
+    for p in peers.iter_mut() {
+        let copies = p.loss.copies();
+        if copies == p.copies {
+            continue;
+        }
+        p.copies = copies;
+        changed = true;
+        tracing::debug!("voice copies to {}: {copies}", p.id);
+        if let Some(log) = call_log {
+            log.record(LogEvent::VoiceCopies {
+                peer_id: p.id.clone(),
+                on: copies,
+                loss_pct: round1(p.loss.loss_pct()),
+            });
+        }
+    }
+    if changed {
+        update_audio_targets(targets, peers);
+    }
 }
 
 fn peer_slot_volumes(peers: &[AudioPeer]) -> Vec<(u64, f32)> {
@@ -460,7 +510,7 @@ fn audio_thread(
     call_log: Option<CallLogHandle>,
     audio_snap: SharedAudioSnapshot,
 ) {
-    let targets: CallTargets = Arc::new(Mutex::new(Arc::new(Vec::new())));
+    let targets: VoiceTargets = Arc::default();
     let mut peers: Vec<AudioPeer> = Vec::new();
     let mut watched_share: Option<String> = None;
     let mut next_slot: u64 = 1;
@@ -478,6 +528,7 @@ fn audio_thread(
     // After the start, which waited for the first device scan: that scan is not a change.
     let mut follow = DeviceFollow::new(call_audio::audio_devices_generation());
     let ticker = tick(Duration::from_millis(50));
+    let mut last_loss_check = Instant::now();
 
     enum AudioEvent {
         Cmd(Result<AudioCmd, crossbeam_channel::RecvError>),
@@ -556,6 +607,8 @@ fn audio_thread(
                             existing.voice_open = true;
                             existing.share_rx = share_rx;
                             existing.share_open = true;
+                            existing.loss = LossWatch::default();
+                            existing.copies = false;
                             (existing.slot, true)
                         } else {
                             let slot = next_slot;
@@ -569,6 +622,8 @@ fn audio_thread(
                                 voice_open: true,
                                 share_rx,
                                 share_open: true,
+                                loss: LossWatch::default(),
+                                copies: false,
                             });
                             (slot, false)
                         };
@@ -670,6 +725,10 @@ fn audio_thread(
             },
             AudioEvent::Cmd(Err(_)) => break,
             AudioEvent::Tick => {
+                if last_loss_check.elapsed() >= Duration::from_secs(1) {
+                    last_loss_check = Instant::now();
+                    update_voice_copies(&targets, &mut peers, call_log.as_ref());
+                }
                 // Follow hot-plugged/unplugged devices and default-device switches.
                 let reason = follow.check(
                     Instant::now(),
@@ -775,6 +834,7 @@ struct VideoPeer {
     watching_us: bool,
     last_forced_kf: Option<Instant>,
     rtt_tracker: RttTracker,
+    outage: OutageWatch,
     prev_stats: Option<ConnStats>,
 }
 
@@ -1282,6 +1342,7 @@ fn video_thread(
                         existing.watching_us = false;
                         existing.last_forced_kf = None;
                         existing.rtt_tracker.reset();
+                        existing.outage = OutageWatch::default();
                         existing.prev_stats = None;
                         true
                     } else {
@@ -1294,12 +1355,14 @@ fn video_thread(
                             watching_us: false,
                             last_forced_kf: None,
                             rtt_tracker: RttTracker::default(),
+                            outage: OutageWatch::default(),
                             prev_stats: None,
                         });
                         false
                     };
                     if replaced && watched_peer_id.as_deref() == Some(peer_id.as_str()) {
                         receiver.reset();
+                        receiver.set_rtt(0);
                         shared.frame.clear();
                         recv_bytes = 0;
                     }
@@ -1405,6 +1468,8 @@ fn video_thread(
                     if changed {
                         update_watched_target(&watched_target, watched_peer_id.as_deref(), &peers);
                         receiver.reset();
+                        let rtt = peers.iter().find(|p| watched_peer_id.as_ref() == Some(&p.id));
+                        receiver.set_rtt(rtt.map_or(0, |p| p.call.stats().rtt_ms));
                         recv_bytes = 0;
                     }
                     active_watch_gen.store(watch_gen, Ordering::Release);
@@ -1531,6 +1596,10 @@ fn video_thread(
                     (sent_bytes, sent_frames, decoded, 0);
 
                 let poll = poll_peers(&mut peers, interval, retired_video_dropped);
+                let watched = |e: &&PeerPollEntry| watched_peer_id.as_ref() == Some(&e.id);
+                if let Some(e) = poll.entries.iter().find(watched) {
+                    receiver.set_rtt(e.rtt_ms);
+                }
 
                 let mut targets = (0, 0);
                 let encoder = share
@@ -1648,6 +1717,7 @@ struct PeerPollEntry {
     loss_pct: f32,
     sent_kbps: u32,
     recv_kbps: u32,
+    outage: OutageWatch,
 }
 
 struct PollResult {
@@ -1695,9 +1765,12 @@ fn poll_peers(peers: &mut [VideoPeer], interval: Duration, retired_video_dropped
             ),
             None => (0, 0),
         };
+        let outage = p.prev_stats.as_ref().is_some_and(|prev| {
+            p.outage.is_outage(cur.recv_bytes.saturating_sub(prev.recv_bytes), interval)
+        });
         if p.watching_us {
             watcher_count += 1;
-            if p.prev_stats.is_some() {
+            if p.prev_stats.is_some() && !outage {
                 any_watcher_rtt_rising |= p.rtt_tracker.observe(cur.rtt_ms);
                 watcher_samples.push(sample);
             }
@@ -1732,6 +1805,7 @@ fn poll_peers(peers: &mut [VideoPeer], interval: Duration, retired_video_dropped
             loss_pct: lp,
             sent_kbps,
             recv_kbps,
+            outage: p.outage,
         });
         p.prev_stats = Some(cur);
     }
@@ -1783,7 +1857,7 @@ fn apply_stats_to_ui(
         let mut worst_ping: Option<u32> = None;
         for e in &poll.entries {
             if let Some(p) = c.peer_mut(&e.id) {
-                let ping = p.stats.ping_ms;
+                let ping = e.outage.ping_ms(p.stats.ping_ms);
                 p.stats = PeerStats {
                     path: e.path,
                     rtt_ms: e.rtt_ms,

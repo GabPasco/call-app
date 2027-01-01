@@ -133,6 +133,14 @@ pub(crate) fn variant(base: SimConfig, spec: &str) -> SimConfig {
             c.ack_delay_ms = ms as u32;
         } else if let Some(permille) = num("loss") {
             c.loss_permille = permille as u32;
+        } else if let Some(n) = num("burst") {
+            c.loss_burst = n as u32;
+        } else if let Some(ms) = num("stall") {
+            c.stall_ms = ms as u32;
+        } else if let Some(n) = num("streams") {
+            c.stream_limit = n as u32;
+        } else if m == "v04" {
+            c = c.v0_4();
         } else if m == "fifo" {
             c.fifo_frames = true;
         } else if m == "rr" {
@@ -319,6 +327,47 @@ mod tests {
         assert_eq!((lossy.keyframes, lossy.keyframe_requests), (1, 0), "{lossy:?}");
         assert!(lossy.shown_ratio > clean.shown_ratio - 0.03, "{lossy:?} vs {clean:?}");
         assert!(lossy.psnr > clean.psnr - 0.5, "{lossy:?} vs {clean:?}");
+    }
+
+    /// A video shared at 60 fps over a bad link, with today's rules and those of 0.4.
+    fn bad_link(link: &str) -> (Report, Report) {
+        let base = SimConfig::capped(SceneKind::Video, W, H, 60);
+        let run = |spec: &str| run_software(&variant(base.clone(), spec), spec);
+        (run(link), run(&format!("v04+{link}")))
+    }
+
+    #[test]
+    fn a_distant_viewer_is_not_held_up_by_the_stream_limit() {
+        // At 300 ms over 20 frames are on their way at any time. With 16 streams the rest
+        // waited at the sender until they were late.
+        let (now, before) = bad_link("rtt300");
+        assert_eq!((now.keyframes, now.link_drops), (1, 0), "{now:?}");
+        assert!(now.shown_ratio > 0.85, "{now:?}");
+        assert!(before.shown_ratio < 0.75 && before.link_drops > 50, "{before:?}");
+    }
+
+    #[test]
+    fn a_lossy_distant_viewer_keeps_watching() {
+        // Frames that had lost a packet were reset before the resent one could arrive, and
+        // the viewer asked for a keyframe before it could either: a cycle of keyframes.
+        for (link, shown) in [("rtt300+loss30", 0.75), ("rtt300+loss100", 0.65), ("rtt300+loss50+burst3", 0.7)] {
+            let (now, before) = bad_link(link);
+            assert!(now.keyframe_requests <= 1 && now.keyframes <= 2, "{now:?}");
+            assert!(now.shown_ratio > shown, "{now:?}");
+            assert!(before.keyframe_requests >= 5 && before.shown_ratio < 0.5, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn relay_stalls_reset_nothing() {
+        // Nothing arrives for a while, then everything: no frame was late for the link.
+        for link in ["rtt200+stall250", "rtt200+stall600"] {
+            let (now, before) = bad_link(link);
+            assert_eq!((now.link_drops, now.keyframe_requests), (0, 0), "{now:?}");
+            assert!(now.shown_ratio > 0.85, "{now:?}");
+            assert!(before.link_drops > 50, "{before:?}");
+            assert!(now.kbps > before.kbps, "{now:?} vs {before:?}");
+        }
     }
 
     #[test]
