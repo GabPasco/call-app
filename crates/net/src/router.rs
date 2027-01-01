@@ -23,8 +23,8 @@ use crate::{CONTROL_PREAMBLE, Call, MAX_PENDING_HANDSHAKES, Node, PREAMBLE_TIMEO
 /// Finished connections of one kind waiting for the app to take them; more are closed.
 const QUEUE_CAP: usize = 32;
 /// Connections of one kind in their handshake ([`MAX_PENDING_HANDSHAKES`]) or waiting for
-/// that; more are refused. If all of them stall, the last in line starts after about
-/// [`crate::DIAL_TIMEOUT`], when its dialer has given up.
+/// that; more are refused. If all of them stall, the last in line starts after about a
+/// minute, when its dialer has given up ([`crate::DIAL_TIMEOUT`]).
 const MAX_INCOMING: usize = 4 * MAX_PENDING_HANDSHAKES;
 
 pub(crate) struct Router {
