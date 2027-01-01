@@ -11,6 +11,7 @@ use eframe::egui::{
 
 use super::media::{self, CellAction};
 use super::text;
+use crate::attach::split_extension;
 use crate::chat::{AttachmentView, FileState};
 use crate::ui::kit::{self, Palette};
 use crate::ui::widgets::{self, Icon};
@@ -28,7 +29,7 @@ pub fn name_line(p: &egui::Painter, name: &str, size: f32, color: Color32, width
     if whole.size().x <= width {
         return whole;
     }
-    let (stem, ext) = text::split_extension(name);
+    let (stem, ext) = split_extension(name);
     let count = stem.chars().count();
     // With `chars` of the stem left, some of them from its end: versions and dates are there.
     let cut = |chars: usize| {

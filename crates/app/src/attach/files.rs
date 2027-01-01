@@ -7,8 +7,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result, anyhow};
 use call_proto::chat::AttachmentKind;
 
-/// Longest name kept, in bytes. File systems allow 255; paths have to fit too.
+/// Longest name kept, in UTF-16 units as Windows counts them: paths have to fit too.
 const MAX_NAME_LEN: usize = 120;
+/// The same in bytes, which is what other systems (255) and the protocol count.
+const MAX_NAME_BYTES: usize = 250;
 
 /// A file name that is safe to create on any OS (no paths, reserved names, controls), and
 /// that hides nothing: no invisible characters, and no gap that pushes its end out of view.
@@ -23,36 +25,38 @@ pub fn safe_file_name(name: &str) -> String {
             c => clean.push(c),
         }
     }
-    // Windows ignores dots and spaces at the end; a leading dot hides files elsewhere.
-    let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let (stem, ext) = match clean.rsplit_once('.') {
-        // Anything long isn't an extension.
-        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 10 => (stem, Some(ext)),
-        _ => (clean, None),
-    };
-    let room = MAX_NAME_LEN - ext.map_or(0, |e| e.len() + 1);
-    let mut kept = &stem[..floor_char_boundary(stem, room)];
-    if ext.is_none()
-        && kept.len() < stem.len()
-        && let Some((before, end)) = kept.rsplit_once('.')
-        && end.len() <= 10
-    {
-        // What the cut made look like an extension isn't one: ".exercise" isn't ".exe".
-        kept = before;
-    }
-    let stem = kept.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-    if stem.is_empty() {
-        return match ext {
-            Some(ext) => format!("file.{ext}"),
-            None => "file".into(),
-        };
+    // Windows ignores dots and spaces at the end. One dot at the start is part of names
+    // such as ".gitignore".
+    let blank = |c: char| c == '.' || c.is_whitespace();
+    let dot = if clean.trim_start().starts_with('.') { "." } else { "" };
+    let clean = clean.trim_matches(blank);
+    if clean.is_empty() {
+        return "file".into();
     }
     // "CON.png" is the console, whatever follows the first dot.
-    let device = stem.split('.').next().unwrap_or_default().trim_end();
-    let stem = if is_reserved(device) { format!("_{stem}") } else { stem.to_string() };
-    match ext {
-        Some(ext) => format!("{stem}.{ext}"),
-        None => stem,
+    let device = clean.split('.').next().unwrap_or_default().trim_end();
+    let mark = if dot.is_empty() && is_reserved(device) { "_" } else { "" };
+    let clean = format!("{dot}{mark}{clean}");
+
+    let (stem, ext) = split_extension(&clean);
+    let mut kept = &stem[..fitting(stem, MAX_NAME_LEN - ext.encode_utf16().count(), MAX_NAME_BYTES - ext.len())];
+    if ext.is_empty() && kept.len() < stem.len() {
+        // What the cut made look like an extension isn't one: ".exercise" isn't ".exe".
+        kept = split_extension(kept).0;
+    }
+    format!("{}{ext}", kept.trim_end_matches(blank))
+}
+
+/// `name` and its extension with the dot, which is empty if it has none: in "Dr. Who",
+/// ".gitignore" and "Report v1.2 final draft" the dot is part of the name.
+pub fn split_extension(name: &str) -> (&str, &str) {
+    /// Longer than any that Windows knows what to do with.
+    const LONGEST: usize = 24;
+    match name.rfind('.') {
+        Some(i) if i > 0 && (2..=LONGEST).contains(&(name.len() - i)) && !name[i..].contains(char::is_whitespace) => {
+            name.split_at(i)
+        }
+        _ => (name, ""),
     }
 }
 
@@ -78,8 +82,15 @@ fn is_reserved(stem: &str) -> bool {
     })
 }
 
-fn floor_char_boundary(s: &str, at: usize) -> usize {
-    (0..=at.min(s.len())).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
+/// How many bytes of `s` fit in both limits, in whole characters.
+fn fitting(s: &str, utf16: usize, bytes: usize) -> usize {
+    let mut units = 0;
+    s.char_indices()
+        .find(|&(i, c)| {
+            units += c.len_utf16();
+            units > utf16 || i + c.len_utf8() > bytes
+        })
+        .map_or(s.len(), |(i, _)| i)
 }
 
 /// `name` if it ends in one of `extensions`, else with the first one added.

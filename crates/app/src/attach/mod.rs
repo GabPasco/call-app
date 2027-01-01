@@ -23,7 +23,7 @@ use call_proto::chat::{Attachment, AttachmentKind, BlobHash, MAX_ATTACHMENT_BYTE
 use call_video::clip;
 use sha2::{Digest, Sha256};
 
-pub use files::{copy_out, paste_files, safe_file_name};
+pub use files::{copy_out, paste_files, safe_file_name, split_extension};
 pub use player::ClipPlayer;
 pub use store::{ImageSource, ImageState, ImageStore};
 
@@ -170,7 +170,7 @@ pub fn pick_files() -> Result<Vec<PathBuf>> {
 fn outside_name(src: &Path, name: &str, kind: AttachmentKind) -> Result<(String, Vec<String>)> {
     let name = safe_file_name(name);
     if kind == AttachmentKind::File {
-        let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_string());
+        let ext = split_extension(&name).1.strip_prefix('.').map(str::to_string);
         return Ok((name, ext.into_iter().collect()));
     }
     let content = Content::of_file(src)?;

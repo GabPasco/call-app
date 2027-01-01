@@ -241,7 +241,8 @@ fn shots() {
         rig.click(egui::pos2(150.0, 440.0), egui::PointerButton::Secondary, normal);
         shoot(&mut rig, normal, "files-menu");
         rig.click(egui::pos2(440.0, 560.0), egui::PointerButton::Primary, normal);
-        let paths = ["a/Packing list and shared costs, final version.xlsx", "b/sunrise.jpg", "c/Makefile", "d/boat.mp4", "e/setup.exe"];
+        let long = format!("a/Packing list and shared costs {}final version.xlsx", "for the trip ".repeat(12));
+        let paths = [long.as_str(), "b/sunrise.jpg", "c/.gitignore", "d/boat.mp4", "e/setup.exe"];
         let mut draft = super::composer::Draft { files: paths.map(PathBuf::from).to_vec(), ..Default::default() };
         draft.reply_to = Some(demo::with_files().messages[0].id);
         for (name, more) in [("files-chips", 0), ("files-chips-full", 5)] {

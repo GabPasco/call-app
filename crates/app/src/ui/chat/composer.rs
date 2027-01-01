@@ -44,7 +44,9 @@ impl Draft {
 
     /// Attach what can be attached; what to tell the user about the rest.
     pub fn add_files(&mut self, paths: Vec<PathBuf>) -> Option<String> {
-        let mut refused = Vec::new();
+        /// How many files over the limit are still looked at, for problems to tell.
+        const LOOK_AT: usize = 100;
+        let (mut refused, mut left_out) = (Vec::new(), 0);
         for path in paths {
             // One look at each file's entry. What only reading it can tell comes out when
             // the message is sent.
@@ -53,20 +55,29 @@ impl Draft {
             } else if self.files.len() < MAX_ATTACHMENTS {
                 self.files.push(path);
             } else {
-                return Some(format!("A message can have up to {MAX_ATTACHMENTS} files. Send the rest in another one."));
+                left_out += 1;
+                if left_out == LOOK_AT {
+                    break;
+                }
             }
         }
-        match refused.as_slice() {
+        let refused = match refused.as_slice() {
             [] => None,
             [one] => Some(format!("Couldn't attach {one}.")),
             [first, ..] => Some(format!("Couldn't attach {} files. {first}.", refused.len())),
+        };
+        let limit = (left_out > 0)
+            .then(|| format!("A message can have up to {MAX_ATTACHMENTS} files. Send the rest in another one."));
+        match (refused, limit) {
+            (Some(refused), Some(limit)) => Some(format!("{refused} {limit}")),
+            (refused, limit) => refused.or(limit),
         }
     }
 }
 
-/// A file's name on one line.
+/// A file's name as it will be sent.
 fn file_name(path: &Path) -> String {
-    text::one_liner(&path.file_name().unwrap_or_default().to_string_lossy())
+    attach::safe_file_name(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
 fn has_extension(path: &Path, list: &[&str]) -> bool {
@@ -512,10 +523,31 @@ mod tests {
         let problem = d.add_files(vec![big, empty, good.clone()]).unwrap();
         assert!(problem.starts_with("Couldn't attach 2 files. film.iso: it's too large (201 MB)"), "{problem}");
         assert_eq!(d.files[4..], [good]);
-        std::fs::remove_dir_all(dir).unwrap();
-        let many: Vec<_> = (0..MAX_ATTACHMENTS).map(|i| PathBuf::from(format!("{i}.png"))).collect();
-        assert!(d.add_files(many).unwrap().contains("up to"));
+        let mut many: Vec<_> = (0..MAX_ATTACHMENTS).map(|i| PathBuf::from(format!("{i}.png"))).collect();
+        let limit = "A message can have up to 10 files. Send the rest in another one.";
+        assert_eq!(d.add_files(many.clone()).unwrap(), limit);
         assert_eq!(d.files.len(), MAX_ATTACHMENTS);
+        // Too many, and one that can't go wherever it is among them.
+        for at in [0, many.len()] {
+            many.insert(at, dir.join("Trip"));
+            d.files.clear();
+            many.push("one more.png".into());
+            let problem = d.add_files(many.clone()).unwrap();
+            assert!(problem.starts_with("Couldn't attach Trip: it's a folder.") && problem.ends_with(limit), "{problem}");
+            many.retain(|p| !p.ends_with("Trip"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_called_what_it_will_be_sent_as() {
+        // Longer than a line of a preview, still fine for Windows.
+        let long = format!("x/{}.exe", "a".repeat(200));
+        let name = file_name(Path::new(&long));
+        assert!(name.len() > 100 && name.ends_with("aaa.exe"), "{name}");
+        assert_eq!(name, attach::safe_file_name(&long));
+        assert_eq!(file_name(Path::new("x/photo.jpg   \u{202E}.exe")), "photo.jpg.exe");
+        assert_eq!(file_name(Path::new("x/.gitignore")), ".gitignore");
     }
 
     #[test]

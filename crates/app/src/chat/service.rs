@@ -2877,7 +2877,7 @@ fn reply_ref(id: MessageId, author: &str, text: &str, file: Option<&Attachment>)
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    crate::attach::safe_file_name(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// Describe a file and copy it to `tmp`. Blocking.

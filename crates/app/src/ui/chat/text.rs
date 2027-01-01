@@ -206,19 +206,6 @@ pub fn kind_word(kind: AttachmentKind) -> &'static str {
     }
 }
 
-/// `name` and its extension with the dot, which is empty if there is none worth keeping in
-/// sight.
-pub fn split_extension(name: &str) -> (&str, &str) {
-    /// Longer than any that Windows knows what to do with.
-    const LONGEST: usize = 24;
-    match name.rfind('.') {
-        Some(i) if (2..=LONGEST).contains(&(name.len() - i)) && !name[i..].contains(char::is_whitespace) => {
-            name.split_at(i)
-        }
-        _ => (name, ""),
-    }
-}
-
 /// "Photo", "3 videos", "4 files", or the name of a single file: what a message without
 /// text says.
 pub fn attachments_label(attachments: &[AttachmentView]) -> String {
@@ -365,10 +352,6 @@ mod tests {
         assert_eq!(attachments_label(std::slice::from_ref(&file)), "my notes.pdf");
         assert_eq!(attachments_label(&[file.clone(), file.clone()]), "2 files");
         assert_eq!(attachments_label(&[photo, file]), "2 files");
-        assert_eq!(split_extension("a.b.pdf"), ("a.b", ".pdf"));
-        for none in ["", "Makefile", "ends.", "Dr. Who", "a.jpg...........................x y"] {
-            assert_eq!(split_extension(none), (none, ""));
-        }
     }
 
     #[test]

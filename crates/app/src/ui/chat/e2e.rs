@@ -418,7 +418,7 @@ pub fn story(w: &mut World, files: &Files, look: &mut dyn FnMut(&mut Person, &st
     let sent = [
         ("Cabin booking.pdf", [b"%PDF-1.7\n".as_slice(), &bytes(300_000, 3)].concat()),
         ("lake again.png", std::fs::read(&paths[0]).unwrap()),
-        ("Makefile", bytes(5_000, 5)),
+        (".gitignore", bytes(5_000, 5)),
         ("broken.mp4", b"\0\0\0\x18ftypisom nothing to see".to_vec()),
     ];
     let paths = sent.each_ref().map(|(name, _)| w.files.join(name));
@@ -444,7 +444,7 @@ pub fn story(w: &mut World, files: &Files, look: &mut dyn FnMut(&mut Person, &st
         assert!(std::fs::read(copy).unwrap() == *bytes, "{name} changed on the way");
     }
     let ana = &mut w.people[ANA];
-    for label in ["Save Cabin booking.pdf, 293 KB", "Save Makefile, 5 KB", "Save broken.mp4, 1 KB"] {
+    for label in ["Save Cabin booking.pdf, 293 KB", "Save .gitignore, 5 KB", "Save broken.mp4, 1 KB"] {
         ana.find(label);
     }
     look(ana, "files");

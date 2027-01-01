@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use call_proto::chat::MAX_FILE_NAME_LEN;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, RgbaImage};
 
 use super::*;
@@ -229,7 +230,11 @@ fn file_names_are_made_safe() {
         ("a<b>c:d\"e|f?g*h.png", "a_b_c_d_e_f_g_h.png"),
         ("line\nbreak\0.png", "linebreak.png"),
         ("trailing. . .", "trailing"),
-        (".hidden.png", "hidden.png"),
+        (".hidden.png", ".hidden.png"),
+        (".gitignore", ".gitignore"),
+        (".env", ".env"),
+        (" . ..env", ".env"),
+        (".con", ".con"),
         ("CON", "_CON"),
         ("con.png", "_con.png"),
         ("aux.tar.gz", "_aux.tar.gz"),
@@ -239,9 +244,12 @@ fn file_names_are_made_safe() {
         // Shown as "harmlessexe.png" by anything that honors the direction mark.
         ("harmless\u{202E}gnp.exe", "harmlessgnp.exe"),
         ("", "file"),
+        (".", "file"),
         ("..", "file"),
+        ("...", "file"),
+        (" . . ", "file"),
         ("/", "file"),
-        ("   .png", "png"),
+        ("   .png", ".png"),
         // Nothing pushes the end out of sight, nor hides in between.
         ("photo.jpg                    .exe", "photo.jpg.exe"),
         ("photo.jpg \u{2003}\u{a0}\u{3000}  x.exe", "photo.jpg x.exe"),
@@ -257,19 +265,43 @@ fn file_names_are_made_safe() {
     for (name, want) in [
         (x(119) + "." + &x(50), x(119)),
         (x(118) + " ." + &x(50), x(118)),
-        (x(116) + ".exercise-book", x(116)),
+        (x(116) + ".exercise-book", x(106) + ".exercise-book"),
+        (x(116) + ".exercise-book for the summer", x(116)),
         (x(115) + "...." + &x(50) + ".png", x(115) + ".png"),
         (x(300) + ".jpeg", x(115) + ".jpeg"),
+        (".".to_string() + &x(300), ".".to_string() + &x(119)),
+        ("con.".to_string() + &x(300) + ".txt", "_con.".to_string() + &x(111) + ".txt"),
+        // Any alphabet gets as many letters, as far as 255 bytes go.
+        ("ж".repeat(300) + ".docx", "ж".repeat(115) + ".docx"),
+        ("語".repeat(300) + ".docx", "語".repeat(81) + ".docx"),
     ] {
         assert_eq!(safe_file_name(&name), want, "{name:?}");
         assert_eq!(safe_file_name(&want), want, "already safe");
     }
     for long in ["é".repeat(300) + ".jpeg", "x".repeat(300), format!("a.{}", "b".repeat(300))] {
         let safe = safe_file_name(&long);
-        assert!((1..=121).contains(&safe.len()), "{} bytes", safe.len());
+        assert!((1..=MAX_FILE_NAME_LEN).contains(&safe.len()), "{} bytes", safe.len());
+        assert!(safe.encode_utf16().count() <= 120, "{safe}");
         assert_eq!(safe.ends_with(".jpeg"), long.ends_with(".jpeg"));
         assert_eq!(safe_file_name(&safe), safe, "already safe");
     }
+}
+
+#[test]
+fn an_extension_is_short_and_has_no_spaces() {
+    assert_eq!(split_extension("a.b.pdf"), ("a.b", ".pdf"));
+    assert_eq!(split_extension(".hidden.png"), (".hidden", ".png"));
+    for none in ["", "Makefile", "ends.", "Dr. Who", ".gitignore", "a.jpg...........................x y"] {
+        assert_eq!(split_extension(none), (none, ""));
+    }
+    // What the save dialog adds to a name typed without one.
+    let d = Dir::new("extension");
+    let stored = d.file("0a1b.bin", b"text");
+    let of = |name| outside_name(&stored, name, AttachmentKind::File).unwrap();
+    for name in ["Report v1.2 final draft with figures", "Dr. Who", ".gitignore", "Makefile"] {
+        assert_eq!(of(name), (name.to_string(), vec![]));
+    }
+    assert_eq!(of("backup.tar.gz"), ("backup.tar.gz".into(), vec!["gz".into()]));
 }
 
 #[test]

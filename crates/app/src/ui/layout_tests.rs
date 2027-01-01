@@ -2,6 +2,7 @@
 //! sizes people use, and checks that nothing runs off the sides.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Pos2, Rect, Shape, Vec2, vec2};
@@ -31,6 +32,25 @@ pub(super) struct Rig {
     /// Files let go over the window, for the next pass.
     pub dropped: Vec<egui::DroppedFileHandle>,
     _rt: Option<tokio::runtime::Runtime>,
+    _dir: Option<OwnDir>,
+}
+
+/// Where one rig's settings are saved. Shared with the tests running next to it, saving
+/// fails now and then, and the app says so on screen.
+struct OwnDir(std::path::PathBuf);
+
+impl OwnDir {
+    fn new() -> Self {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("call-app-layout-{}-{n}", std::process::id())))
+    }
+}
+
+impl Drop for OwnDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// What one settled pass painted.
@@ -91,7 +111,8 @@ pub(super) fn collect_texts(shape: &Shape, clip: Rect, out: &mut Vec<(String, Re
 impl Rig {
     pub fn new(info: CallInfo) -> Self {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let dir = std::env::temp_dir().join("call-app-layout-tests");
+        let own = OwnDir::new();
+        let dir = own.0.clone();
         let config = Config {
             display_name: "Probe".into(),
             // No tray icon, no animations: every pass is the settled look.
@@ -113,6 +134,7 @@ impl Rig {
         }
         let mut rig = Self::with(shared, rt.handle());
         rig._rt = Some(rt);
+        rig._dir = Some(own);
         rig
     }
 
@@ -123,7 +145,7 @@ impl Rig {
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let updater = Updater::new(rt, shared.clone());
         let app = App::new(ControllerHandle::detached(shared), updater, &ctx, "call-app".into(), None);
-        Self { ctx, app, time: 0.0, focused: true, dropped: Vec::new(), _rt: None }
+        Self { ctx, app, time: 0.0, focused: true, dropped: Vec::new(), _rt: None, _dir: None }
     }
 
     /// One frame of the whole app, as eframe runs it, in a focused window.
@@ -953,7 +975,7 @@ fn files_in_a_chat_show_what_they_are_at_every_size() {
             shown("holiday-photo", ".exe");
             shown("Insurance", ".pdf");
             // Ten files waiting to be sent, and the box and its buttons still in place.
-            let names = (0..10).map(|n| format!("x/Report {n} with a name of some length, final.pdf").into());
+            let names = (0..10).map(|n| format!("x/Report {n} with a name{}.pdf", " of some length".repeat(14)).into());
             rig.app.attach_for_test(conv.id.clone(), names.collect());
             let small = vec2(size.x, kit::WINDOW_MIN.y);
             let (texts, _) = rig.run(small, vec![]);
