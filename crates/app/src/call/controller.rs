@@ -412,7 +412,8 @@ fn build_roster_msg(
     }
 }
 
-fn random_room_id() -> RoomId {
+/// A fresh random id (rooms, chat groups and messages).
+pub(crate) fn random_id() -> [u8; 16] {
     let mut id = [0u8; 16];
     if rustls::crypto::ring::default_provider()
         .secure_random
@@ -850,11 +851,13 @@ impl Controller {
                 }
             }
         }));
+        self.shared.chat.set_node(Some(node.clone()));
         self.node = Some(node);
     }
 
     async fn shutdown(&mut self) {
         self.shared.silence_sounds();
+        self.shared.chat.set_node(None);
         match std::mem::replace(&mut self.session, Session::None) {
             Session::Room(room) => {
                 self.left_room = Some(room.room_id);
@@ -1196,7 +1199,7 @@ impl Controller {
         else {
             return;
         };
-        let room_id = room_id.unwrap_or_else(random_room_id);
+        let room_id = room_id.unwrap_or_else(random_id);
         self.send(&call, self.make_hello(Some(room_id), false, Vec::new()));
         self.enter_room(room_id, Role::Callee, key, call, peer, ticket);
     }
@@ -2298,7 +2301,7 @@ impl Controller {
                 }
                 let id = call.remote_id();
                 let name = self.peer_name(&id, &display_name);
-                let room_id = room_id.unwrap_or_else(random_room_id);
+                let room_id = room_id.unwrap_or_else(random_id);
                 let allow_local = self.allow_local_tickets();
                 let best_ticket = clean_ticket_for(&id, ticket, allow_local)
                     .or_else(|| clean_ticket_for(&id, Some(target), allow_local));

@@ -8,6 +8,7 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 
+use crate::DecodedFrame;
 use crate::geometry::{Rect, letterbox_rect};
 
 /// Scales arbitrary-size BGRA frames into a fixed `width × height` BGRA frame.
@@ -85,6 +86,85 @@ impl Scaler {
     }
 }
 
+/// Scale an NV12 picture to even `width × height`, ignoring its aspect ratio.
+pub(crate) fn scale_nv12(f: &DecodedFrame, width: u32, height: u32) -> Result<DecodedFrame> {
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    let mut resizer = Resizer::new();
+    let mut plane = |src: &[u8], sw: u32, sh: u32, w: u32, h: u32, ty: PixelType| -> Result<Vec<u8>> {
+        let mut out = vec![0; w as usize * h as usize * ty.size()];
+        let src = ImageRef::new(sw, sh, src, ty).context("source plane")?;
+        let mut dst = Image::from_slice_u8(w, h, &mut out, ty).context("dest plane")?;
+        resizer.resize(&src, &mut dst, &opts).map_err(|e| anyhow!("resize: {e}"))?;
+        Ok(out)
+    };
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    Ok(DecodedFrame {
+        width,
+        height,
+        y: plane(&f.y, f.width, f.height, width, height, PixelType::U8)?,
+        uv: plane(&f.uv, f.chroma_width(), f.chroma_height(), cw, ch, PixelType::U8x2)?,
+    })
+}
+
+/// How a video file's YCbCr maps to RGB: the weights of red and blue in luma, and
+/// whether values use the whole 0–255 range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct YuvColor {
+    pub kr: f32,
+    pub kb: f32,
+    pub full_range: bool,
+}
+
+impl YuvColor {
+    /// What [`DecodedFrame`] holds.
+    pub(crate) const BT601: Self = Self { kr: 0.299, kb: 0.114, full_range: false };
+    pub(crate) const BT709: Self = Self { kr: 0.2126, kb: 0.0722, full_range: false };
+    pub(crate) const BT2020: Self = Self { kr: 0.2627, kb: 0.0593, full_range: false };
+}
+
+/// Convert a picture in `from` colors to limited-range BT.601, in place.
+pub(crate) fn recolor(f: &mut DecodedFrame, from: YuvColor) {
+    if from == YuvColor::BT601 {
+        return;
+    }
+    // Gray stays gray, so chroma only adds to luma and mixes with itself. Derived from
+    // R = Y + 2(1-kr)Cr, B = Y + 2(1-kb)Cb, Y = kr R + (1-kr-kb) G + kb B on both sides.
+    let (kr, kb, kg) = (from.kr, from.kb, 1.0 - from.kr - from.kb);
+    let to = YuvColor::BT601;
+    let to_kg = 1.0 - to.kr - to.kb;
+    let (r_cr, b_cb) = (2.0 * (1.0 - kr), 2.0 * (1.0 - kb));
+    let (g_cr, g_cb) = (-kr * r_cr / kg, -kb * b_cb / kg);
+    let y_cb = to_kg * g_cb + to.kb * b_cb;
+    let y_cr = to.kr * r_cr + to_kg * g_cr;
+    let (cb_cb, cb_cr) = ((b_cb - y_cb) / (2.0 * (1.0 - to.kb)), -y_cr / (2.0 * (1.0 - to.kb)));
+    let (cr_cb, cr_cr) = (-y_cb / (2.0 * (1.0 - to.kr)), (r_cr - y_cr) / (2.0 * (1.0 - to.kr)));
+    // Fixed point, with the change of range folded in.
+    const SHIFT: i32 = 14;
+    let (ys, cs, y0) = if from.full_range { (219.0 / 255.0, 224.0 / 255.0, 0) } else { (1.0, 1.0, 16) };
+    let fix = |v: f32| (v * (1 << SHIFT) as f32).round() as i32;
+    // Chroma spans 224 steps where luma spans 219 (both 255 in full range).
+    let (y_y, y_cb, y_cr) = (fix(ys), fix(y_cb * 219.0 / 224.0 * cs), fix(y_cr * 219.0 / 224.0 * cs));
+    let (cb_cb, cb_cr, cr_cb, cr_cr) = (fix(cb_cb * cs), fix(cb_cr * cs), fix(cr_cb * cs), fix(cr_cr * cs));
+    let half = 1 << (SHIFT - 1);
+
+    let (w, cw) = (f.width as usize, f.chroma_width() as usize);
+    // What chroma adds to the luma of each pixel in a row.
+    let mut add = vec![0i32; cw * 2];
+    for (uv, rows) in f.uv.chunks_exact_mut(cw * 2).zip(f.y.chunks_mut(w * 2)) {
+        for (c, add) in uv.as_chunks_mut::<2>().0.iter_mut().zip(add.as_chunks_mut::<2>().0) {
+            let (cb, cr) = (i32::from(c[0]) - 128, i32::from(c[1]) - 128);
+            *add = [y_cb * cb + y_cr * cr; 2];
+            c[0] = (((cb_cb * cb + cb_cr * cr + half) >> SHIFT) + 128).clamp(0, 255) as u8;
+            c[1] = (((cr_cb * cb + cr_cr * cr + half) >> SHIFT) + 128).clamp(0, 255) as u8;
+        }
+        for row in rows.chunks_mut(w) {
+            for (y, add) in row.iter_mut().zip(&add) {
+                *y = ((((i32::from(*y) - y0) * y_y + add + half) >> SHIFT) + 16).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
 /// BGRA (`width * height * 4`, even dimensions) → I420.
 pub(crate) fn bgra_to_i420(bgra: &[u8], width: u32, height: u32, yuv: &mut YUVBuffer) {
     yuv.read_bgra8(BgraSliceU8::new(bgra, (width as usize, height as usize)));
@@ -135,6 +215,40 @@ mod tests {
         let f = crate::DecodedFrame { width: 1, height: 1, y: vec![81], uv: vec![90, 240] };
         let p = f.to_rgba();
         assert!(p[0] > 250 && p[1] < 5 && p[2] < 5, "{p:?}");
+    }
+
+    #[test]
+    fn recolor_keeps_the_rgb_of_every_source() {
+        for (kr, kb) in [(0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593)] {
+            for full_range in [false, true] {
+                let from = YuvColor { kr, kb, full_range };
+                for rgb in [[200, 30, 30], [30, 180, 30], [40, 40, 200], [235, 235, 235], [0, 0, 0], [90, 120, 60]] {
+                    let [r, g, b] = rgb.map(|v: u8| f32::from(v));
+                    let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                    let (cb, cr) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
+                    let (ys, cs, y0) = if full_range { (1.0, 1.0, 0.0) } else { (219.0 / 255.0, 224.0 / 255.0, 16.0) };
+                    // An odd size, so the last column and row have chroma of their own.
+                    let mut f = DecodedFrame {
+                        width: 3,
+                        height: 3,
+                        y: vec![(y * ys + y0).round() as u8; 9],
+                        uv: [(cb * cs + 128.0).round() as u8, (cr * cs + 128.0).round() as u8].repeat(4),
+                    };
+                    recolor(&mut f, from);
+                    for p in f.to_rgba().as_chunks::<4>().0 {
+                        let off = p.iter().zip(rgb).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                        assert!(off <= 4, "{p:?} instead of {rgb:?} from {from:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_scales_both_planes() {
+        let f = DecodedFrame { width: 5, height: 3, y: vec![70; 15], uv: [90, 200].repeat(6) };
+        let s = scale_nv12(&f, 4, 2).unwrap();
+        assert_eq!((s.width, s.height, s.y, s.uv), (4, 2, vec![70; 8], [90, 200].repeat(2)));
     }
 
     fn solid(w: u32, h: u32, bgra: [u8; 4]) -> Vec<u8> {

@@ -12,8 +12,13 @@
 //! Wire details beyond `call-proto`: the dialer opens the control stream and
 //! immediately writes the 4-byte [`CONTROL_PREAMBLE`] so the acceptor's `accept_bi`
 //! returns; after that both directions carry length-prefixed [`Control`] messages.
+//!
+//! Chat ([`chat`]) uses the same endpoint under its own ALPN, on connections of its own.
 
+pub mod chat;
+mod limiter;
 mod rate_cap;
+mod router;
 mod tasks;
 
 use std::collections::BTreeSet;
@@ -31,7 +36,6 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAdd
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use tasks::WriterCmd;
@@ -43,7 +47,7 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an accepted connection may take to open the control stream and send the preamble.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Incoming connections that may be in their handshake at once; more wait their turn.
-const MAX_PENDING_HANDSHAKES: usize = 32;
+pub(crate) const MAX_PENDING_HANDSHAKES: usize = 32;
 /// Upper bound for [`Node::ticket`] waiting on address discovery.
 pub const TICKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard ceiling on what one call sends, in kbps of QUIC packets (voice, shared audio,
@@ -176,17 +180,21 @@ pub struct Node {
     endpoint: Endpoint,
     /// Whether relays are configured (so `ticket` should wait to be online).
     relays: bool,
-    /// Incoming connections still in their handshake. They run side by side, so a peer
-    /// that stalls can't hold up the others joining a group call at the same moment.
-    handshakes: Arc<tokio::sync::Mutex<JoinSet<Result<Call>>>>,
+    /// Handshakes of incoming connections, and the finished ones waiting to be taken.
+    router: Arc<router::Router>,
+    /// Limits shared by the attachments of all chat links.
+    chat_transfers: Arc<chat::Transfers>,
+    /// QUIC settings for chat connections, incoming and outgoing.
+    chat_transport: iroh::endpoint::QuicTransportConfig,
 }
 
 impl Node {
-    /// Bind an iroh endpoint with our ALPN ([`call_proto::ALPN`]), using the public
-    /// n0 relays. `secret_key` is the saved 32-byte identity; `None` generates a new one.
+    /// Bind an iroh endpoint with our ALPNs ([`call_proto::ALPN`] for calls and
+    /// [`call_proto::chat::CHAT_ALPN`] for chat), using the public n0 relays.
+    /// `secret_key` is the saved 32-byte identity; `None` generates a new one.
     pub async fn bind(secret_key: Option<[u8; 32]>) -> Result<Node> {
         let endpoint = Endpoint::builder(presets::N0)
-            .alpns(vec![call_proto::ALPN.to_vec()])
+            .alpns(alpns())
             .secret_key(make_key(secret_key))
             .transport_config(call_transport_config())
             .bind()
@@ -215,7 +223,7 @@ impl Node {
             builder = builder.transport_config(transport);
         }
         let endpoint = builder
-            .alpns(vec![call_proto::ALPN.to_vec()])
+            .alpns(alpns())
             .secret_key(make_key(secret_key))
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
@@ -224,13 +232,18 @@ impl Node {
             .await
             .context("binding local iroh endpoint")?;
         debug!(id = %endpoint.id(), "local node bound");
-        Ok(Node::from_endpoint(endpoint, false))
+        Ok(Node::new(endpoint, false, chat::transport_config(None)))
     }
 
     /// Wrap an endpoint configured elsewhere (advanced use and tests). It must accept
     /// [`call_proto::ALPN`]. `has_relays` makes [`Node::ticket`] wait for a relay connection.
+    /// Chat works whatever the endpoint's own ALPNs are.
     pub fn from_endpoint(endpoint: Endpoint, has_relays: bool) -> Node {
-        Node { endpoint, relays: has_relays, handshakes: Arc::default() }
+        Node::new(endpoint, has_relays, chat::transport_config(Some(MAX_SEND_KBPS)))
+    }
+
+    fn new(endpoint: Endpoint, relays: bool, chat_transport: iroh::endpoint::QuicTransportConfig) -> Node {
+        Node { endpoint, relays, router: Arc::default(), chat_transfers: Arc::default(), chat_transport }
     }
 
     /// The 32-byte secret key, so the app can save it and keep the same identity.
@@ -284,23 +297,7 @@ impl Node {
     /// Incoming connections that fail the handshake or don't send the control
     /// preamble within [`PREAMBLE_TIMEOUT`] are logged and skipped.
     pub async fn accept(&self) -> Result<Option<Call>> {
-        let mut handshakes = self.handshakes.lock().await;
-        loop {
-            tokio::select! {
-                Some(done) = handshakes.join_next() => match done {
-                    Ok(Ok(call)) => return Ok(Some(call)),
-                    Ok(Err(e)) => warn!("rejected incoming connection: {e:#}"),
-                    Err(e) => warn!("incoming handshake failed: {e}"),
-                },
-                incoming = self.endpoint.accept(), if handshakes.len() < MAX_PENDING_HANDSHAKES => {
-                    let Some(incoming) = incoming else {
-                        handshakes.abort_all();
-                        return Ok(None);
-                    };
-                    handshakes.spawn(accept_incoming(incoming));
-                }
-            }
-        }
+        Ok(self.router.next_call(self).await)
     }
 
     /// Dial a peer. `target` is a ticket from [`Node::ticket`] or a bare public id
@@ -330,10 +327,8 @@ impl Node {
 
     /// Close the endpoint gracefully.
     pub async fn shutdown(&self) {
+        // Ends the router too: the endpoint yields no more incoming connections.
         self.endpoint.close().await;
-        if let Ok(mut handshakes) = self.handshakes.try_lock() {
-            handshakes.abort_all();
-        }
     }
 
     /// The underlying iroh endpoint, for advanced use.
@@ -434,36 +429,9 @@ fn parse_target(target: &str) -> Result<EndpointAddr> {
     }
 }
 
-async fn accept_incoming(incoming: iroh::endpoint::Incoming) -> Result<Call> {
-    let connecting = incoming.accept().context("accepting connection")?;
-    let conn = tokio::time::timeout(PREAMBLE_TIMEOUT, connecting)
-        .await
-        .map_err(|_| anyhow!("handshake timed out"))?
-        .context("handshake failed")?;
-    let remote = conn.remote_id();
-    let fut = async {
-        let (send, mut recv) = conn.accept_bi().await.context("accepting control stream")?;
-        let mut preamble = [0u8; 4];
-        recv.read_exact(&mut preamble).await.context("reading control preamble")?;
-        if &preamble != CONTROL_PREAMBLE {
-            bail!("bad control preamble {preamble:?}");
-        }
-        anyhow::Ok((send, recv))
-    };
-    let res = match tokio::time::timeout(PREAMBLE_TIMEOUT, fut).await {
-        Ok(r) => r,
-        Err(_) => Err(anyhow!("peer did not open the control stream within {PREAMBLE_TIMEOUT:?}")),
-    };
-    match res {
-        Ok((send, recv)) => {
-            info!(remote = %remote.fmt_short(), "call connected (incoming)");
-            Ok(Call::start(conn, send, recv))
-        }
-        Err(e) => {
-            conn.close(iroh::endpoint::VarInt::from_u32(tasks::CLOSE_PROTOCOL_ERROR), b"protocol error");
-            Err(e)
-        }
-    }
+/// The ALPNs a node accepts.
+fn alpns() -> Vec<Vec<u8>> {
+    vec![call_proto::ALPN.to_vec(), call_proto::chat::CHAT_ALPN.to_vec()]
 }
 
 /// State shared between a call's handle and its background tasks.

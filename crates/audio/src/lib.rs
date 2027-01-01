@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 pub use call_proto::AudioPacket;
 
+pub mod clip;
 mod codec;
 mod convert;
 mod denoise;

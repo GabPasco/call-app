@@ -451,7 +451,10 @@ impl App {
         }
         let mut only = self.shared.config().only_contacts_can_call;
         if kit::switch(ui, pal, &mut only, "Only contacts can call me")
-            .on_hover_text("Calls from anyone else are declined automatically, even with your invite code.")
+            .on_hover_text(
+                "Calls from anyone else are declined automatically, even with your invite code. Their messages \
+                 aren't accepted either, except in groups you're in or in answer to you.",
+            )
             .changed()
         {
             self.shared.edit_config(|c| c.only_contacts_can_call = only);
@@ -582,7 +585,7 @@ impl App {
         if kit::switch(ui, pal, &mut cues, "Sound effects")
             .on_hover_text(
                 "Dialing, connected and ended, sharing started and stopped, mute and deafen, connection lost \
-                 and back. Played at the call volume, and skipped while you're deafened.",
+                 and back, new messages. Played at the call volume, and skipped while you're deafened.",
             )
             .changed()
         {
@@ -646,6 +649,7 @@ fn shortcuts_list(ui: &mut Ui, pal: &Palette) {
         (vec![shortcut_text(&ctx, &keys::HANG_UP)], "Leave the call"),
         (vec![shortcut_text(&ctx, &keys::STATS)], "Show connection details"),
         (vec![shortcut_text(&ctx, &keys::FULLSCREEN)], "Full screen while watching a share"),
+        (vec![shortcut_text(&ctx, &keys::CHATS)], "Open or close the chats"),
         (vec![shortcut_text(&ctx, &keys::SETTINGS)], "Open or close settings"),
         (vec!["Enter".into(), "Esc".into()], "Answer or decline an incoming call"),
         (vec!["Esc".into()], "Cancel a call you're making, close a sheet, leave full screen"),

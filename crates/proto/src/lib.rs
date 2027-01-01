@@ -12,6 +12,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+pub mod chat;
+
 /// ALPN identifying this protocol on the iroh endpoint.
 pub const ALPN: &[u8] = b"call-app/1";
 /// Bumped on any incompatible wire change. Sent in [`Control::Hello`].

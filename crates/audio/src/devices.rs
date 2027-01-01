@@ -196,6 +196,7 @@ macro_rules! dispatch_format {
         }
     };
 }
+pub(crate) use dispatch_format;
 
 /// Stream errors after which the stream is dead or bound to the wrong device and must be
 /// rebuilt (device unplugged, default device switched, audio service restarted).

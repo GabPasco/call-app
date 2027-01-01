@@ -1,5 +1,6 @@
-//! BGRA → NV12 with scaling and letterboxing on the GPU's video engine
-//! (D3D11 video processor), so the 3D/compute queues the game uses stay free.
+//! BGRA → NV12 with scaling and letterboxing, and scaling of decoded NV12/P010, on the
+//! GPU's video engine (D3D11 video processor), so the 3D/compute queues the game uses
+//! stay free.
 
 use anyhow::{Context as _, Result};
 use windows::Win32::Foundation::{RECT, TRUE};
@@ -14,8 +15,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_FORMAT_NV12,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -42,7 +43,8 @@ pub(crate) fn nv12_texture(dev: &Device, width: u32, height: u32) -> Result<ID3D
     tex.context("CreateTexture2D returned nothing")
 }
 
-/// Converts captured BGRA textures into one NV12 `output` texture of fixed size.
+/// Converts captured BGRA textures (or scales decoded ones) into one NV12 `output`
+/// texture of fixed size.
 pub(crate) struct Converter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
@@ -52,9 +54,14 @@ pub(crate) struct Converter {
     height: u32,
     output: ID3D11Texture2D,
     output_view: Option<ID3D11VideoProcessorOutputView>,
-    /// Input views of the capture pool's textures, keyed by texture pointer. The
-    /// views keep their textures alive, so a key can't be reused while cached.
-    input_views: Vec<(usize, ID3D11VideoProcessorInputView)>,
+    /// Color spaces of the input and the output.
+    colors: (DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_TYPE),
+    /// Input views of the capture (or decoder) pool's textures, keyed by texture pointer
+    /// and array slice. The views keep their textures alive, so a key can't be reused
+    /// while cached.
+    input_views: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
+    /// Most views kept; any beyond are stale.
+    max_views: usize,
 }
 
 // SAFETY: the video device/context are interfaces of a multithread-protected D3D11
@@ -63,7 +70,33 @@ pub(crate) struct Converter {
 unsafe impl Send for Converter {}
 
 impl Converter {
+    /// For captured BGRA. Full-range sRGB in, limited-range BT.601 out: what every decoder
+    /// path on the receiving side (and openh264's converter) assumes.
     pub(crate) fn new(dev: &Device, width: u32, height: u32) -> Result<Self> {
+        let colors = (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+        // The capture pool only has a couple of textures, large ones.
+        Self::with_colors(dev, width, height, colors, 8)
+    }
+
+    /// For decoded NV12 or P010, whose colors stay as they are: the same color space on
+    /// both sides keeps drivers from converting anything.
+    pub(crate) fn for_decoded(dev: &Device, width: u32, height: u32, full_range: bool) -> Result<Self> {
+        let space = if full_range {
+            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+        } else {
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+        };
+        // Decoders have a couple dozen slices, all of one texture.
+        Self::with_colors(dev, width, height, (space, space), 32)
+    }
+
+    fn with_colors(
+        dev: &Device,
+        width: u32,
+        height: u32,
+        colors: (DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_TYPE),
+        max_views: usize,
+    ) -> Result<Self> {
         Ok(Self {
             video_device: dev.device.cast().context("device has no video support")?,
             video_context: dev.context.cast().context("context has no video support")?,
@@ -72,7 +105,9 @@ impl Converter {
             height,
             output: nv12_texture(dev, width, height)?,
             output_view: None,
+            colors,
             input_views: Vec::new(),
+            max_views,
         })
     }
 
@@ -88,19 +123,34 @@ impl Converter {
         // SAFETY: plain out-parameter call.
         unsafe { input.GetDesc(&mut desc) };
         let (src_w, src_h) = (content_w.min(desc.Width).max(1), content_h.min(desc.Height).max(1));
-        if self.processor.as_ref().is_none_or(|p| (p.0, p.1) != (desc.Width, desc.Height)) {
-            self.rebuild(desc.Width, desc.Height)?;
-        }
-        let Some((_, _, enumerator, processor)) = self.processor.clone() else { unreachable!() };
-        let (enumerator, processor) = (&enumerator, &processor);
-        let input_view = self.input_view(input, enumerator)?;
-        let vc = &self.video_context;
-
         let r = letterbox_rect(src_w, src_h, self.width, self.height);
         // NV12 chroma is subsampled 2×2: keep the picture on even pixels.
         let (x, y) = (r.x & !1, r.y & !1);
         let dest = RECT { left: x as i32, top: y as i32, right: (x + r.w) as i32, bottom: (y + r.h) as i32 };
         let source = RECT { left: 0, top: 0, right: src_w as i32, bottom: src_h as i32 };
+        self.blit(input, 0, source, dest)
+    }
+
+    /// Scale the `visible` area (x, y, width, height) of a decoded picture to the whole
+    /// output. Only queues GPU work.
+    pub(crate) fn scale(&mut self, input: &ID3D11Texture2D, slice: u32, visible: (u32, u32, u32, u32)) -> Result<()> {
+        let (x, y, w, h) = visible;
+        let source = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
+        let dest = RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 };
+        self.blit(input, slice, source, dest)
+    }
+
+    fn blit(&mut self, input: &ID3D11Texture2D, slice: u32, source: RECT, dest: RECT) -> Result<()> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: plain out-parameter call.
+        unsafe { input.GetDesc(&mut desc) };
+        if self.processor.as_ref().is_none_or(|p| (p.0, p.1) != (desc.Width, desc.Height)) {
+            self.rebuild(desc.Width, desc.Height)?;
+        }
+        let Some((_, _, enumerator, processor)) = self.processor.clone() else { unreachable!() };
+        let (enumerator, processor) = (&enumerator, &processor);
+        let input_view = self.input_view(input, slice, enumerator)?;
+        let vc = &self.video_context;
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: TRUE,
             pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
@@ -147,11 +197,9 @@ impl Converter {
                 .context("create video processor output view")?;
             self.output_view = view;
 
-            // Full-range sRGB in, limited-range BT.601 out: what every decoder path on
-            // the receiving side (and openh264's converter) assumes.
             if let Ok(vc1) = vc.cast::<ID3D11VideoContext1>() {
-                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-                vc1.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, self.colors.0);
+                vc1.VideoProcessorSetOutputColorSpace1(&processor, self.colors.1);
             } else {
                 // Usage 0, RGB_Range 0 (full), YCbCr_Matrix 0 (BT.601), Nominal_Range 1 (16-235).
                 vc.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
@@ -178,9 +226,10 @@ impl Converter {
     fn input_view(
         &mut self,
         input: &ID3D11Texture2D,
+        slice: u32,
         enumerator: &ID3D11VideoProcessorEnumerator,
     ) -> Result<ID3D11VideoProcessorInputView> {
-        let key = input.as_raw() as usize;
+        let key = (input.as_raw() as usize, slice);
         if let Some((_, v)) = self.input_views.iter().find(|(k, _)| *k == key) {
             return Ok(v.clone());
         }
@@ -188,7 +237,7 @@ impl Converter {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: slice },
             },
         };
         let mut view = None;
@@ -196,8 +245,7 @@ impl Converter {
         unsafe { self.video_device.CreateVideoProcessorInputView(input, enumerator, &desc, Some(&mut view)) }
             .context("create video processor input view")?;
         let view = view.context("no input view")?;
-        // The capture pool only has a couple of textures; anything beyond is stale.
-        if self.input_views.len() >= 8 {
+        if self.input_views.len() >= self.max_views {
             self.input_views.remove(0);
         }
         self.input_views.push((key, view.clone()));

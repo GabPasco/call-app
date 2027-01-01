@@ -14,6 +14,8 @@ mod controller;
 pub mod logic;
 mod media;
 
+pub(crate) use controller::random_id;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -455,6 +457,8 @@ pub struct Shared {
     pub store: ConfigStore,
     pub log_config: CallLogConfig,
     pub frame: FrameSlot,
+    /// Chat service handle. Detached (does nothing) until [`Shared::with_chat`].
+    pub chat: crate::chat::ChatHandle,
     repaint: RepaintFn,
     /// Ringtone and cues, driven by state changes in [`Shared::update`]. `None` in
     /// the headless CLI.
@@ -474,6 +478,7 @@ impl Shared {
             store,
             log_config,
             frame: FrameSlot::default(),
+            chat: crate::chat::ChatHandle::detached(),
             repaint,
             sounds: None,
         }
@@ -483,6 +488,21 @@ impl Shared {
     pub fn with_sounds(mut self) -> Self {
         self.sounds = CallSounds::start(self.config.clone()).map(Arc::new);
         self
+    }
+
+    /// Start the chat service on `rt`, keeping its data in `dir` (the GUI does; the CLI
+    /// has no chat). Call it last: the service gets a copy of `self`.
+    pub fn with_chat(mut self, rt: &tokio::runtime::Handle, dir: PathBuf) -> Self {
+        self.chat = crate::chat::ChatHandle::start(rt, self.clone(), dir);
+        self
+    }
+
+    /// A chat message arrived. Silent while deafened, like the other cues.
+    pub fn play_message_sound(&self) {
+        let deafened = self.state().call.as_ref().is_some_and(|c| c.deafened);
+        if let Some(s) = self.sounds.as_ref().filter(|_| !deafened) {
+            s.message();
+        }
     }
 
     /// A connection dropped or is being resumed: its shares stop and restart without
@@ -530,6 +550,7 @@ impl Shared {
                 }
                 None => f(&mut s),
             }
+            self.chat.follow_call(&s);
         }
         self.repaint();
     }
@@ -575,6 +596,7 @@ impl Shared {
             f(&mut cfg);
             cfg.clone()
         };
+        self.chat.config_changed();
         if let Err(e) = self.store.save(&snapshot) {
             self.notify_detail(
                 NoticeKind::Error,

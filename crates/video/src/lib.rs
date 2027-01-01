@@ -24,6 +24,7 @@ pub use bitrate::RttTracker;
 pub use call_proto::{EncodedFrame, VideoCodec};
 
 mod bitrate;
+pub mod clip;
 #[cfg(windows)]
 mod capture;
 mod convert;
