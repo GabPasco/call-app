@@ -26,6 +26,7 @@ Performance-first peer-to-peer voice calls and GPU-accelerated screen sharing, w
 - **End-to-end encrypted** (TLS 1.3). Peers are identified by public key; relays only see encrypted packets.
 - **Voice that always wins**: 48 kHz Opus (20 ms unreliable datagrams, never retransmitted), independent per-peer jitter buffers and volume controls (`0–200%`), packet-loss concealment, and RNNoise noise suppression.
 - **GPU screen sharing**: share a monitor or a single window up to 4K / 60 fps on the GPU's video engine (AV1, HEVC, or H.264 via NVENC / AMF / Quick Sync; DXVA decode + `wgpu` NV12 shader), with automatic software H.264 (`openh264`) fallback and optional stereo shared audio (Windows 11). Multiple people can share at once — encoded once, streamed only to active watchers — with 1-click switching.
+- **Chat with replies, photos, videos, files of any kind and groups (up to 32 people)**: messages and files go straight between devices, encrypted like calls, and work during a call or without one. No server stores them: a message waits on your device until the other person is online, and the history stays on your PC.
 - **Zero-friction setup**: send an invite code to a friend, or save each other as contacts for one-click speed dial.
 
 See [docs/VISION.md](docs/VISION.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the vision and design (and [AGENTS.md](AGENTS.md) if you are a coding agent working on this repo).
@@ -66,10 +67,43 @@ The interface automatically follows your system theme (warm paper in light mode,
     <img src="docs/assets/screenshot-share-light.png" alt="Watching a shared screen inside call-app with multi-sharer chips and compact people strip" width="760">
   </picture>
   <br>
-  <sub><strong>Watching a shared screen</strong> — NV12→RGB GPU shader stage, 1-click multi-sharer switching (<code>Watching: Marcus | Elena</code>), and a compact people strip underneath.</sub>
+  <sub><strong>Watching a shared screen</strong> — NV12→RGB GPU shader stage, 1-click multi-sharer switching (<code>Watching: Mira | Theo</code>), and a compact people strip underneath.</sub>
 </div>
 
 <br>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-chat-light.png">
+        <img src="docs/assets/screenshot-chat-light.png" alt="call-app chat with one person, showing a link, a reply and a video" width="420">
+      </picture>
+      <br>
+      <sub><strong>Chat</strong> — messages, replies, photos, videos and files, with a call one click away.</sub>
+    </td>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-group-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-chat-group-light.png">
+        <img src="docs/assets/screenshot-chat-group-light.png" alt="call-app group chat with an album of photos and a reply" width="420">
+      </picture>
+      <br>
+      <sub><strong>Group chats (up to 32 people)</strong> — photos sent together become an album; click one to see it over the whole window.</sub>
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-files-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-chat-files-light.png">
+    <img src="docs/assets/screenshot-chat-files-light.png" alt="call-app chat with a photo and documents, each showing its name and size" width="420">
+  </picture>
+  <br>
+  <sub><strong>Files of any kind</strong> — the full extension always shows, and call-app never opens what you receive.</sub>
+</div>
 
 <table>
   <tr>
@@ -125,9 +159,16 @@ The interface automatically follows your system theme (warm paper in light mode,
    - Right-click the mic or headphones button to switch microphone or speaker without opening Settings.
    - The header has connection details (`Ctrl+I`), pin-on-top (also next to Settings on the home screen), and **Settings** (`Ctrl+,`).
    - Hovering a shared screen shows its stream resolution/FPS, sound volume, refresh, stop watching, and full screen (`F11` or double-click).
-5. Save someone as a contact to call them later straight from their tile on the home screen, without a new code. Right-click a contact's tile to rename them, copy their ID, or remove them.
+5. Save someone as a contact to call them later straight from their tile on the home screen, without a new code. Right-click a contact's tile to message or rename them, copy their ID, or remove them.
+6. **Chat:** click **Chats** on the home screen (or press `Ctrl+T`) for your conversations, and start a new chat or a group from there.
+   - Add photos, videos and any other files with the paperclip, by dropping them on the conversation, or by pasting them: up to 10 per message, 200 MB each (send a folder as a ZIP). Files up to 32 MB from your contacts download by themselves (up to 512 MB a day); click the others to get them.
+   - Photos and videos open in the app. Click any other file to save it, or right-click it to copy it. call-app never opens those itself, and marks what you save as coming from the internet, so Windows checks programs before running them. Only open files you expected from people you trust.
+   - Right-click a message to reply to it or copy it. Click a quoted message to jump to the original.
+   - Messages to someone who is offline wait on your device and go out when you're both online.
+   - With **Only contacts can call me** on, messages from people who aren't your contacts aren't accepted either, except in groups you're in or in answer to you.
+   - In a call, the chat button in the floating bar opens your chats next to the call, or over the board in a small window. The call controls stay in reach.
 
-Incoming calls ring, and subtle built-in synthesized sounds (no audio asset files) mark a call connecting or ending, peers joining or leaving, screen shares starting or stopping, mute, and deafen. They play on your speaker at the call volume; turn the ringtone or sound effects off under **Settings → Audio → Sounds**.
+Incoming calls ring, and subtle built-in synthesized sounds (no audio asset files) mark a call connecting or ending, peers joining or leaving, screen shares starting or stopping, mute, deafen, and new messages. They play on your speaker at the call volume; turn the ringtone or sound effects off under **Settings → Audio → Sounds**.
 
 > **Use headphones.** There's no echo cancellation yet, so without them your friend hears themself.
 
@@ -139,10 +180,12 @@ Incoming calls ring, and subtle built-in synthesized sounds (no audio asset file
 | `Ctrl+Shift+D` | Deafen / undeafen |
 | `Ctrl+Shift+E` | Start / stop screen share |
 | `Ctrl+Shift+H` | Leave call |
+| `Ctrl+T` | Open / close the chats |
 | `Ctrl+I` | Toggle connection details overlay |
 | `Ctrl+,` | Open / close Settings |
 | `F11` | Toggle full screen while watching a share (`Esc` exits) |
 | `Enter` / `Esc` | Answer / decline an incoming call |
+| `Enter` / `Shift+Enter` | Send the message / start a new line, in a chat |
 
 ---
 

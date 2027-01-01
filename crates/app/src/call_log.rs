@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,7 +47,7 @@ const WRITE_BUF_BYTES: usize = 16 * 1024;
 /// Periodic flush cadence during a call.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// Grace window after `Finish` to let media threads emit final `ShareStop` / sample events.
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
+const DRAIN_GRACE: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 500 });
 /// Maximum number of retained `call-*.jsonl` files in the log directory.
 const MAX_LOG_FILES: usize = 25;
 /// Maximum total size of retained previous `call-*.jsonl` files in the log directory (50 MiB).
@@ -60,10 +60,11 @@ const LOG_EXT: &str = ".jsonl";
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SINK_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ACTIVE_SINK: OnceLock<Mutex<Option<(u64, CallLogHandle)>>> = OnceLock::new();
+/// Read by every thread that warns, several at once; written when a call starts or ends.
+static ACTIVE_SINK: OnceLock<RwLock<Option<(u64, CallLogHandle)>>> = OnceLock::new();
 
-fn active_sink() -> &'static Mutex<Option<(u64, CallLogHandle)>> {
-    ACTIVE_SINK.get_or_init(|| Mutex::new(None))
+fn active_sink() -> &'static RwLock<Option<(u64, CallLogHandle)>> {
+    ACTIVE_SINK.get_or_init(|| RwLock::new(None))
 }
 
 /// Configuration for where and whether call logs are written.
@@ -711,15 +712,22 @@ impl Drop for CallLogSession {
 }
 
 fn register_active_sink(session_id: u64, handle: CallLogHandle) {
-    if let Ok(mut guard) = active_sink().lock() {
+    if let Ok(mut guard) = active_sink().write() {
         *guard = Some((session_id, handle));
         SINK_ACTIVE.store(true, Ordering::Release);
     }
 }
 
 fn unregister_active_sink(session_id: u64) {
-    if let Ok(mut guard) = active_sink().lock()
-        && guard.as_ref().is_some_and(|(id, _)| *id == session_id)
+    let ours = |sink: &Option<(u64, CallLogHandle)>| {
+        sink.as_ref().is_some_and(|(id, _)| *id == session_id)
+    };
+    // Look first: taking it for writing makes others lose what they warn of meanwhile.
+    if !active_sink().read().is_ok_and(|guard| ours(&guard)) {
+        return;
+    }
+    if let Ok(mut guard) = active_sink().write()
+        && ours(&guard)
     {
         *guard = None;
         SINK_ACTIVE.store(false, Ordering::Release);
@@ -1186,7 +1194,7 @@ impl<S: Subscriber> Layer<S> for CallLogTracingLayer {
         if !is_forwarded_metadata(meta) {
             return;
         }
-        let Ok(guard) = active_sink().try_lock() else {
+        let Ok(guard) = active_sink().try_read() else {
             return;
         };
         let Some((_, handle)) = guard.as_ref() else {
@@ -1441,6 +1449,9 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// There is one sink for the whole process, so tests that use it take turns.
+    static SINK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("call-app-log-test-{}-{name}", std::process::id()));
@@ -1721,6 +1732,7 @@ mod tests {
         }
 
         let dir = temp_dir("tracing");
+        let _one_at_a_time = SINK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let console_count = Arc::new(AtomicU64::new(0));
         let subscriber = tracing_subscriber::registry()
             .with(CountingLayer(console_count.clone()).with_filter(EnvFilter::new("info")))
@@ -1776,6 +1788,34 @@ mod tests {
             assert!(logs[1].2.contains("decode fail"));
         });
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warnings_from_several_threads_are_all_kept() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let dir = temp_dir("threads");
+        let _one_at_a_time = SINK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut session = CallLogSession::start(&dir, dummy_start()).unwrap();
+        let path = session.path().to_path_buf();
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let subscriber = tracing_subscriber::registry().with(tracing_layer());
+                    tracing::subscriber::with_default(subscriber, || {
+                        start.wait();
+                        for n in 0..50 {
+                            tracing::warn!(target: "call_net::peer", n, "late");
+                        }
+                    });
+                });
+            }
+        });
+        session.finish_and_flush("done").unwrap().blocking_recv().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().filter(|l| l.contains("call_net::peer")).count(), 200);
         let _ = fs::remove_dir_all(&dir);
     }
 

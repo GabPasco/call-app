@@ -211,6 +211,8 @@ pub struct Config {
     pub denoise: bool,
     /// Playback gain, 0.0 to 2.0.
     pub output_volume: f32,
+    /// Only contacts may call us, write to us or add us to chat groups. (People in a chat
+    /// group with us can still write in that group.)
     pub only_contacts_can_call: bool,
     pub share_max_resolution: ShareResolution,
     pub share_fps: u32,
@@ -243,7 +245,7 @@ pub struct Config {
     /// Play a ringtone when someone calls.
     pub ringtone_enabled: bool,
     /// Play sound effects: ringback while dialing, call connected/ended, screen share
-    /// started/stopped, mute/deafen and connection lost/restored.
+    /// started/stopped, mute/deafen, connection lost/restored and new chat messages.
     pub sounds_enabled: bool,
     /// Hide call-app's window from our own monitor share while it shows the peer's
     /// screen, so they don't see their screen mirrored back.
@@ -464,11 +466,11 @@ pub(crate) fn sanitize_profile(p: &str) -> String {
         .collect()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }

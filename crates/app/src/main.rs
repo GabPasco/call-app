@@ -4,8 +4,10 @@
 //! No subcommand starts the GUI. `host` / `join <ticket>` run a call in the
 //! terminal, optionally sharing a screen (useful for testing without the GUI).
 
+mod attach;
 mod call;
 mod call_log;
+mod chat;
 mod cli;
 mod config;
 mod desktop;
@@ -215,7 +217,9 @@ fn run(args: Args) -> Result<()> {
                     }
                 })
             };
-            let shared = Shared::new(config, store, log_config, repaint).with_sounds();
+            let shared = Shared::new(config, store, log_config, repaint)
+                .with_sounds()
+                .with_chat(runtime.handle(), chat::default_dir(args.profile.as_deref())?);
             let updater = update::Updater::new(runtime.handle(), shared.clone());
             updater.start_background();
             let controller = ControllerHandle::spawn(runtime.handle(), shared);
@@ -225,6 +229,7 @@ fn run(args: Args) -> Result<()> {
             };
             let result = ui::run(controller.clone(), updater.clone(), ctx_slot, &title, args.background);
             controller.shutdown(std::time::Duration::from_secs(3));
+            controller.shared.chat.shutdown(std::time::Duration::from_secs(5));
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
             // Release the instance lock first, or the relaunched copy would find it
             // taken and exit as a second instance.

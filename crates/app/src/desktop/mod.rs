@@ -5,7 +5,9 @@
 //! platforms get no-op fallbacks so Linux/macOS backends can plug in later.
 
 pub mod autostart;
+pub mod clipboard;
 pub mod gpu;
+pub mod local_time;
 pub mod single_instance;
 pub mod taskbar;
 pub mod tray;

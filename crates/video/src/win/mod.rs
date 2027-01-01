@@ -11,6 +11,7 @@
 //! and decoding goes through Media Foundation decoders (DXVA when available) into
 //! NV12 planes that the app uploads and converts in a shader.
 
+pub(crate) mod clip;
 pub(crate) mod d3d;
 pub(crate) mod decoder;
 pub(crate) mod encoder;

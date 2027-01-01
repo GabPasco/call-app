@@ -59,6 +59,26 @@ pub fn badge(p: &egui::Painter, pal: &Palette, center: Pos2, d: f32, icon: Icon,
     );
 }
 
+/// How many unread messages, as a small accent pill centered on `center`.
+pub fn count_badge(p: &egui::Painter, pal: &Palette, center: Pos2, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let text = if count > 99 { "99+".to_string() } else { count.to_string() };
+    let g = p.layout_no_wrap(text, FontId::proportional(11.0), pal.on_accent);
+    let size = egui::vec2((g.size().x + 10.0).max(18.0), 18.0);
+    let r = Rect::from_center_size(center, size);
+    // The surface-colored rim keeps it apart from whatever it sits on.
+    p.rect(r, 9.0, pal.accent, Stroke::new(1.5, pal.surface), egui::StrokeKind::Outside);
+    p.galley(r.center() - g.size() / 2.0, g, pal.on_accent);
+}
+
+/// A green dot on the lower right of an avatar: this person is online.
+pub fn online_dot(p: &egui::Painter, pal: &Palette, center: Pos2, diameter: f32) {
+    let c = center + Vec2::splat(diameter * 0.36);
+    p.circle(c, (diameter * 0.14).max(4.0), pal.go_text, Stroke::new(2.0, pal.surface));
+}
+
 /// Link quality as a color and short text.
 pub fn quality(pal: &Palette, ping: Option<u32>, loss: f32) -> (Color32, String) {
     use crate::ui::call_view::{Quality, quality};
