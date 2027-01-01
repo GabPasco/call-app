@@ -8,9 +8,9 @@ use call_proto::chat::{
     ReplyRef, WireMessage,
 };
 
-use crate::attach::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
+use crate::attach::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, safe_file_name};
 use crate::call::UiState;
-use crate::call::logic::{MAX_NAME_CHARS, clean_name, clean_ticket_for, is_valid_peer_id};
+use crate::call::logic::{clean_name, clean_ticket_for, is_valid_peer_id};
 
 /// Attachments up to this size are fetched without asking; larger ones on Download.
 pub const AUTO_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
@@ -139,24 +139,10 @@ pub fn clean_message(m: WireMessage) -> Option<WireMessage> {
     let attachments = m
         .attachments
         .into_iter()
-        .map(|a| Attachment { name: clean_file_name(&a.name), ..a })
+        .map(|a| Attachment { name: safe_file_name(&a.name), ..a })
         .collect();
     let reply_to = m.reply_to.map(|r| ReplyRef { excerpt: clean_text(&r.excerpt), ..r });
     Some(WireMessage { text, attachments, reply_to, ..m })
-}
-
-/// A file name that is safe to show. A long one is shortened before its extension.
-pub fn clean_file_name(name: &str) -> String {
-    let short = clean_name(name);
-    let ext = match name.trim().rsplit_once('.') {
-        Some((_, e)) if (1..=8).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()) => e,
-        _ => return short,
-    };
-    if short.ends_with(&format!(".{ext}")) {
-        return short;
-    }
-    let stem: String = short.chars().take(MAX_NAME_CHARS - ext.len() - 2).collect();
-    format!("{stem}….{ext}")
 }
 
 /// A group as a peer describes it, or `None` if it breaks the rules.
@@ -184,15 +170,24 @@ pub fn group_name(name: &str) -> String {
     if name.is_empty() { "Group".into() } else { name.to_string() }
 }
 
+/// Extension of plain files in our storage: none of them opens or runs from there.
+const PLAIN_EXTENSION: &str = "bin";
+
 /// File extension for an attachment in our storage. The peer's file name only picks one
 /// of the image and video types we know; it never reaches the disk.
 pub fn file_extension(name: &str, kind: AttachmentKind) -> &'static str {
     let (known, default) = match kind {
         AttachmentKind::Image => (IMAGE_EXTENSIONS, "png"),
         AttachmentKind::Video => (VIDEO_EXTENSIONS, "mp4"),
+        AttachmentKind::File => (&[][..], PLAIN_EXTENSION),
     };
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     known.iter().find(|k| **k == ext).copied().unwrap_or(default)
+}
+
+/// Whether [`file_extension`] can have given a file this extension.
+pub fn is_our_extension(ext: &str) -> bool {
+    ext == PLAIN_EXTENSION || IMAGE_EXTENSIONS.contains(&ext) || VIDEO_EXTENSIONS.contains(&ext)
 }
 
 /// "You", "Ana and Bob", "You, Ana and Bob".
@@ -348,21 +343,22 @@ pub mod tests {
     }
 
     #[test]
-    fn long_file_names_keep_their_extension() {
-        let long = format!("{}.gif", "a".repeat(80));
-        let name = clean_file_name(&long);
-        assert_eq!(name.chars().count(), MAX_NAME_CHARS);
-        assert!(name.ends_with("a….gif"), "{name}");
-        assert_eq!(file_extension(&name, AttachmentKind::Image), "gif");
-        let m = WireMessage {
-            attachments: vec![Attachment { name: long, ..attachment(AttachmentKind::Image, 1) }],
-            ..message("")
+    fn a_file_is_called_what_it_will_be_saved_as() {
+        let clean = |name: String| {
+            let file = Attachment { name, ..attachment(AttachmentKind::File, 1) };
+            let m = WireMessage { attachments: vec![file], ..message("") };
+            clean_message(m).unwrap().attachments.remove(0).name
         };
-        assert_eq!(clean_message(m).unwrap().attachments[0].name, name);
-        for same in ["cat.png", "cat", ".png", "a.b c", "x.toolongtobeone"] {
-            assert_eq!(clean_file_name(same), same);
-        }
-        assert_eq!(clean_file_name(&"b".repeat(80)), "b".repeat(MAX_NAME_CHARS));
+        // The end, which says what it is, is never lost nor out of sight.
+        let long = clean(format!("{}.exe", "a".repeat(200)));
+        assert!(long.len() > 100 && long.ends_with("aaa.exe"), "{long}");
+        assert_eq!(clean(format!("photo.jpg{}.exe", " ".repeat(100))), "photo.jpg.exe");
+        assert_eq!(clean(format!("photo.jpg{}x.exe", "\u{a0} ".repeat(60))), "photo.jpg x.exe");
+        assert_eq!(clean(format!("photo.jpg{}.scr", "\u{3164}".repeat(40))), "photo.jpg.scr");
+        assert_eq!(clean("invoice\u{202E}fdp.exe".into()), "invoicefdp.exe");
+        assert_eq!(clean("run.exe:note.txt".into()), "run.exe_note.txt");
+        assert_eq!(clean("setup.exe. . ".into()), "setup.exe");
+        assert_eq!(clean(" ".into()), "file");
     }
 
     #[test]
@@ -415,6 +411,10 @@ pub mod tests {
         // A video can't pose as an image, nor the other way around.
         assert_eq!(file_extension("clip.mp4", Image), "png");
         assert_eq!(file_extension("", Video), "mp4");
+        for name in ["setup.exe", "photo.png", "", "a.bin/../x.lnk"] {
+            assert_eq!(file_extension(name, File), "bin");
+        }
+        assert!(["bin", "png", "mkv"].iter().all(|e| is_our_extension(e)) && !is_our_extension("exe"));
     }
 
     #[test]

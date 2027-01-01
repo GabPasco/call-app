@@ -1,12 +1,13 @@
-//! Images and video files for the chat: picking, pasting, checking and describing
-//! files to send, and showing or playing the ones we have.
+//! Files for the chat: picking, pasting, checking and describing those to send, showing
+//! or playing the images and videos we have, and handing files over to the user.
 //!
 //! CONTRACT: used by `chat` (prepare) and `ui::chat` (the rest). Functions marked
 //! *blocking* must run on a worker thread.
 //!
 //! Files and names come from other people: what a file is gets decided by its content,
 //! sizes are bounded before anything is allocated, and a file that can't be decoded is an
-//! error, never a panic.
+//! error, never a panic. Nothing here opens or runs a file, and what leaves the chat's
+//! storage is marked as coming from the internet.
 
 mod dialogs;
 mod files;
@@ -22,11 +23,11 @@ use call_proto::chat::{Attachment, AttachmentKind, BlobHash, MAX_ATTACHMENT_BYTE
 use call_video::clip;
 use sha2::{Digest, Sha256};
 
-pub use files::{paste_files, safe_file_name};
+pub use files::{copy_out, paste_files, safe_file_name};
 pub use player::ClipPlayer;
 pub use store::{ImageSource, ImageState, ImageStore};
 
-/// File extensions offered in the picker and accepted on drop.
+/// File extensions of what we can show or play, as far as names go.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv"];
 
@@ -68,49 +69,69 @@ impl Content {
     }
 }
 
+/// Why a file can't be attached, if its size or type already says so. Reads on from
+/// "Couldn't attach <name>: ".
+pub fn refusal(meta: &std::fs::Metadata) -> Option<String> {
+    const MB: u64 = 1024 * 1024;
+    if meta.is_dir() {
+        Some("it's a folder. Send its files, or a ZIP of it".into())
+    } else if meta.len() == 0 {
+        Some("it's empty".into())
+    } else if meta.len() > MAX_ATTACHMENT_BYTES {
+        let (size, max) = (meta.len().div_ceil(MB), MAX_ATTACHMENT_BYTES / MB);
+        Some(format!("it's too large ({size} MB). Files can have up to {max} MB"))
+    } else {
+        None
+    }
+}
+
 /// *Blocking.* Check a file and describe it for sending: kind by content, size limit,
-/// SHA-256, display size, duration and thumbnail. Errors read well in the UI.
+/// SHA-256, and for images and videos display size, duration and thumbnail. Those we can't
+/// show go as plain files. Errors read like those of [`refusal`].
 pub fn prepare(path: &Path) -> Result<Attachment> {
     let name = safe_file_name(&path.file_name().unwrap_or_default().to_string_lossy());
-    let unreadable = |e: std::io::Error| anyhow!("Can't read \"{name}\": {e}");
     let meta = std::fs::metadata(path).map_err(unreadable)?;
-    if meta.is_dir() {
-        bail!("\"{name}\" is a folder. Only images and videos can be sent");
+    if let Some(why) = refusal(&meta) {
+        bail!(why);
     }
-    if meta.len() == 0 {
-        bail!("\"{name}\" is empty");
+    let content = Content::of_file(path).map_err(unreadable)?;
+    let shown = content.and_then(|c| {
+        guarded(|| describe(path, c)).inspect_err(|e| tracing::debug!("sending {c:?} as a plain file: {e:#}")).ok()
+    });
+    let (kind, width, height, duration_ms, thumb) = shown.unwrap_or((AttachmentKind::File, 0, 0, 0, Vec::new()));
+    let (hash, size) = hash_file(path).map_err(unreadable)?;
+    if size != meta.len() {
+        bail!("it's still being written. Try again in a moment");
     }
-    if meta.len() > MAX_ATTACHMENT_BYTES {
-        const MB: u64 = 1024 * 1024;
-        bail!(
-            "\"{name}\" is too large ({} MB). Files can have up to {} MB",
-            meta.len().div_ceil(MB),
-            MAX_ATTACHMENT_BYTES / MB
-        );
-    }
-    let (kind, width, height, duration_ms, thumb) = match Content::of_file(path).map_err(unreadable)? {
-        Some(Content::Image(format)) => {
-            let picture = guarded(|| picture::load(&ImageSource::File(path.to_path_buf()), format))
-                .map_err(|e| anyhow!("Can't send \"{name}\": {e}"))?;
+    Ok(Attachment { kind, hash, size, name, width, height, duration_ms, thumb })
+}
+
+/// Kind, display size, duration and thumbnail of an image or video.
+fn describe(path: &Path, content: Content) -> Result<(AttachmentKind, u32, u32, u64, Vec<u8>)> {
+    Ok(match content {
+        Content::Image(format) => {
+            let picture = picture::load(&ImageSource::File(path.to_path_buf()), format)?;
             let (w, h) = picture.size();
             (AttachmentKind::Image, w, h, 0, picture::thumbnail(picture))
         }
-        Some(Content::Video(_)) => {
-            let (info, thumb) = guarded(|| {
-                let info = clip::probe(path)?;
-                let (w, h, rgba) = clip::poster(path, 640)?;
-                Ok((info, picture::thumbnail(picture::Picture::from_rgba(w, h, rgba)?)))
-            })
-            .map_err(|e| anyhow!("Can't send \"{name}\": {e}"))?;
+        Content::Video(_) => {
+            let info = clip::probe(path)?;
+            let (w, h, rgba) = clip::poster(path, 640)?;
+            let thumb = picture::thumbnail(picture::Picture::from_rgba(w, h, rgba)?);
             (AttachmentKind::Video, info.width, info.height, info.duration.as_millis() as u64, thumb)
         }
-        None => bail!("\"{name}\" isn't an image or video call-app can send"),
-    };
-    let (hash, size) = hash_file(path).map_err(unreadable)?;
-    if size != meta.len() {
-        bail!("\"{name}\" is still being written. Try again in a moment");
+    })
+}
+
+fn unreadable(e: std::io::Error) -> anyhow::Error {
+    /// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    const IN_USE: [i32; 2] = [32, 33];
+    match (e.kind(), e.raw_os_error()) {
+        (_, Some(code)) if cfg!(windows) && IN_USE.contains(&code) => anyhow!("another program is using it"),
+        (std::io::ErrorKind::NotFound, _) => anyhow!("it's no longer there"),
+        (std::io::ErrorKind::PermissionDenied, _) => anyhow!("you don't have permission to read it"),
+        _ => anyhow!("it can't be read: {e}"),
     }
-    Ok(Attachment { kind, hash, size, name, width, height, duration_ms, thumb })
 }
 
 /// Run a decoder on a file from who knows where: even a bug in it is only an error.
@@ -137,24 +158,32 @@ fn hash_file(path: &Path) -> std::io::Result<(BlobHash, u64)> {
     }
 }
 
-/// *Blocking.* Native "open" dialog for images and videos; empty when cancelled.
+/// *Blocking.* Native "open" dialog for any files; empty when cancelled.
 pub fn pick_files() -> Result<Vec<PathBuf>> {
     dialogs::open()
 }
 
-/// *Blocking.* Native "save as" dialog, then copy `src` there. `false` when cancelled.
-/// `suggested_name` comes from a peer and is sanitized here, including its extension: a
-/// picture can't be suggested as "photo.exe".
-pub fn save_as(src: &Path, suggested_name: &str) -> Result<bool> {
-    let content = Content::of_file(src).map_err(|e| anyhow!("Can't read the file: {e}"))?;
-    let extensions = content.map_or(&["bin"][..], Content::extensions);
-    let name = files::with_extension(&safe_file_name(suggested_name), extensions);
-    let Some(dest) = dialogs::save(&name, extensions)? else { return Ok(false) };
-    // Copying a file onto itself would empty it.
-    let same = std::fs::canonicalize(&dest).is_ok_and(|d| std::fs::canonicalize(src).is_ok_and(|s| s == d));
-    if !same {
-        std::fs::copy(src, &dest).map_err(|e| anyhow!("Couldn't save the file: {e}"))?;
+/// The name a stored file leaves the chat under, and the extensions that fit it. `name`
+/// comes from a peer. What was shown as a picture or video gets an extension of that kind,
+/// so a "photo" can't turn out to be "photo.exe"; a plain file was shown with its whole
+/// name and keeps it.
+fn outside_name(src: &Path, name: &str, kind: AttachmentKind) -> Result<(String, Vec<String>)> {
+    let name = safe_file_name(name);
+    if kind == AttachmentKind::File {
+        let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_string());
+        return Ok((name, ext.into_iter().collect()));
     }
+    let content = Content::of_file(src)?;
+    let extensions = content.map_or(&["bin"][..], Content::extensions);
+    Ok((files::with_extension(&name, extensions), extensions.iter().map(|e| e.to_string()).collect()))
+}
+
+/// *Blocking.* Native "save as" dialog, then copy `src` there. `false` when cancelled.
+/// `suggested_name` comes from a peer and is made safe here (see [`outside_name`]).
+pub fn save_as(src: &Path, suggested_name: &str, kind: AttachmentKind) -> Result<bool> {
+    let (name, extensions) = outside_name(src, suggested_name, kind)?;
+    let Some(dest) = dialogs::save(&name, &extensions)? else { return Ok(false) };
+    files::export(src, &dest)?;
     Ok(true)
 }
 

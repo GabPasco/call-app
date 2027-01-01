@@ -121,25 +121,71 @@ fn describes_videos() {
     let thumb = image::load_from_memory(&a.thumb).unwrap().into_rgb8();
     assert_eq!(thumb.dimensions(), (320, 180));
     assert!(thumb.get_pixel(160, 90)[1] > 180);
-    assert_eq!(error(&d.file("cut.avi", &avi[..200])), "Can't send \"cut.avi\": Windows can't read this video file");
+    // One that Windows can't read goes as it is.
+    let a = prepare(&d.file("cut.avi", &avi[..200])).unwrap();
+    assert_eq!((a.kind, a.size, a.name.as_str()), (AttachmentKind::File, 200, "cut.avi"));
+}
+
+#[test]
+fn anything_else_goes_as_a_plain_file() {
+    let d = Dir::new("plain");
+    let png = encoded(two_halves(300, 300), ImageFormat::Png);
+    let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".as_slice();
+    let song = b"ID3\x04\0\0\0\0\0\0".as_slice();
+    for (name, bytes) in [
+        ("notes.txt", b"hello there".as_slice()),
+        ("no extension", b"\x7fELF\x02\x01"),
+        ("one byte", b"x"),
+        ("setup.exe", b"MZ\x90\0\x03\0\0\0"),
+        ("archive.tar.gz", b"\x1f\x8b\x08\0"),
+        ("song.mp3", song),
+        ("phone.heic", heic),
+        // By name a picture or video, but there is none in it.
+        ("text.png", b"not a picture"),
+        ("noise.mp4", b"\0\0\0\x18ftypisom no video here"),
+        // Pictures we can't show.
+        ("cut.png", &png[..png.len() / 2]),
+        ("bomb.bmp", &bomb(60_000, 60_000)),
+        ("large.bmp", &bomb(16_000, 16_000)),
+        ("wide.bmp", &bomb(16_385, 1)),
+    ] {
+        let a = prepare(&d.file(name, bytes)).unwrap();
+        let want = Attachment {
+            kind: AttachmentKind::File,
+            hash: Sha256::digest(bytes).into(),
+            size: bytes.len() as u64,
+            name: name.into(),
+            width: 0,
+            height: 0,
+            duration_ms: 0,
+            thumb: vec![],
+        };
+        assert_eq!(a, want);
+        assert_eq!(a.clone().checked().unwrap(), a, "fit for the wire");
+    }
 }
 
 #[test]
 fn refuses_what_it_cant_send() {
     let d = Dir::new("refused");
-    assert_eq!(error(&d.file("a.txt", b"hello there")), "\"a.txt\" isn't an image or video call-app can send");
-    assert_eq!(error(&d.file("empty.png", b"")), "\"empty.png\" is empty");
-    assert!(error(&d.0).contains("is a folder"));
-    assert!(error(&d.0.join("gone.png")).starts_with("Can't read \"gone.png\""));
-    let big = d.0.join("big.mp4");
+    assert_eq!(error(&d.file("empty.png", b"")), "it's empty");
+    assert!(error(&d.0).starts_with("it's a folder."));
+    assert_eq!(error(&d.0.join("gone.zip")), "it's no longer there");
+    let big = d.0.join("big.iso");
     std::fs::File::create(&big).unwrap().set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
-    assert_eq!(error(&big), "\"big.mp4\" is too large (201 MB). Files can have up to 200 MB");
+    assert_eq!(error(&big), "it's too large (201 MB). Files can have up to 200 MB");
+}
 
-    let png = encoded(two_halves(300, 300), ImageFormat::Png);
-    assert_eq!(error(&d.file("cut.png", &png[..png.len() / 2])), "Can't send \"cut.png\": The file is damaged");
-    for (w, h) in [(60_000, 60_000), (16_000, 16_000), (16_385, 1)] {
-        assert!(error(&d.file("bomb.bmp", &bomb(w, h))).contains("too large"), "{w}×{h}");
-    }
+#[test]
+#[cfg(windows)]
+fn says_when_a_file_is_in_use() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let d = Dir::new("in-use");
+    let path = d.file("open.docx", b"words");
+    let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+    assert_eq!(error(&path), "another program is using it");
+    drop(held);
+    assert_eq!(prepare(&path).unwrap().size, 5);
 }
 
 #[test]
@@ -196,6 +242,13 @@ fn file_names_are_made_safe() {
         ("..", "file"),
         ("/", "file"),
         ("   .png", "png"),
+        // Nothing pushes the end out of sight, nor hides in between.
+        ("photo.jpg                    .exe", "photo.jpg.exe"),
+        ("photo.jpg \u{2003}\u{a0}\u{3000}  x.exe", "photo.jpg x.exe"),
+        ("photo.jpg\u{3164}\u{2800}\u{ad}\u{E0020}.exe", "photo.jpg.exe"),
+        ("run.exe:Zone.Identifier", "run.exe_Zone.Identifier"),
+        ("run.exe::$DATA", "run.exe__$DATA"),
+        ("setup.exe . .", "setup.exe"),
     ] {
         assert_eq!(safe_file_name(name), want, "{name:?}");
     }
@@ -228,6 +281,46 @@ fn saved_files_get_an_honest_extension() {
     let of = |bytes: &[u8]| Content::of(bytes).map(|c| c.extensions()[0]);
     assert_eq!(of(&encoded(two_halves(2, 2), ImageFormat::Jpeg)), Some("jpg"));
     assert_eq!(of(b"MZ\x90\0\x03\0\0\0"), None);
+}
+
+#[test]
+fn files_leave_the_chat_named_as_shown_and_marked() {
+    let d = Dir::new("copies");
+    let png = encoded(two_halves(8, 8), ImageFormat::Png);
+    let (stored, picture) = (d.file("0a1b.bin", b"MZ program"), d.file("2c3d.png", &png));
+    let copies = d.0.join("copies");
+    let copy = |src: &Path, name: &str, kind| files::copy_into(&copies, src, name, kind).unwrap();
+    let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+
+    let a = copy(&stored, "..\\setup\u{202E}gpj.exe", AttachmentKind::File);
+    assert_eq!((name(&a).as_str(), std::fs::read(&a).unwrap().as_slice()), ("setupgpj.exe", b"MZ program".as_slice()));
+    assert_eq!(name(&copy(&stored, "Makefile", AttachmentKind::File)), "Makefile");
+    // What was shown as a photo is one.
+    assert_eq!(name(&copy(&picture, "lake.png", AttachmentKind::Image)), "lake.png");
+    assert_eq!(name(&copy(&picture, "lake.exe", AttachmentKind::Image)), "lake.exe.png");
+    assert_eq!(name(&copy(&stored, "lake.exe", AttachmentKind::Image)), "lake.exe.bin");
+    // The same name again is another file, and recent ones stay.
+    let b = copy(&stored, "setup.exe", AttachmentKind::File);
+    let c = copy(&stored, "setup.exe", AttachmentKind::File);
+    assert!(b != c && a.exists() && b.exists() && c.exists());
+
+    // Over something else, and onto itself.
+    let dest = d.file("old.exe", b"something longer than that");
+    files::export(&stored, &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"MZ program");
+    files::export(&dest, &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"MZ program");
+    assert!(files::export(&stored, &d.0.join("no such folder/x")).is_err());
+
+    #[cfg(windows)]
+    for file in [&a, &dest] {
+        let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", file.display()));
+        // The temporary directory could be on a disk that has no room for the mark.
+        match mark {
+            Ok(mark) => assert_eq!(mark, "[ZoneTransfer]\r\nZoneId=3\r\n"),
+            Err(e) => assert!(std::fs::write(d.0.join("probe:x"), "x").is_err(), "{e}"),
+        }
+    }
 }
 
 #[test]
@@ -291,6 +384,11 @@ fn dialogs_open_and_cancel() {
     assert_eq!(pick_files().unwrap(), Vec::<PathBuf>::new());
     t.join().unwrap();
     let t = cancel_soon();
-    assert!(!save_as(&png, "../CON.exe").unwrap());
+    assert!(!save_as(&png, "../CON.exe", AttachmentKind::Image).unwrap());
     t.join().unwrap();
+    for name in ["setup.exe", "Makefile"] {
+        let t = cancel_soon();
+        assert!(!save_as(&png, name, AttachmentKind::File).unwrap());
+        t.join().unwrap();
+    }
 }

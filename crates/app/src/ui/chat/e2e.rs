@@ -1,6 +1,6 @@
 //! Whole apps chatting with each other: real windows (without a screen), real services with
 //! their files in a temporary directory, real connections over loopback, real pictures and
-//! videos. Everything is done as a person would: by clicking, typing and dropping files.
+//! videos, and files of other kinds. Everything is done as a person would: by clicking, typing and dropping files.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -411,6 +411,48 @@ pub fn story(w: &mut World, files: &Files, look: &mut dyn FnMut(&mut Person, &st
     assert!(w.people[ANA].rig.app.chat.viewer.playing().is_some_and(|(.., going)| !going), "Space pauses");
     w.people[ANA].key(Key::Escape, Modifiers::NONE);
     assert!(w.people[ANA].rig.app.chat.viewer.playing().is_none());
+
+    // Files of other kinds: a document next to a photo, a name without an extension, and a
+    // video that is broken.
+    let bytes = |n: usize, seed: usize| (0..n).map(|i| (i * i / 7 + i * seed) as u8).collect::<Vec<u8>>();
+    let sent = [
+        ("Cabin booking.pdf", [b"%PDF-1.7\n".as_slice(), &bytes(300_000, 3)].concat()),
+        ("lake again.png", std::fs::read(&paths[0]).unwrap()),
+        ("Makefile", bytes(5_000, 5)),
+        ("broken.mp4", b"\0\0\0\x18ftypisom nothing to see".to_vec()),
+    ];
+    let paths = sent.each_ref().map(|(name, _)| w.files.join(name));
+    for (path, (_, bytes)) in paths.iter().zip(&sent) {
+        std::fs::write(path, bytes).unwrap();
+    }
+    w.people[BO].drop_files(&paths);
+    assert!(w.people[BO].shows("Cabin booking.pdf") && w.people[BO].shows("293 KB"), "{:?}", w.people[BO].texts);
+    look(&mut w.people[BO], "files-chips");
+    w.people[BO].say("");
+    w.wait("the files, on both sides", |p| {
+        [(ANA, "Bo"), (BO, "Ana")].iter().all(|&(i, title)| {
+            let last = p[i].conversation(title).and_then(|c| c.messages.last().cloned());
+            last.is_some_and(|m| text::attachments(&m).len() == 4 && ready(&m))
+        })
+    });
+    w.people[ANA].frames(3);
+    let got = w.people[ANA].conversation("Bo").unwrap().messages.last().unwrap().clone();
+    use call_proto::chat::AttachmentKind::{File, Image};
+    for (a, ((name, bytes), kind)) in text::attachments(&got).iter().zip(sent.iter().zip([File, Image, File, File])) {
+        let FileState::Ready(copy) = &a.state else { unreachable!() };
+        assert_eq!((a.meta.name.as_str(), a.meta.kind), (*name, kind));
+        assert!(std::fs::read(copy).unwrap() == *bytes, "{name} changed on the way");
+    }
+    let ana = &mut w.people[ANA];
+    for label in ["Save Cabin booking.pdf, 293 KB", "Save Makefile, 5 KB", "Save broken.mp4, 1 KB"] {
+        ana.find(label);
+    }
+    look(ana, "files");
+    // The viewer passes over them: three pictures, the video and the last photo.
+    ana.click("Open photo");
+    ana.frames(2);
+    assert!(ana.texts.iter().any(|t| t.contains(" of 5 · ")), "{:?}", ana.texts);
+    ana.key(Key::Escape, Modifiers::NONE);
 
     // A group of three.
     let ana = &mut w.people[ANA];

@@ -825,7 +825,7 @@ fn sheets_clamp_inside_min_viewport_and_keep_pinned_chrome_visible() {
 
 /// Chats with names and words of every awkward length.
 fn awkward_chats() -> crate::chat::ChatState {
-    use super::chat::demo::{self, ME, Talk, photo, ready, video};
+    use super::chat::demo::{self, ME, Talk, file, photo, ready, video};
     use crate::chat::{ConversationId, FileState};
 
     let long_name = "Maximiliana Wolfeschlegelsteinhausen-Bergedorf of Somewhere";
@@ -839,6 +839,21 @@ fn awkward_chats() -> crate::chat::ChatState {
     t.send(long_name, 1, "line one\n\nline two\n", pics, None);
     t.send(long_name, 1, "", vec![photo(9, 0, 0, FileState::Failed("no\nspace".into()))], None);
     t.send(ME, 1, "", vec![video(7, FileState::Remote)], None);
+    let wide = "W".repeat(110);
+    let files = vec![
+        file(30, &format!("{wide}.exe"), 1, FileState::Failed("no\nspace".into())),
+        file(31, &wide, u64::MAX, FileState::Downloading { received: 5 }),
+        file(32, &format!("a.{wide}"), 1, FileState::Waiting),
+        photo(9, 0, 0, ready()),
+        file(33, "", 1, FileState::Remote),
+    ];
+    let listed = t.send(long_name, 1, &word, files, None);
+    let q = t.quote(listed);
+    t.send(ME, 1, "", vec![file(34, &format!("{wide}.pdf"), 1 << 27, ready())], Some(q));
+    let named = t.say(ME, 1, "");
+    let mut q = t.quote(named);
+    (q.excerpt, q.attachment) = (format!("{wide}.pdf"), Some(call_proto::chat::AttachmentKind::File));
+    t.send(long_name, 1, "see", vec![], Some(q));
     t.system(1, &format!("{long_name} renamed the group to \"{}\"", "long title ".repeat(20)));
     let mut group = (*t.done(ConversationId::Group(demo::GROUP), &"Long group name ".repeat(8), &[(long_name, true), ("Bo", false)], 1234)).clone();
     group.has_older = true;
@@ -895,6 +910,59 @@ fn nothing_in_the_chats_runs_off_the_sides() {
                         assert!(cut.is_empty(), "call {in_call}, {sheet:?}, list {list} at {w}x{h}: cut off {cut:#?}");
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn files_in_a_chat_show_what_they_are_at_every_size() {
+    use super::chat::demo;
+    use crate::chat::ChatState;
+    use crate::config::ThemeMode;
+
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut rig = Rig::new(one_to_one());
+        rig.app.shared.state().phase = Phase::Idle;
+        rig.app.shared.state().call = None;
+        rig.app.shared.edit_config(|c| c.theme = theme);
+        let conv = demo::with_files();
+        rig.app.shared.chat.set_state(ChatState { conversations: vec![conv.clone()], error: None });
+        rig.app.show_for_test(false, None, &conv);
+        rig.app.active_sheet = ActiveSheet::None;
+        // Tall enough for the whole conversation.
+        for size in [kit::WINDOW_MIN, kit::WINDOW_SIZE, vec2(1000.0, 700.0)] {
+            rig.app.show_for_test(false, None, &conv);
+            rig.app.active_sheet = ActiveSheet::None;
+            let (texts, _) = rig.run(size, vec![]);
+            assert!(texts.iter().any(|(t, ..)| t.starts_with("Insurance") && t.ends_with(".pdf")), "the list: {texts:?}");
+
+            rig.app.show_for_test(false, Some(conv.id.clone()), &conv);
+            rig.app.active_sheet = ActiveSheet::None;
+            let size = vec2(size.x, 1700.0);
+            let (texts, _) = rig.run(size, vec![]);
+            let cut = cut_off(&texts, Rect::from_min_size(Pos2::ZERO, size + chrome_extra()));
+            assert!(cut.is_empty(), "at {size:?}: {cut:#?}");
+            let shown = |start: &str, end: &str| {
+                let found = texts.iter().filter(|(t, ..)| t.starts_with(start) && t.ends_with(end)).count();
+                assert!(found > 0, "no {start}…{end} at {size:?}: {texts:#?}");
+                found
+            };
+            assert_eq!(shown("Cabin booking", ".pdf"), 2, "the file and its quote");
+            shown("Packing list", ".xlsx");
+            shown("holiday-photo", ".exe");
+            shown("Insurance", ".pdf");
+            // Ten files waiting to be sent, and the box and its buttons still in place.
+            let names = (0..10).map(|n| format!("x/Report {n} with a name of some length, final.pdf").into());
+            rig.app.attach_for_test(conv.id.clone(), names.collect());
+            let small = vec2(size.x, kit::WINDOW_MIN.y);
+            let (texts, _) = rig.run(small, vec![]);
+            let cut = cut_off(&texts, Rect::from_min_size(Pos2::ZERO, small + chrome_extra()));
+            assert!(cut.is_empty(), "chips at {small:?}: {cut:#?}");
+            assert!(texts.iter().any(|(t, ..)| t.starts_with("Report 0") && t.ends_with(".pdf")));
+            rig.app.attach_for_test(conv.id.clone(), vec![]);
+            for line in ["39% of 180 MB", "Waiting · 41.0 MB", "Failed · 3 KB", "9.0 MB"] {
+                shown(line, line);
             }
         }
     }

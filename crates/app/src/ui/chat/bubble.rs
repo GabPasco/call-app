@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use call_proto::chat::{AttachmentKind, BlobHash, MessageId, ReplyRef};
+use call_proto::chat::{Attachment, AttachmentKind, BlobHash, MessageId, ReplyRef};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{
@@ -15,8 +15,8 @@ use eframe::egui::{
 };
 
 use super::media::{self, CellAction, Images};
-use super::text;
 use super::thread::Row;
+use super::{file, text};
 use crate::chat::{AttachmentView, Conversation, ConversationId, Delivery, FileState, Message, MessageBody};
 use crate::ui::kit::{self, Palette, Tone};
 use crate::ui::widgets::{self, Icon};
@@ -26,7 +26,7 @@ pub const SIDE: f32 = 14.0;
 /// Widest a bubble gets in a big window.
 const MAX_W: f32 = 440.0;
 const PAD: Vec2 = vec2(11.0, 7.0);
-/// Padding around pictures, tighter than around text.
+/// Padding around pictures and files, tighter than around text.
 const MEDIA_PAD: f32 = 4.0;
 const AVATAR_D: f32 = 28.0;
 /// Next to a bubble, for the reply button that shows on hover.
@@ -148,6 +148,7 @@ struct Bubble {
     avatar: Option<Pos2>,
     name: Option<Line>,
     quote: Option<Quote>,
+    /// Where each attachment goes.
     media: Vec<Rect>,
     text: Option<Line>,
     meta: Meta,
@@ -186,9 +187,9 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, body: &Body, row: 
     let max_bubble = (width - gutter - ACTION_W).min(MAX_W);
     let max_inner = max_bubble - 2.0 * PAD.x;
     let refs: Vec<_> = attachments.iter().map(|a| &a.meta).collect();
-    let pictures = (!refs.is_empty()).then(|| media::grid(&refs, max_bubble - 2.0 * MEDIA_PAD));
-    // Text under pictures is as wide as they are.
-    let max_inner = pictures.as_ref().map_or(max_inner, |(_, s)| s.x + 2.0 * (MEDIA_PAD - PAD.x));
+    let shown = (!refs.is_empty()).then(|| file::arrange(&refs, max_bubble - 2.0 * MEDIA_PAD));
+    // Text under pictures and files is as wide as they are.
+    let max_inner = shown.as_ref().map_or(max_inner, |(_, s)| s.x + 2.0 * (MEDIA_PAD - PAD.x));
 
     let text_g = (!body.text.is_empty()).then(|| p.layout_job(text_job(pal, body, max_inner)));
     let name = (theirs_in_group && row.first).then(|| {
@@ -206,7 +207,8 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, body: &Body, row: 
         }
         Delivery::Delivered => Some(Icon::Check),
     };
-    let on_picture = text_g.is_none() && pictures.is_some();
+    let only_pictures = refs.iter().all(|a| a.kind != AttachmentKind::File);
+    let on_picture = text_g.is_none() && shown.is_some() && only_pictures;
     let time = p.layout_no_wrap(when, FontId::proportional(10.5), Color32::PLACEHOLDER);
     let meta_size = vec2(time.size().x + if icon.is_some() { 15.0 } else { 0.0 }, time.size().y);
 
@@ -218,7 +220,7 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, body: &Body, row: 
         let joined = last + 10.0 + meta_size.x;
         meta_on_own_line = joined > max_inner;
         inner_w = inner_w.max(g.size().x).max(if meta_on_own_line { meta_size.x } else { joined });
-    } else if pictures.is_none() {
+    } else if shown.is_none() {
         inner_w = inner_w.max(meta_size.x);
     }
     let quote_parts = reply_to.as_ref().map(|r| quote_lines(p, look, r, max_inner - 20.0));
@@ -226,7 +228,7 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, body: &Body, row: 
         let w = n.size().x.max(b.size().x + if icon.is_some() { 18.0 } else { 0.0 });
         inner_w = inner_w.max((w + 20.0).max(120.0_f32.min(max_inner)));
     }
-    if let Some((_, s)) = &pictures {
+    if let Some((_, s)) = &shown {
         inner_w = s.x + 2.0 * (MEDIA_PAD - PAD.x);
     }
     let bubble_w = (inner_w + 2.0 * PAD.x).ceil();
@@ -255,13 +257,15 @@ pub fn lay_out(p: &egui::Painter, look: &Look, msg: &Message, body: &Body, row: 
         }
     });
     let mut cells = Vec::new();
-    if let Some((rects, size)) = pictures {
+    if let Some((rects, size)) = shown {
         if name.is_none() && quote.is_none() {
             y = top + MEDIA_PAD;
         }
         let at = vec2(left + MEDIA_PAD, y);
         cells = rects.into_iter().map(|r| r.translate(at)).collect();
         y += size.y + if text_g.is_some() { 6.0 } else { MEDIA_PAD };
+        // Under files there is no picture to put the time on.
+        meta_on_own_line |= text_g.is_none() && !on_picture;
     }
     let text = text_g.map(|g| {
         let at = pos2(x, y);
@@ -328,17 +332,18 @@ pub fn quote_lines(
         color,
         width,
     ));
-    let icon = reply.attachment.map(|k| match k {
-        AttachmentKind::Image => Icon::Photo,
-        AttachmentKind::Video => Icon::Film,
-    });
+    let icon = reply.attachment.map(file::kind_icon);
     let excerpt = text::one_liner(&reply.excerpt);
     let line = match reply.attachment {
         Some(kind) if excerpt.is_empty() => text::kind_word(kind).to_string(),
         _ => excerpt,
     };
     let w = width - if icon.is_some() { 18.0 } else { 0.0 };
-    let body = p.layout_job(kit::one_line(&line, FontId::proportional(12.5), pal.weak, w));
+    let body = match reply.attachment {
+        // Most likely its name.
+        Some(AttachmentKind::File) => file::name_line(p, &line, 12.5, pal.weak, w),
+        _ => p.layout_job(kit::one_line(&line, FontId::proportional(12.5), pal.weak, w)),
+    };
     (name, body, icon)
 }
 
@@ -351,8 +356,8 @@ pub enum Act {
     View(MessageId, usize),
     Download(BlobHash),
     CancelDownload(BlobHash),
-    SaveAs { path: PathBuf, name: String },
-    CopyFile(PathBuf),
+    SaveAs(PathBuf, Attachment),
+    CopyFile(PathBuf, Attachment),
     CopyText(String),
     OpenLink(String),
     Delete(MessageId),
@@ -410,7 +415,7 @@ pub fn paint(
     let who = if msg.mine { "You".to_string() } else { text::one_liner(&msg.author_name) };
     resp.widget_info(|| {
         let what = if body.text.is_empty() {
-            text::attachments_label(&text::attachment_kinds(msg))
+            text::attachments_label(attachments)
         } else {
             body.text.clone()
         };
@@ -468,12 +473,20 @@ pub fn paint(
     // The attachment the menu is about: the one right-clicked, else the first.
     let target_id = id.with("menu_target");
     for (i, (r, att)) in b.media.iter().zip(attachments).enumerate() {
-        let cr = media::cell(ui, pal, px.images, r.translate(at), cell_radius(&b.media, i), att, id.with(("cell", i)));
+        let (r, radius, id) = (r.translate(at), cell_radius(&b.media, i), id.with(("cell", i)));
+        let is_file = att.meta.kind == AttachmentKind::File;
+        let cr = if is_file {
+            file::row(ui, pal, r, radius, att, id)
+        } else {
+            media::cell(ui, pal, px.images, r, radius, att, id)
+        };
         if cr.clicked() {
-            px.acts.push(match media::cell_action(&att.state) {
-                CellAction::Open => Act::View(msg.id, i),
-                CellAction::Download => Act::Download(att.meta.hash),
-                CellAction::Cancel => Act::CancelDownload(att.meta.hash),
+            px.acts.push(match (media::cell_action(&att.state), &att.state) {
+                // Files aren't opened from here: what they do is for the user to judge.
+                (CellAction::Open, FileState::Ready(path)) if is_file => Act::SaveAs(path.clone(), att.meta.clone()),
+                (CellAction::Open, _) => Act::View(msg.id, i),
+                (CellAction::Download, _) => Act::Download(att.meta.hash),
+                (CellAction::Cancel, _) => Act::CancelDownload(att.meta.hash),
             });
         }
         if cr.secondary_clicked() {
@@ -522,7 +535,7 @@ pub fn paint(
     menu(look, px, msg, body, attachments, &resp, target_id);
 }
 
-/// The corners of a grid follow the bubble's; where pictures meet they're tight.
+/// The corners of the attachments follow the bubble's; where they meet they're tight.
 fn cell_radius(cells: &[Rect], i: usize) -> CornerRadius {
     let all = cells.iter().copied().reduce(Rect::union).unwrap_or(Rect::NOTHING);
     let r = cells[i];
@@ -605,12 +618,16 @@ fn menu(
             let kind = text::kind_word(att.meta.kind).to_lowercase();
             match &att.state {
                 FileState::Ready(path) => {
-                    let show = if att.meta.kind == AttachmentKind::Video { Icon::Play } else { Icon::Photo };
-                    pick(ui, show, &format!("Open {kind}"), Act::View(msg.id, i));
+                    if let Some(show) = match att.meta.kind {
+                        AttachmentKind::Image => Some(Icon::Photo),
+                        AttachmentKind::Video => Some(Icon::Play),
+                        AttachmentKind::File => None,
+                    } {
+                        pick(ui, show, &format!("Open {kind}"), Act::View(msg.id, i));
+                    }
                     ui.add_enabled_ui(!file_busy, |ui| {
-                        pick(ui, Icon::Copy, &format!("Copy {kind}"), Act::CopyFile(path.clone()));
-                        let name = att.meta.name.clone();
-                        pick(ui, Icon::Download, "Save as…", Act::SaveAs { path: path.clone(), name });
+                        pick(ui, Icon::Copy, &format!("Copy {kind}"), Act::CopyFile(path.clone(), att.meta.clone()));
+                        pick(ui, Icon::Download, "Save as…", Act::SaveAs(path.clone(), att.meta.clone()));
                     });
                 }
                 state => match media::cell_action(state) {

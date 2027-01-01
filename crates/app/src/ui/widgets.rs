@@ -54,6 +54,7 @@ pub enum Icon {
     Trash,
     Photo,
     Film,
+    File,
 }
 
 /// Points on a circle, angles in degrees, counter-clockwise from +x (y up).
@@ -338,6 +339,13 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Film => {
             rect_stroke(0.08, 0.22, 0.66, 0.78, 0.10);
             line(&[(0.66, 0.44), (0.92, 0.28), (0.92, 0.72), (0.66, 0.56)]);
+        }
+        Icon::File => {
+            // A page with its corner folded, and two lines on it.
+            line(&[(0.58, 0.09), (0.20, 0.09), (0.20, 0.91), (0.80, 0.91), (0.80, 0.31), (0.58, 0.09)]);
+            line(&[(0.58, 0.09), (0.58, 0.31), (0.80, 0.31)]);
+            line(&[(0.35, 0.53), (0.65, 0.53)]);
+            line(&[(0.35, 0.71), (0.65, 0.71)]);
         }
     }
 }

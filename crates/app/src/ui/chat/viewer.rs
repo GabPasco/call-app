@@ -13,7 +13,7 @@ use eframe::egui_wgpu::RenderState;
 use super::media::{self, CellAction, Picture};
 use super::text;
 use crate::attach::ClipPlayer;
-use crate::chat::{AttachmentView, ChatCommand, Conversation, ConversationId, FileState, Message, MessageBody};
+use crate::chat::{AttachmentView, ChatCommand, Conversation, ConversationId, FileState, Message};
 use crate::ui::call_view::fit_size;
 use crate::ui::kit::{self, Palette, Tone};
 use crate::ui::video::RemoteVideo;
@@ -112,20 +112,10 @@ fn items(conv: &Conversation) -> Vec<Item> {
     conv.messages
         .iter()
         .flat_map(|m| {
-            let n = match &m.body {
-                MessageBody::User { attachments, .. } => attachments.len(),
-                MessageBody::System(_) => 0,
-            };
-            (0..n).map(|i| (m.id, i))
+            let shown = |a: &AttachmentView| a.meta.kind != AttachmentKind::File;
+            text::attachments(m).iter().enumerate().filter(move |(_, a)| shown(a)).map(|(i, _)| (m.id, i))
         })
         .collect()
-}
-
-fn attachment(msg: &Message, i: usize) -> Option<&AttachmentView> {
-    match &msg.body {
-        MessageBody::User { attachments, .. } => attachments.get(i),
-        MessageBody::System(_) => None,
-    }
 }
 
 /// The size a preview is shown at: as wide as its sender says the picture is, in the
@@ -156,7 +146,7 @@ impl App {
         };
         let (id, index) = all[at];
         let Some(msg) = conv.messages.iter().find(|m| m.id == id) else { return };
-        let Some(att) = attachment(msg, index) else { return };
+        let Some(att) = text::attachments(msg).get(index) else { return };
 
         let bounds = kit::sheet_bounds(ctx);
         let modal_id = egui::Id::unique("media_viewer");
@@ -387,10 +377,10 @@ impl App {
                 let busy = self.chat.file_job.loading;
                 ui.add_enabled_ui(!busy, |ui| {
                     if kit::round(ui, pal, Icon::Copy, Tone::Ghost, 34.0, "Copy", 0.0).clicked() {
-                        self.copy_file(&ctx, path.clone());
+                        self.copy_file(&ctx, path.clone(), &att.meta);
                     }
                     if kit::round(ui, pal, Icon::Download, Tone::Ghost, 34.0, "Save as…", 0.0).clicked() {
-                        self.save_file(&ctx, path, att.meta.name.clone());
+                        self.save_file(&ctx, path, &att.meta);
                     }
                 });
             }

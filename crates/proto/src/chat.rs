@@ -63,6 +63,8 @@ pub enum ChatTarget {
 pub enum AttachmentKind {
     Image,
     Video,
+    /// Anything else, shown by its name only.
+    File,
 }
 
 /// An attachment's description. Its bytes are fetched separately by `hash`.
@@ -73,12 +75,12 @@ pub struct Attachment {
     pub size: u64,
     /// File name as the author had it. Untrusted: sanitize before touching the disk.
     pub name: String,
-    /// Display size in pixels (orientation applied).
+    /// Display size in pixels (orientation applied); 0 for files.
     pub width: u32,
     pub height: u32,
-    /// 0 for images.
+    /// 0 for images and files.
     pub duration_ms: u64,
-    /// Small JPEG preview (at most [`MAX_THUMB_LEN`]); may be empty.
+    /// Small JPEG preview (at most [`MAX_THUMB_LEN`]); may be empty, and is always for files.
     pub thumb: Vec<u8>,
 }
 
@@ -217,6 +219,14 @@ impl Attachment {
     /// See [`ChatFrame::checked`].
     pub fn checked(mut self) -> Result<Self> {
         ensure!((1..=MAX_ATTACHMENT_BYTES).contains(&self.size), "bad attachment size: {} bytes", self.size);
+        ensure!(self.thumb.len() <= MAX_THUMB_LEN, "thumbnail too large: {} bytes", self.thumb.len());
+        self.name = clean_label(&self.name, MAX_FILE_NAME_LEN);
+        if self.kind == AttachmentKind::File {
+            // It has none of this, whatever its sender says.
+            (self.width, self.height, self.duration_ms) = (0, 0, 0);
+            self.thumb.clear();
+            return Ok(self);
+        }
         let dimensions = 1..=MAX_MEDIA_DIMENSION;
         ensure!(
             dimensions.contains(&self.width) && dimensions.contains(&self.height),
@@ -224,11 +234,9 @@ impl Attachment {
             self.width,
             self.height
         );
-        ensure!(self.thumb.len() <= MAX_THUMB_LEN, "thumbnail too large: {} bytes", self.thumb.len());
-        self.name = clean_label(&self.name, MAX_FILE_NAME_LEN);
         self.duration_ms = match self.kind {
-            AttachmentKind::Image => 0,
             AttachmentKind::Video => self.duration_ms.min(MAX_MEDIA_DURATION_MS),
+            _ => 0,
         };
         Ok(self)
     }
@@ -307,13 +315,25 @@ mod tests {
         }
     }
 
+    fn file() -> Attachment {
+        Attachment {
+            kind: AttachmentKind::File,
+            name: "notes.tar.gz".into(),
+            width: 0,
+            height: 0,
+            duration_ms: 0,
+            thumb: vec![],
+            ..attachment()
+        }
+    }
+
     fn message() -> WireMessage {
         WireMessage {
             id: [1; 16],
             target: ChatTarget::Group([2; 16]),
             sent_at_ms: 1_700_000_000_000,
             text: "olá\nmundo 👋".into(),
-            attachments: vec![attachment()],
+            attachments: vec![attachment(), file()],
             reply_to: Some(ReplyRef {
                 id: [3; 16],
                 author: id(4),
@@ -430,6 +450,17 @@ mod tests {
     }
 
     #[test]
+    fn a_file_has_no_picture_whatever_its_sender_says() {
+        let claims = Attachment { width: u32::MAX, height: 7, duration_ms: 9, thumb: vec![1; 50], ..file() };
+        assert_eq!(claims.checked().unwrap(), file());
+        // The other kinds still need their size.
+        for kind in [AttachmentKind::Image, AttachmentKind::Video] {
+            assert!(Attachment { kind, ..file() }.checked().is_err(), "{kind:?}");
+        }
+        assert_eq!(postcard::to_stdvec(&AttachmentKind::File).unwrap(), [2]);
+    }
+
+    #[test]
     fn frames_out_of_bounds_are_rejected_both_ways() {
         let with = |change: &dyn Fn(&mut WireMessage)| {
             let mut m = message();
@@ -453,6 +484,9 @@ mod tests {
             with(&|m| m.attachments[0].width = 0),
             with(&|m| m.attachments[0].height = u32::MAX),
             with(&|m| m.attachments[0].thumb = vec![0; MAX_THUMB_LEN + 1]),
+            with(&|m| m.attachments[1].size = 0),
+            with(&|m| m.attachments[1].size = MAX_ATTACHMENT_BYTES + 1),
+            with(&|m| m.attachments[1].thumb = vec![0; MAX_THUMB_LEN + 1]),
             with(&|m| m.reply_to.as_mut().unwrap().author = "é".repeat(32)),
             with_group(&|g| {
                 g.members = (0..=MAX_GROUP_MEMBERS as u8)

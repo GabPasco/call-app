@@ -1,9 +1,10 @@
 //! One conversation: its header, the messages and what can be done with them.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use call_proto::chat::GroupId;
+use call_proto::chat::{Attachment, GroupId};
 use eframe::egui::{
     self, Align, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Role, Sense, Stroke, Ui, UiBuilder,
     Vec2, WidgetInfo, pos2, vec2,
@@ -419,8 +420,8 @@ impl App {
             }
             Act::Download(hash) => self.send_chat(ChatCommand::Download(hash)),
             Act::CancelDownload(hash) => self.send_chat(ChatCommand::CancelDownload(hash)),
-            Act::SaveAs { path, name } => self.save_file(ctx, path, name),
-            Act::CopyFile(path) => self.copy_file(ctx, path),
+            Act::SaveAs(path, meta) => self.save_file(ctx, path, &meta),
+            Act::CopyFile(path, meta) => self.copy_file(ctx, path, &meta),
             Act::CopyText(t) => {
                 ctx.copy_text(t);
                 self.shared.notify(NoticeKind::Info, "Copied");
@@ -433,17 +434,21 @@ impl App {
         ctx.request_repaint();
     }
 
-    pub(super) fn save_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf, name: String) {
-        self.chat.file_job.start(ctx, move || match attach::save_as(&path, &name) {
+    pub(super) fn save_file(&mut self, ctx: &egui::Context, path: PathBuf, meta: &Attachment) {
+        let (name, kind) = (meta.name.clone(), meta.kind);
+        self.chat.file_job.start(ctx, move || match attach::save_as(&path, &name, kind) {
             Ok(true) => Ok("Saved"),
             Ok(false) => Ok(""),
             Err(e) => Err(format!("Couldn't save the file: {e:#}")),
         });
     }
 
-    pub(super) fn copy_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+    pub(super) fn copy_file(&mut self, ctx: &egui::Context, path: PathBuf, meta: &Attachment) {
+        let (name, kind) = (meta.name.clone(), meta.kind);
         self.chat.file_job.start(ctx, move || {
-            crate::desktop::clipboard::copy_file(&path)
+            attach::copy_out(&path, &name, kind)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|copy| crate::desktop::clipboard::copy_file(&copy))
                 .map(|()| "Copied. Paste it in any app or chat.")
                 .map_err(|e| format!("Couldn't copy the file: {e}"))
         });
@@ -515,7 +520,7 @@ pub(super) fn drop_overlay(ui: &Ui, pal: &Palette, area: Rect, label: &str) {
     let c = r.center();
     p.circle_filled(c - vec2(0.0, 18.0), 26.0, kit::mix(pal.surface, pal.accent, 0.18));
     let icon = Rect::from_center_size(c - vec2(0.0, 18.0), Vec2::splat(24.0));
-    crate::ui::widgets::paint_icon(p, icon, Icon::Photo, pal.accent_text);
+    crate::ui::widgets::paint_icon(p, icon, Icon::Attach, pal.accent_text);
     p.text(c + vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, label, FontId::proportional(15.0), pal.text);
 }
 

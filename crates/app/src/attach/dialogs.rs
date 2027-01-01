@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-/// Ask for images and videos to attach; empty when cancelled.
+/// Ask for files to attach; empty when cancelled.
 pub(super) fn open() -> Result<Vec<PathBuf>> {
     #[cfg(windows)]
     {
@@ -15,8 +15,9 @@ pub(super) fn open() -> Result<Vec<PathBuf>> {
     anyhow::bail!("Choosing files isn't supported on this platform yet. Drop them on the window instead")
 }
 
-/// Ask where to save a file with one of `extensions`; `None` when cancelled.
-pub(super) fn save(name: &str, extensions: &[&'static str]) -> Result<Option<PathBuf>> {
+/// Ask where to save a file with one of `extensions` (none: it has no extension); `None`
+/// when cancelled.
+pub(super) fn save(name: &str, extensions: &[String]) -> Result<Option<PathBuf>> {
     #[cfg(windows)]
     {
         let (name, extensions) = (name.to_string(), extensions.to_vec());
@@ -33,7 +34,7 @@ pub(super) fn save(name: &str, extensions: &[&'static str]) -> Result<Option<Pat
 mod win {
     use std::path::PathBuf;
 
-    use anyhow::{Context as _, Result, anyhow};
+    use anyhow::{Result, anyhow};
     use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -82,7 +83,7 @@ mod win {
         }
     }
 
-    fn patterns(extensions: &[&str]) -> HSTRING {
+    fn patterns<S: std::fmt::Display>(extensions: &[S]) -> HSTRING {
         extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";").into()
     }
 
@@ -120,11 +121,10 @@ mod win {
             dialog.SetOptions(
                 dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
             )?;
-            dialog.SetTitle(&HSTRING::from("Send images and videos"))?;
+            dialog.SetTitle(&HSTRING::from("Send files"))?;
             let filters = [
+                ("All files".into(), "*.*".into()),
                 ("Images and videos".into(), patterns(&[IMAGE_EXTENSIONS, VIDEO_EXTENSIONS].concat())),
-                ("Images".into(), patterns(IMAGE_EXTENSIONS)),
-                ("Videos".into(), patterns(VIDEO_EXTENSIONS)),
             ];
             if !show(&dialog.cast()?, &filters)? {
                 return Ok(Vec::new());
@@ -134,15 +134,18 @@ mod win {
         }
     }
 
-    pub(super) fn save(name: &str, extensions: &[&str]) -> Result<Option<PathBuf>> {
+    pub(super) fn save(name: &str, extensions: &[String]) -> Result<Option<PathBuf>> {
         // SAFETY: COM calls on objects made here, on an initialized thread.
         unsafe {
             let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
             dialog.SetFileName(&HSTRING::from(name))?;
-            let usual = extensions.first().context("no extension")?;
-            dialog.SetDefaultExtension(&HSTRING::from(*usual))?;
-            let filters = [(HSTRING::from(format!("{} file", usual.to_uppercase())), patterns(extensions))];
+            let mut filters = Vec::new();
+            if let Some(usual) = extensions.first() {
+                dialog.SetDefaultExtension(&HSTRING::from(usual))?;
+                filters.push((HSTRING::from(format!("{} file", usual.to_uppercase())), patterns(extensions)));
+            }
+            filters.push(("All files".into(), "*.*".into()));
             if !show(&dialog.cast()?, &filters)? {
                 return Ok(None);
             }

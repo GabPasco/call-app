@@ -323,11 +323,16 @@ fn prepare(path: &Path) -> Result<Attachment> {
             std::thread::sleep(Duration::from_millis(ms));
         }
     }
-    if name.ends_with(".txt") {
-        bail!("not an image or video");
+    if bytes.is_empty() {
+        bail!("it's empty");
     }
+    let kind = match &name {
+        n if n.contains(".mp4") => AttachmentKind::Video,
+        n if n.contains(".png") => AttachmentKind::Image,
+        _ => AttachmentKind::File,
+    };
     Ok(Attachment {
-        kind: if name.contains(".mp4") { AttachmentKind::Video } else { AttachmentKind::Image },
+        kind,
         hash: Sha256::digest(&bytes).into(),
         size: bytes.len() as u64,
         name,
@@ -1559,7 +1564,7 @@ async fn attachments_arrive_by_themselves_or_on_request() {
     let (a, b) = (direct(ANA), direct(BOB));
     // The text typed after a picture stays after it, and a bad file costs only itself.
     let image = ana.put("my cat.png.exe", b"meow");
-    let junk = ana.put("notes.txt", b"text");
+    let junk = ana.put("notes.txt", b"");
     ana.send(&b, "look", &[image, junk]);
     ana.say(&b, "nice?");
     bob.reads(&a, &["Ana: look", "Ana: nice?"]).await;
@@ -1596,6 +1601,74 @@ async fn attachments_arrive_by_themselves_or_on_request() {
     assert_eq!(bob.file(&a), Some(FileState::Remote));
     bob.cmd(ChatCommand::Download(Sha256::digest(&big).into()));
     bob.until("the film", |_| matches!(bob.file(&a), Some(FileState::Ready(_)))).await;
+}
+
+/// A program, a file without an extension and one with a name meant to fool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_kind_of_file_arrives_and_is_stored_harmless() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let bob = App::start(&net, BOB, &[ANA]);
+    let (a, b) = (direct(ANA), direct(BOB));
+    let attachments = |app: &App, id: &ConversationId| match &app.last(id).body {
+        MessageBody::User { attachments, .. } => attachments.clone(),
+        MessageBody::System(_) => vec![],
+    };
+    let here = |app: &App, id: &ConversationId, n: usize| {
+        let all = attachments(app, id);
+        all.len() == n && all.iter().all(|a| matches!(a.state, FileState::Ready(_)))
+    };
+    let stored = |v: &AttachmentView| match &v.state {
+        FileState::Ready(path) => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let long = format!("{}.tar.gz", "backup ".repeat(20).trim_end());
+    let sent: [(&str, &[u8]); 4] =
+        [("setup.exe", b"MZ"), ("Makefile", b"all:"), (&long, b"\x1f\x8b"), ("again.exe", b"MZ")];
+    let paths: Vec<_> = sent.iter().map(|(name, bytes)| ana.put(name, bytes)).collect();
+    ana.send(&b, "", &paths);
+    bob.until("the files", |s| s.conversation(&a).is_some() && here(&bob, &a, 4)).await;
+    let got = attachments(&bob, &a);
+    for (v, (name, bytes)) in got.iter().zip(&sent) {
+        assert_eq!((v.meta.kind, v.meta.width, v.meta.thumb.len()), (AttachmentKind::File, 0, 0));
+        assert!(v.meta.name.starts_with(&name[..8]), "{}", v.meta.name);
+        assert_eq!(v.meta.name.rsplit('.').next(), name.rsplit('.').next());
+        let path = stored(v);
+        assert_eq!(std::fs::read(&path).unwrap(), *bytes);
+        assert_eq!(path.extension().unwrap(), "bin", "nothing runs from our storage");
+    }
+    // The same bytes under two names are one file.
+    assert_eq!(stored(&got[0]), stored(&got[3]));
+    assert_eq!(bob.stored_files().len(), 3);
+
+    // A reply to a file names it.
+    let original = bob.last(&a).id;
+    let text = "what is this?".to_string();
+    bob.cmd(ChatCommand::Send { to: a.clone(), text, files: vec![], reply_to: Some(original) });
+    ana.until("the reply", |_| ana.lines(&b).len() == 2).await;
+    let MessageBody::User { reply_to: Some(quote), .. } = &ana.last(&b).body else { panic!() };
+    assert_eq!((quote.excerpt.as_str(), quote.attachment), ("setup.exe", Some(AttachmentKind::File)));
+
+    // The same bytes again, said to be a photo: no second copy, and both stay after a restart.
+    ana.send(&b, "", &[ana.put("program.png", b"MZ")]);
+    bob.until("the photo", |_| bob.lines(&a).len() == 3 && here(&bob, &a, 1)).await;
+    assert_eq!(attachments(&bob, &a)[0].meta.kind, AttachmentKind::Image);
+    assert_eq!(bob.stored_files().len(), 3);
+    let bob = App::offline(&net, BOB, &[ANA], bob.stop().await);
+    bob.until("the history", |s| s.conversation(&a).is_some() && here(&bob, &a, 1)).await;
+    assert_eq!(bob.stored_files().len(), 3);
+
+    // A file goes with the last message that has it.
+    let ids: Vec<_> = bob.state().conversation(&a).unwrap().messages.iter().map(|m| m.id).collect();
+    let delete = |id| bob.cmd(ChatCommand::DeleteMessage { conversation: a.clone(), id });
+    delete(ids[0]);
+    bob.until("one less", |_| bob.lines(&a).len() == 2).await;
+    a_while().await;
+    assert_eq!(bob.stored_files().len(), 1);
+    delete(ids[2]);
+    bob.until("none", |_| bob.lines(&a).len() == 1).await;
+    a_while().await;
+    assert!(bob.stored_files().is_empty(), "{:?}", bob.stored_files());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

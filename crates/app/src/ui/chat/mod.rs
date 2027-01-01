@@ -1,5 +1,5 @@
 //! Chat screens: the conversation list, a conversation, the group sheets and the
-//! image/video viewer. Draws [`crate::chat::ChatState`], sends [`crate::chat::ChatCommand`]s.
+//! viewer for images and videos. Draws [`crate::chat::ChatState`], sends [`crate::chat::ChatCommand`]s.
 //!
 //! Out of a call the chat is a page like Home. In a call it opens next to the call
 //! board, or in its place when the window is narrow; the call's header, notices and
@@ -12,6 +12,7 @@ mod conversation;
 pub(super) mod demo;
 #[cfg(test)]
 mod e2e;
+mod file;
 #[cfg(test)]
 mod fixtures;
 mod group;
@@ -27,6 +28,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[cfg(test)]
+use call_proto::chat::AttachmentKind;
 use call_proto::chat::MessageId;
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, Stroke, Ui, UiBuilder, vec2};
 use eframe::egui_wgpu::RenderState;
@@ -475,6 +478,11 @@ fn centered_line(ui: &Ui, pal: &Palette, center: Pos2, line: &str, width: f32) {
 
 #[cfg(test)]
 impl App {
+    /// Have `files` and nothing else in what is being written in a conversation.
+    pub(super) fn attach_for_test(&mut self, id: ConversationId, files: Vec<PathBuf>) {
+        self.chat.drafts.insert(id, composer::Draft { files, ..Default::default() });
+    }
+
     /// Put a conversation (or the list) on screen, with the sheets set up for it.
     pub(super) fn show_for_test(&mut self, in_call: bool, id: Option<ConversationId>, sheets_for: &Conversation) {
         self.chat.current = id;
@@ -482,9 +490,12 @@ impl App {
         if let ConversationId::Group(g) = sheets_for.id {
             self.open_group_info(g, sheets_for);
         }
-        let newest = sheets_for.messages.iter().rev().find(|m| !text::attachment_kinds(m).is_empty());
-        if let Some(m) = newest {
-            self.chat.viewer.show(sheets_for.id.clone(), m.id, 0);
+        let newest = sheets_for.messages.iter().rev().find_map(|m| {
+            let i = text::attachments(m).iter().position(|a| a.meta.kind != AttachmentKind::File)?;
+            Some((m.id, i))
+        });
+        if let Some((id, i)) = newest {
+            self.chat.viewer.show(sheets_for.id.clone(), id, i);
         }
     }
 }

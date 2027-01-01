@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use call_proto::chat::{MAX_ATTACHMENTS, MAX_CHAT_TEXT_LEN, MessageId, ReplyRef};
+use call_proto::chat::{AttachmentKind, MAX_ATTACHMENTS, MAX_CHAT_TEXT_LEN, MessageId, ReplyRef};
 use eframe::egui::{
     self, Color32, CornerRadius, Event, FontId, Key, KeyboardShortcut, Margin, Modifiers, Rect,
     RichText, Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
@@ -44,26 +44,33 @@ impl Draft {
 
     /// Attach what can be attached; what to tell the user about the rest.
     pub fn add_files(&mut self, paths: Vec<PathBuf>) -> Option<String> {
-        let (good, bad): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_media(p));
-        let room = MAX_ATTACHMENTS.saturating_sub(self.files.len());
-        let too_many = good.len() > room;
-        self.files.extend(good.into_iter().take(room));
-        if too_many {
-            Some(format!("A message can have up to {MAX_ATTACHMENTS} files. Send the rest in another one."))
-        } else if !bad.is_empty() {
-            Some("Only photos and videos can be sent.".into())
-        } else {
-            None
+        let mut refused = Vec::new();
+        for path in paths {
+            // One look at each file's entry. What only reading it can tell comes out when
+            // the message is sent.
+            if let Some(why) = std::fs::metadata(&path).ok().and_then(|m| attach::refusal(&m)) {
+                refused.push(format!("{}: {why}", file_name(&path)));
+            } else if self.files.len() < MAX_ATTACHMENTS {
+                self.files.push(path);
+            } else {
+                return Some(format!("A message can have up to {MAX_ATTACHMENTS} files. Send the rest in another one."));
+            }
+        }
+        match refused.as_slice() {
+            [] => None,
+            [one] => Some(format!("Couldn't attach {one}.")),
+            [first, ..] => Some(format!("Couldn't attach {} files. {first}.", refused.len())),
         }
     }
 }
 
-fn has_extension(path: &Path, list: &[&str]) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
+/// A file's name on one line.
+fn file_name(path: &Path) -> String {
+    text::one_liner(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
-fn is_media(path: &Path) -> bool {
-    has_extension(path, IMAGE_EXTENSIONS) || has_extension(path, VIDEO_EXTENSIONS)
+fn has_extension(path: &Path, list: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
 /// Notices a paste that egui has no text for. A copied picture comes as an event; for
@@ -174,11 +181,15 @@ impl App {
             draft.reply_to = None;
             return;
         };
-        let excerpt = match &msg.body {
+        let mut excerpt = match &msg.body {
             MessageBody::User { text, .. } => text::one_liner(text),
             MessageBody::System(_) => String::new(),
         };
-        let attachment = text::attachment_kinds(msg).first().copied();
+        let files = text::attachments(msg);
+        let attachment = files.first().map(|a| a.meta.kind);
+        if let (Some(AttachmentKind::File), true) = (attachment, excerpt.is_empty()) {
+            excerpt = super::file::shown_name(&files[0].meta);
+        }
         let quote = ReplyRef { id, author: msg.author.clone(), excerpt, attachment };
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
         // Our messages are marked `mine`, whatever id they carry.
@@ -209,15 +220,19 @@ impl App {
             return;
         }
         let mut remove = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (i, path) in draft.files.iter().enumerate() {
-                ui.push_id(i, |ui| {
-                    if self.file_chip(ui, pal, path) {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+        // Many files scroll rather than push the messages out of a small window.
+        egui::ScrollArea::vertical().id_salt("chips").max_height(2.5 * CHIP).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (i, path) in draft.files.iter().enumerate() {
+                    // Not in a `Ui` of its own, which wouldn't wrap.
+                    let id = ui.scope_id().with(("remove", i));
+                    if self.file_chip(ui, pal, path, id) {
                         remove = Some(i);
                     }
-                });
-            }
+                }
+            });
         });
         if let Some(i) = remove {
             draft.files.remove(i);
@@ -226,24 +241,38 @@ impl App {
     }
 
     /// One file; true when it was taken off.
-    fn file_chip(&mut self, ui: &mut Ui, pal: &Palette, path: &Path) -> bool {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CHIP), Sense::hover());
+    fn file_chip(&mut self, ui: &mut Ui, pal: &Palette, path: &Path, remove_id: egui::Id) -> bool {
+        let name = file_name(path);
+        let key = format!("draft:{}", path.display());
+        let image = has_extension(path, IMAGE_EXTENSIONS);
+        let picture = image.then(|| self.chat.images.file(ui.ctx(), &key, path, 160));
+        // By its name, as far as that goes: what it is gets decided when it's sent.
+        let plain = match picture {
+            Some(ImageState::Failed) => true,
+            Some(_) => false,
+            None => !has_extension(path, VIDEO_EXTENSIONS),
+        };
+        let size = if plain { vec2(super::file::chip_width(ui.painter(), &name).min(ui.max_rect().width()), CHIP) } else { Vec2::splat(CHIP) };
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let radius = CornerRadius::same(12);
         let p = ui.painter().clone();
         p.rect_filled(rect, radius, pal.raised);
-        let image = has_extension(path, IMAGE_EXTENSIONS);
-        let key = format!("draft:{}", path.display());
-        let picture = image.then(|| self.chat.images.file(ui.ctx(), &key, path, 160));
         match picture {
+            _ if plain => {
+                let size_id = egui::Id::unique(&key);
+                let bytes = ui.data_mut(|d| {
+                    *d.get_temp_mut_or_insert_with(size_id, || std::fs::metadata(path).map_or(0, |m| m.len()))
+                });
+                super::file::chip(ui, pal, rect, &name, bytes);
+            }
             Some(ImageState::Ready { texture, size }) => {
                 media::paint_picture(&p, rect, radius, texture, media::cover_uv(size, rect.size()));
             }
             _ => {
                 let icon = if image { Icon::Photo } else { Icon::Film };
-                let at = Rect::from_center_size(rect.center() - vec2(0.0, 6.0), Vec2::splat(20.0));
+                let at = Rect::from_center_size(rect.center() - vec2(9.0, 6.0), Vec2::splat(20.0));
                 widgets::paint_icon(&p, at, icon, pal.weak);
-                let g = p.layout_job(kit::one_line(&name, FontId::proportional(10.0), pal.weak, CHIP - 10.0));
+                let g = super::file::name_line(&p, &name, 10.0, pal.weak, CHIP - 10.0);
                 p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.bottom() - 17.0), g, pal.weak);
             }
         }
@@ -251,7 +280,7 @@ impl App {
         resp.on_hover_text(&name);
         let d = 20.0;
         let c = pos2(rect.right() - d / 2.0 - 3.0, rect.top() + d / 2.0 + 3.0);
-        let x = ui.interact(Rect::from_center_size(c, Vec2::splat(d)), ui.scope_id().with("remove"), Sense::click());
+        let x = ui.interact(Rect::from_center_size(c, Vec2::splat(d)), remove_id, Sense::click());
         x.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {name}")));
         kit::cursor_hand(ui, &x);
         let hov = kit::hover_t(ui, x.id, x.hovered());
@@ -324,7 +353,7 @@ impl App {
         };
         let attach = ui
             .add_enabled_ui(!self.chat.picking.loading && !full, |ui| {
-                kit::round(ui, pal, Icon::Attach, Tone::Plain, BUTTON_D, "Attach photos or videos", 0.0)
+                kit::round(ui, pal, Icon::Attach, Tone::Plain, BUTTON_D, "Attach files", 0.0)
             })
             .inner
             .on_disabled_hover_text(why);
@@ -443,6 +472,7 @@ pub(super) fn note(ui: &mut Ui, pal: &Palette, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use call_proto::chat::MAX_ATTACHMENT_BYTES;
 
     #[test]
     fn a_draft_is_ready_with_text_or_files_within_the_limit() {
@@ -462,12 +492,27 @@ mod tests {
     }
 
     #[test]
-    fn only_media_is_attached_and_only_so_many() {
+    fn any_file_is_attached_but_only_so_many() {
         let mut d = Draft::default();
         let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
-        assert_eq!(d.add_files(paths(&["a.PNG", "b.mp4"])), None);
-        assert!(d.add_files(paths(&["c.exe", "d", "e.jpg"])).unwrap().contains("photos and videos"));
-        assert_eq!(d.files, paths(&["a.PNG", "b.mp4", "e.jpg"]));
+        assert_eq!(d.add_files(paths(&["a.PNG", "b.mp4", "c.exe", "d"])), None);
+        assert_eq!(d.files, paths(&["a.PNG", "b.mp4", "c.exe", "d"]));
+        // What can't be sent is said at once, and doesn't keep the others out.
+        let dir = std::env::temp_dir().join(format!("call-app-draft-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Trip")).unwrap();
+        let file = |name: &str, len: u64| {
+            let path = dir.join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let (empty, big, good) = (file("empty.txt", 0), file("film.iso", MAX_ATTACHMENT_BYTES + 1), file("good.txt", 1));
+        let problem = d.add_files(vec![dir.join("Trip")]).unwrap();
+        assert_eq!(problem, "Couldn't attach Trip: it's a folder. Send its files, or a ZIP of it.");
+        assert_eq!(d.add_files(vec![empty.clone()]).unwrap(), "Couldn't attach empty.txt: it's empty.");
+        let problem = d.add_files(vec![big, empty, good.clone()]).unwrap();
+        assert!(problem.starts_with("Couldn't attach 2 files. film.iso: it's too large (201 MB)"), "{problem}");
+        assert_eq!(d.files[4..], [good]);
+        std::fs::remove_dir_all(dir).unwrap();
         let many: Vec<_> = (0..MAX_ATTACHMENTS).map(|i| PathBuf::from(format!("{i}.png"))).collect();
         assert!(d.add_files(many).unwrap().contains("up to"));
         assert_eq!(d.files.len(), MAX_ATTACHMENTS);

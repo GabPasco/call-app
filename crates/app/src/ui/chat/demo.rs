@@ -55,6 +55,16 @@ pub fn video(n: u8, state: FileState) -> AttachmentView {
     v
 }
 
+pub fn file(n: u8, name: &str, size: u64, state: FileState) -> AttachmentView {
+    let meta = Attachment {
+        kind: AttachmentKind::File,
+        size,
+        name: name.into(),
+        ..photo(n, 0, 0, FileState::Remote).meta
+    };
+    AttachmentView { meta, state }
+}
+
 pub fn ready() -> FileState {
     FileState::Ready("C:/chat/file".into())
 }
@@ -112,7 +122,7 @@ impl Talk {
         ReplyRef {
             id,
             author: m.author.clone(),
-            excerpt: text.clone(),
+            excerpt: if text.is_empty() { text::attachments_label(attachments) } else { text.clone() },
             attachment: attachments.first().map(|a| a.meta.kind),
         }
     }
@@ -200,6 +210,33 @@ pub fn group() -> Arc<Conversation> {
     );
     let people = [("Mira", true), ("Theo", true), ("Priya", false), ("Jonas", true)];
     t.done(ConversationId::Group(GROUP), "Lake weekend", &people, 0)
+}
+
+/// Files of every kind and in every state, alone and next to photos.
+pub fn with_files() -> Arc<Conversation> {
+    const MB: u64 = 1024 * 1024;
+    let mut t = Talk::new(base() - 60 * MINUTE, 300);
+    let pdf = t.send("Priya", 0, "", vec![file(20, "Cabin booking.pdf", 380_000, ready())], None);
+    let q = t.quote(pdf);
+    t.send(ME, 2, "Got it, thanks! Here's everything else for the trip", vec![], Some(q));
+    let mixed = vec![
+        photo(3, 1600, 1067, ready()),
+        photo(5, 1600, 1200, ready()),
+        file(21, "Packing list and shared costs for the lake weekend, final version 3.xlsx", 48_000, ready()),
+        file(22, "route.gpx", 912_000, ready()),
+    ];
+    t.send(ME, 1, "The route is for your watch", mixed, None);
+    let states = vec![
+        file(23, "holiday-photo.jpg-from-the-lake-with-everyone-in-it.exe", 9 * MB, FileState::Remote),
+        file(24, "Lake 4K footage.zip", 180 * MB, FileState::Downloading { received: 70 * MB }),
+        file(25, "songs.flac", 41 * MB, FileState::Waiting),
+        file(26, "README", 3_000, FileState::Failed("The sender couldn't provide this file.".into())),
+    ];
+    t.send("Priya", 6, "", states, None);
+    let tall = vec![file(27, "waiver.docx", 91_000, ready()), photo(4, 1067, 1600, ready())];
+    t.send("Priya", 3, "", tall, None);
+    t.send("Priya", 1, "", vec![file(28, "Insurance policy number 20261107 (signed copy).pdf", 2 * MB, ready())], None);
+    t.done(direct("Priya"), "Priya", &[("Priya", true)], 0)
 }
 
 pub fn state() -> ChatState {

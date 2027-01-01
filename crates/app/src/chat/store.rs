@@ -32,7 +32,6 @@ use sha2::{Digest, Sha256};
 
 use super::ConversationId;
 use super::group::{Departed, Group};
-use crate::attach::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
 use crate::config::{hex_decode, hex_encode};
 
 const LOG_MAGIC: &[u8; 8] = b"CALLCHT1";
@@ -605,7 +604,7 @@ fn load_files(
         match blob {
             Some((_, ext)) if ext == "part" => continue,
             Some((b, ext))
-                if b.refs.iter().any(|r| r.size == size) && is_media_extension(&ext) =>
+                if b.refs.iter().any(|r| r.size == size) && super::logic::is_our_extension(&ext) =>
             {
                 files.insert(b.hash, path);
                 continue;
@@ -616,10 +615,6 @@ fn load_files(
         let _ = fs::remove_file(&path);
     }
     Ok(files)
-}
-
-fn is_media_extension(ext: &str) -> bool {
-    IMAGE_EXTENSIONS.contains(&ext) || VIDEO_EXTENSIONS.contains(&ext)
 }
 
 // ---------------------------------------------------------------- the thread

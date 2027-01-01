@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use call_net::chat::{ChatQueueFull, ChatUnsupported, FetchError};
 use call_proto::chat::{
-    Attachment, BlobHash, CHAT_VERSION, ChatFrame, ChatTarget, GroupId, GroupInfo, GroupMember,
+    Attachment, AttachmentKind, BlobHash, CHAT_VERSION, ChatFrame, ChatTarget, GroupId, GroupInfo, GroupMember,
     MAX_ATTACHMENTS, MAX_GROUP_MEMBERS, MAX_REPLY_EXCERPT_LEN, MessageId, ReplyRef, WireMessage,
 };
 use tokio::sync::mpsc;
@@ -28,7 +28,7 @@ use tokio::task::AbortHandle;
 use super::group::{self, Departed, Edit, Group, Receipt, Version, has};
 use super::logic::{
     AUTO_BYTES_PER_DAY, AUTO_DOWNLOAD_BYTES, DIAL_TIMEOUT, MAX_UNANSWERED, MAX_UNANSWERED_BYTES,
-    MAX_UNANSWERED_CHATS, MAX_UNANSWERED_GROUPS, MAX_UNANSWERED_IN_GROUP, clean_file_name,
+    MAX_UNANSWERED_CHATS, MAX_UNANSWERED_GROUPS, MAX_UNANSWERED_IN_GROUP,
     clean_group, clean_message, dial_backoff, dial_target, file_extension, group_name, may_contact,
     place_message, prefer_new_link, split_text, truncate,
 };
@@ -1881,11 +1881,10 @@ impl<T: Transport> Service<T> {
         let (mut metas, mut moves, mut errors) = (Vec::new(), Vec::new(), Vec::new());
         for f in files {
             match f {
-                Ok(Prepared { from, mut meta, tmp }) => {
+                Ok(Prepared { from, meta, tmp }) => {
                     let ext = file_extension(&meta.name, meta.kind);
                     let to = self.files.get(&meta.hash).cloned();
                     moves.push((tmp, to.unwrap_or_else(|| self.layout.file(&meta.hash, ext))));
-                    meta.name = clean_file_name(&meta.name);
                     metas.push(meta);
                     if from.starts_with(&pasted) {
                         self.sends[send].pasted.push(from);
@@ -2866,10 +2865,13 @@ impl<L: Link> Connected<L> {
 }
 
 fn reply_ref(id: MessageId, author: &str, text: &str, file: Option<&Attachment>) -> ReplyRef {
+    // A file without a word about it is quoted by its name.
+    let named = file.filter(|f| text.is_empty() && f.kind == AttachmentKind::File);
+    let excerpt = named.map_or(text, |f| f.name.as_str());
     ReplyRef {
         id,
         author: author.to_string(),
-        excerpt: truncate(text, MAX_REPLY_EXCERPT_LEN).to_string(),
+        excerpt: truncate(excerpt, MAX_REPLY_EXCERPT_LEN).to_string(),
         attachment: file.map(|a| a.kind),
     }
 }

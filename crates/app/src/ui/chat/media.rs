@@ -11,14 +11,14 @@ use eframe::egui::{
     WidgetInfo, pos2, vec2,
 };
 
-use super::text;
+use super::{file, text};
 use crate::attach::{ImageSource, ImageState, ImageStore};
 use crate::chat::{AttachmentView, FileState};
 use crate::ui::kit::{self, Palette};
 use crate::ui::widgets::{self, Icon};
 
 /// Space between the pictures of a grid.
-const GAP: f32 = 3.0;
+pub const GAP: f32 = 3.0;
 /// Largest texture side for a picture in a bubble and for its thumbnail.
 pub const BUBBLE_TEX: u32 = 800;
 const THUMB_TEX: u32 = 320;
@@ -164,6 +164,19 @@ pub fn cell_action(state: &FileState) -> CellAction {
     }
 }
 
+/// What to know about an attachment that isn't here.
+pub fn state_tip(state: &FileState) -> Option<String> {
+    Some(match state {
+        FileState::Ready(_) => return None,
+        FileState::Remote => "Download".into(),
+        FileState::Waiting => {
+            "Waiting for someone who has it to be online. Downloads also pause during a call. Click to cancel.".into()
+        }
+        FileState::Downloading { .. } => "Downloading. Click to cancel.".into(),
+        FileState::Failed(e) => format!("{}\nClick to try again.", text::one_liner(e)),
+    })
+}
+
 /// How much of a download is here, `0..=1`.
 pub fn progress(received: u64, size: u64) -> f32 {
     (received as f64 / size.max(1) as f64).clamp(0.0, 1.0) as f32
@@ -196,10 +209,7 @@ pub fn cell(
     match picture {
         Picture::Ready(tex, size) | Picture::Preview(tex, size) => paint_picture(p, rect, radius, tex, cover_uv(size, rect.size())),
         Picture::Loading | Picture::Broken => {
-            let icon = match att.meta.kind {
-                AttachmentKind::Image => Icon::Photo,
-                AttachmentKind::Video => Icon::Film,
-            };
+            let icon = file::kind_icon(att.meta.kind);
             if action == CellAction::Open && att.meta.kind == AttachmentKind::Image {
                 let r = Rect::from_center_size(rect.center(), Vec2::splat(28.0));
                 let icon = if matches!(picture, Picture::Broken) { Icon::Warning } else { icon };
@@ -211,37 +221,23 @@ pub fn cell(
     if hov > 0.01 {
         p.rect_filled(rect, radius, Color32::from_black_alpha((28.0 * hov) as u8));
     }
-    let tip = match &att.state {
-        FileState::Ready(_) => {
-            if att.meta.kind == AttachmentKind::Video {
-                disc(ui, rect, Icon::Play, None, hov);
-            }
-            None
-        }
-        FileState::Remote => {
-            disc(ui, rect, Icon::Download, None, hov);
-            Some("Download".to_string())
-        }
-        FileState::Waiting => {
-            disc(ui, rect, if hov > 0.5 { Icon::Close } else { Icon::Clock }, None, hov);
-            Some("Waiting for someone who has it to be online. Downloads also pause during a call. Click to cancel.".into())
-        }
+    match &att.state {
+        FileState::Ready(_) if att.meta.kind == AttachmentKind::Video => disc(ui, rect, Icon::Play, None, hov),
+        FileState::Ready(_) => {}
+        FileState::Remote => disc(ui, rect, Icon::Download, None, hov),
+        FileState::Waiting => disc(ui, rect, if hov > 0.5 { Icon::Close } else { Icon::Clock }, None, hov),
         FileState::Downloading { received } => {
             disc(ui, rect, Icon::Close, Some(progress(*received, att.meta.size)), hov);
-            Some("Downloading. Click to cancel.".into())
         }
-        FileState::Failed(e) => {
-            disc(ui, rect, Icon::Refresh, None, hov);
-            Some(format!("{}\nClick to try again.", text::one_liner(e)))
-        }
-    };
+        FileState::Failed(_) => disc(ui, rect, Icon::Refresh, None, hov),
+    }
     if let Some(line) = tag_text(att, rect.width()) {
         tag(ui, pos2(rect.left() + 6.0, rect.top() + 6.0), &line);
     }
     if resp.has_focus() {
         p.rect_stroke(rect, radius, Stroke::new(2.0, pal.focus), StrokeKind::Inside);
     }
-    match tip {
+    match state_tip(&att.state) {
         Some(t) => resp.on_hover_text(t),
         None => resp,
     }
@@ -286,7 +282,8 @@ fn disc(ui: &Ui, rect: Rect, icon: Icon, progress: Option<f32>, hov: f32) {
     }
 }
 
-fn ring(p: &egui::Painter, center: egui::Pos2, r: f32, done: f32, color: Color32) {
+/// A circle filled clockwise from the top as far as `done` (`0..=1`).
+pub fn ring(p: &egui::Painter, center: egui::Pos2, r: f32, done: f32, color: Color32) {
     p.circle_stroke(center, r, Stroke::new(2.5, color.gamma_multiply(0.25)));
     let n = 2 + (done * 40.0) as usize;
     let pts = (0..=n)

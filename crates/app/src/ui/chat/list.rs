@@ -1,11 +1,12 @@
 //! The list of conversations.
 
+use call_proto::chat::AttachmentKind;
 use eframe::egui::{
     self, Align, CornerRadius, FontId, Layout, Margin, Response, RichText, Role, Sense, Ui, UiBuilder, Vec2,
     WidgetInfo, pos2, vec2,
 };
 
-use super::{empty_art, paint_conversation_avatar, text};
+use super::{empty_art, file, paint_conversation_avatar, text};
 use crate::call::UiState;
 use crate::chat::{ChatState, Conversation, ConversationId};
 use crate::ui::kit::{self, Palette, Tone};
@@ -98,7 +99,7 @@ impl App {
         ui.label(RichText::new("No chats yet").size(17.0).color(pal.text));
         ui.label(kit::weak(
             pal,
-            "Send messages, photos and videos to your friends. They go straight to them, with no server in between.",
+            "Send messages, photos, videos and files to your friends. They go straight to them, with no server in between.",
         ));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -163,17 +164,19 @@ impl App {
             end -= w + 10.0;
         }
         let mut tx = x;
-        // Who wrote it comes with the text, so the icon only stands for a bare photo or video.
-        if let Some(kind) = kind.filter(|_| !conv.messages.last().is_some_and(|m| has_text(m))) {
-            let icon = match kind {
-                call_proto::chat::AttachmentKind::Image => Icon::Photo,
-                call_proto::chat::AttachmentKind::Video => Icon::Film,
-            };
-            widgets::paint_icon(p, egui::Rect::from_center_size(pos2(x + 7.0, bottom), Vec2::splat(13.0)), icon, pal.weak);
+        // Who wrote it comes with the text, so the icon only stands for attachments
+        // without a word.
+        let bare = kind.filter(|_| !conv.messages.last().is_some_and(|m| has_text(m)));
+        if let Some(kind) = bare {
+            let r = egui::Rect::from_center_size(pos2(x + 7.0, bottom), Vec2::splat(13.0));
+            widgets::paint_icon(p, r, file::kind_icon(kind), pal.weak);
             tx += 20.0;
         }
         let color = if conv.unread > 0 { pal.text } else { pal.weak };
-        let pg = p.layout_job(kit::one_line(&preview, FontId::proportional(13.0), color, end - tx));
+        let pg = match bare {
+            Some(AttachmentKind::File) => file::name_line(p, &preview, 13.0, color, end - tx),
+            _ => p.layout_job(kit::one_line(&preview, FontId::proportional(13.0), color, end - tx)),
+        };
         p.galley(pos2(tx, bottom - pg.size().y / 2.0), pg, color);
         if resp.has_focus() {
             kit::focus_ring_inset(ui, pal, rect, radius);

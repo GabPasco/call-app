@@ -225,6 +225,36 @@ fn shots() {
         rig.click(egui::pos2(440.0, 560.0), egui::PointerButton::Primary, normal);
         rig.app.chat.thread.jump_to_bottom();
 
+        // Files of every kind and state, the menu of one, and some about to be sent.
+        let priya = demo::direct("Priya");
+        let mut state = demo::state();
+        state.conversations.retain(|c| c.id != priya);
+        state.conversations.insert(0, demo::with_files());
+        rig.app.shared.chat.set_state(state);
+        rig.app.chat.current = None;
+        shoot(&mut rig, normal, "files-list");
+        rig.app.open_chat(false, priya.clone());
+        for size in [vec2(normal.x, 1480.0), vec2(min.x, 1480.0), normal, min, wide] {
+            let name = if size.y > 1000.0 { format!("files-all-{}", size.x) } else { "files".into() };
+            shoot(&mut rig, size, &name);
+        }
+        rig.click(egui::pos2(150.0, 440.0), egui::PointerButton::Secondary, normal);
+        shoot(&mut rig, normal, "files-menu");
+        rig.click(egui::pos2(440.0, 560.0), egui::PointerButton::Primary, normal);
+        let paths = ["a/Packing list and shared costs, final version.xlsx", "b/sunrise.jpg", "c/Makefile", "d/boat.mp4", "e/setup.exe"];
+        let mut draft = super::composer::Draft { files: paths.map(PathBuf::from).to_vec(), ..Default::default() };
+        draft.reply_to = Some(demo::with_files().messages[0].id);
+        for (name, more) in [("files-chips", 0), ("files-chips-full", 5)] {
+            draft.files.extend((0..more).map(|n| PathBuf::from(format!("f/part-{n}.zip"))));
+            rig.app.chat.drafts.insert(priya.clone(), draft.clone());
+            for size in [normal, min] {
+                shoot(&mut rig, size, name);
+            }
+        }
+        rig.app.chat.drafts.clear();
+        rig.app.shared.chat.set_state(demo::state());
+        rig.app.open_chat(false, group.clone());
+
         // Replying with files, and a longer text.
         let quoted = demo::group().messages[4].id;
         let draft = super::composer::Draft {

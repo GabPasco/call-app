@@ -7,7 +7,7 @@ use std::time::Duration;
 use call_proto::chat::AttachmentKind;
 
 use crate::call::logic::format_duration;
-use crate::chat::{Conversation, Delivery, Message, MessageBody};
+use crate::chat::{AttachmentView, Conversation, Delivery, Message, MessageBody};
 use crate::desktop::local_time::local_secs;
 
 const DAY_SECS: i64 = 86_400;
@@ -202,25 +202,41 @@ pub fn kind_word(kind: AttachmentKind) -> &'static str {
     match kind {
         AttachmentKind::Image => "Photo",
         AttachmentKind::Video => "Video",
+        AttachmentKind::File => "File",
     }
 }
 
-/// "Photo", "3 videos", "4 files": what a message without text says.
-pub fn attachments_label(kinds: &[AttachmentKind]) -> String {
-    match kinds {
-        [] => String::new(),
-        [one] => kind_word(*one).into(),
-        [first, rest @ ..] if rest.iter().all(|k| k == first) => {
-            format!("{} {}s", kinds.len(), kind_word(*first).to_lowercase())
+/// `name` and its extension with the dot, which is empty if there is none worth keeping in
+/// sight.
+pub fn split_extension(name: &str) -> (&str, &str) {
+    /// Longer than any that Windows knows what to do with.
+    const LONGEST: usize = 24;
+    match name.rfind('.') {
+        Some(i) if (2..=LONGEST).contains(&(name.len() - i)) && !name[i..].contains(char::is_whitespace) => {
+            name.split_at(i)
         }
-        _ => format!("{} files", kinds.len()),
+        _ => (name, ""),
     }
 }
 
-pub fn attachment_kinds(msg: &Message) -> Vec<AttachmentKind> {
+/// "Photo", "3 videos", "4 files", or the name of a single file: what a message without
+/// text says.
+pub fn attachments_label(attachments: &[AttachmentView]) -> String {
+    match attachments {
+        [] => String::new(),
+        [one] if one.meta.kind == AttachmentKind::File => super::file::shown_name(&one.meta),
+        [one] => kind_word(one.meta.kind).into(),
+        [first, rest @ ..] if rest.iter().all(|a| a.meta.kind == first.meta.kind) => {
+            format!("{} {}s", attachments.len(), kind_word(first.meta.kind).to_lowercase())
+        }
+        _ => format!("{} files", attachments.len()),
+    }
+}
+
+pub fn attachments(msg: &Message) -> &[AttachmentView] {
     match &msg.body {
-        MessageBody::User { attachments, .. } => attachments.iter().map(|a| a.meta.kind).collect(),
-        MessageBody::System(_) => Vec::new(),
+        MessageBody::User { attachments, .. } => attachments,
+        MessageBody::System(_) => &[],
     }
 }
 
@@ -234,8 +250,8 @@ pub fn preview(conv: &Conversation) -> (String, Option<AttachmentKind>) {
         let MessageBody::System(line) = &msg.body else { unreachable!() };
         return (one_liner(line), None);
     };
-    let kinds = attachment_kinds(msg);
-    let what = if text.trim().is_empty() { attachments_label(&kinds) } else { one_liner(text) };
+    let files = attachments(msg);
+    let what = if text.trim().is_empty() { attachments_label(files) } else { one_liner(text) };
     let who = if msg.mine {
         "You: ".to_string()
     } else if matches!(conv.id, crate::chat::ConversationId::Group(_)) {
@@ -243,7 +259,7 @@ pub fn preview(conv: &Conversation) -> (String, Option<AttachmentKind>) {
     } else {
         String::new()
     };
-    (format!("{who}{what}"), kinds.first().copied())
+    (format!("{who}{what}"), files.first().map(|a| a.meta.kind))
 }
 
 /// Hover text for how far our message got.
@@ -341,10 +357,18 @@ mod tests {
         assert_eq!(file_size(900 * 1024), "900 KB");
         assert_eq!(file_size(5 * 1024 * 1024 / 2), "2.5 MB");
         assert_eq!(file_size(200 * 1024 * 1024), "200 MB");
-        use AttachmentKind::{Image, Video};
-        assert_eq!(attachments_label(&[Image]), "Photo");
-        assert_eq!(attachments_label(&[Video, Video]), "2 videos");
-        assert_eq!(attachments_label(&[Video, Image, Image]), "3 files");
+        use crate::ui::chat::demo::{file, photo, ready, video};
+        let (photo, video, file) = (photo(1, 4, 3, ready()), video(2, ready()), file(3, " my\nnotes.pdf ", 9, ready()));
+        assert_eq!(attachments_label(std::slice::from_ref(&photo)), "Photo");
+        assert_eq!(attachments_label(&[video.clone(), video.clone()]), "2 videos");
+        assert_eq!(attachments_label(&[video, photo.clone(), photo.clone()]), "3 files");
+        assert_eq!(attachments_label(std::slice::from_ref(&file)), "my notes.pdf");
+        assert_eq!(attachments_label(&[file.clone(), file.clone()]), "2 files");
+        assert_eq!(attachments_label(&[photo, file]), "2 files");
+        assert_eq!(split_extension("a.b.pdf"), ("a.b", ".pdf"));
+        for none in ["", "Makefile", "ends.", "Dr. Who", "a.jpg...........................x y"] {
+            assert_eq!(split_extension(none), (none, ""));
+        }
     }
 
     #[test]
