@@ -129,8 +129,8 @@ impl Limiter {
                 bucket.settle(now);
                 match now {
                     None => break,
-                    Some(0) => None, // paused, even with credit left
                     _ if bucket.earned >= turn => break,
+                    Some(0) => None,
                     Some(kbps) => {
                         let rate = kbps_to_bytes_per_sec(kbps) as f64;
                         Some(Duration::from_secs_f64((turn - bucket.earned) / rate))
