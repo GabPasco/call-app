@@ -1094,33 +1094,75 @@ async fn someone_who_only_reads_gets_everything() {
     assert!(ana.state().error.is_none());
 }
 
+const FLOODED: GroupId = [4; 16];
+
+fn numbered(n: usize) -> ChatFrame {
+    let mut m = wire(0, ChatTarget::Group(FLOODED), &n.to_string());
+    m.id[..8].copy_from_slice(&n.to_le_bytes());
+    ChatFrame::Message(m)
+}
+
+/// Dan writes more than there is room for, in a group of Ana, Bob and him.
+async fn flood(net: &Net, ana: &App) -> ConversationId {
+    let dan = net.node(IDS[DAN]).dial(IDS[ANA]).await.unwrap();
+    ignore_events(&dan);
+    let members = vec![member(ANA), member(BOB), member(DAN)];
+    let (name, editor) = ("G".into(), IDS[DAN].into());
+    dan.send(&ChatFrame::Group(GroupInfo { id: FLOODED, name, members, revision: 1, editor }))
+        .unwrap();
+    for n in 0..logic::MAX_UNANSWERED_IN_GROUP + 10 {
+        dan.send(&numbered(n)).unwrap();
+    }
+    let team = ConversationId::Group(FLOODED);
+    ana.until("the line", |_| {
+        ana.lines(&team).last().is_some_and(|l| l.starts_with("More messages"))
+    })
+    .await;
+    team
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_line_about_more_messages_takes_nothing_else_with_it() {
+    let net = Net::default();
+    let ana = App::start(&net, ANA, &[BOB]);
+    let team = flood(&net, &ana).await;
+    // A power loss keeps the state, but not the end of the log.
+    let dir = ana.stop().await;
+    let log = super::store::Layout::new(dir.0.join("chat")).log(&team);
+    let bytes = std::fs::read(&log).unwrap();
+    let (_, len) = bytes.split_last_chunk::<4>().unwrap();
+    std::fs::write(&log, &bytes[..bytes.len() - u32::from_le_bytes(*len) as usize - 12]).unwrap();
+
+    let ana = App::offline(&net, ANA, &[BOB], dir);
+    let bob = net.node(IDS[BOB]);
+    ana.go_online();
+    // The group itself was the first thing he left with her.
+    let last = format!("Dan: {}", logic::MAX_UNANSWERED_IN_GROUP - 2);
+    ana.until("the line gone", |_| ana.lines(&team).last() == Some(&last)).await;
+    // She calls the people of her latest chats.
+    let bob = bob.accept().await.unwrap().unwrap();
+    ignore_events(&bob);
+    bob.send(&ChatFrame::Message(wire(1, ChatTarget::Group(FLOODED), "dinner at 8?"))).unwrap();
+    let want = [last, "Bob: dinner at 8?".into()];
+    ana.until("his message", |_| ana.lines(&team).ends_with(&want)).await;
+    ana.cmd(ChatCommand::SetViewing(Some(team.clone())));
+    a_while().await;
+    assert!(ana.lines(&team).ends_with(&want));
+    let ana = App::offline(&net, ANA, &[BOB], ana.stop().await);
+    ana.until("it still there", |_| ana.lines(&team).ends_with(&want)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_line_about_more_messages_goes_even_when_it_is_far_back() {
     let net = Net::default();
     let ana = App::start(&net, ANA, &[BOB]);
-    let dan = net.node(IDS[DAN]).dial(IDS[ANA]).await.unwrap();
+    let team = flood(&net, &ana).await;
     let bob = net.node(IDS[BOB]).dial(IDS[ANA]).await.unwrap();
-    ignore_events(&dan);
     ignore_events(&bob);
-    let id = [4; 16];
-    let team = ConversationId::Group(id);
-    let members = vec![member(ANA), member(BOB), member(DAN)];
-    let editor = IDS[DAN].into();
-    dan.send(&ChatFrame::Group(GroupInfo { id, name: "G".into(), members, revision: 1, editor }))
-        .unwrap();
-    let say = |link: &FakeLink, n: usize| {
-        let mut m = wire(0, ChatTarget::Group(id), &n.to_string());
-        m.id[..8].copy_from_slice(&n.to_le_bytes());
-        link.send(&ChatFrame::Message(m)).unwrap();
-    };
     let said = || ana.lines(&team).iter().any(|l| l.starts_with("More messages"));
-    for n in 0..logic::MAX_UNANSWERED_IN_GROUP + 10 {
-        say(&dan, n);
-    }
-    ana.until("the line", |_| said()).await;
     // Bob, a contact, goes on.
     for n in 1000..1250 {
-        say(&bob, n);
+        bob.send(&numbered(n)).unwrap();
     }
     ana.until("his last", |_| ana.lines(&team).ends_with(&["Bob: 1249".into()])).await;
     assert!(!said());
