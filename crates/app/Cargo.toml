@@ -31,6 +31,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 semver = "1"
 sha2 = "0.11"
+# Chat attachments. `image` and its JPEG and PNG codecs are in the tree already (egui);
+# GIF and WebP add the small pure-Rust `gif`, `color_quant` and `image-webp`.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+# Pasting files and bitmaps: egui only hands us text. The same copy egui uses.
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 
 # The icon and app name inside the `.exe` (build.rs).
 [build-dependencies]
@@ -58,5 +63,6 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }

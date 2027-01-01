@@ -18,6 +18,13 @@ const GREEN: [u8; 3] = [30, 180, 30];
 const BLUE: [u8; 3] = [40, 40, 200];
 const WHITE: [u8; 3] = [230, 230, 230];
 
+/// These tests open dozens of GPU decoders. One at a time, so they don't starve the tests
+/// next to them that measure time.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A file in the temp directory, gone when dropped.
 struct Temp(PathBuf);
 
@@ -218,6 +225,7 @@ fn both(path: &Path, max_side: u32) -> Vec<ClipReader> {
 
 #[test]
 fn plays_an_mp4_with_sound() {
+    let _one = one_at_a_time();
     let Some(t) = mp4("plain.mp4", 640, 360, &steady(30, |_| quadrants(640, 360)), true) else { return };
     let info = probe(&t.0).unwrap();
     assert_eq!((info.width, info.height, info.has_audio), (640, 360, true));
@@ -258,6 +266,7 @@ fn plays_an_mp4_with_sound() {
 
 #[test]
 fn seeks_to_the_picture_on_screen_in_uneven_video() {
+    let _one = one_at_a_time();
     // Shown for 50, 450, 20, 480 and 100 ms.
     let pictures: Vec<_> = [(0, 40), (50, 80), (500, 120), (520, 160), (1000, 200)]
         .map(|(at, level)| (at, gray(320, 240, level)))
@@ -288,6 +297,7 @@ fn seeks_to_the_picture_on_screen_in_uneven_video() {
 
 #[test]
 fn sound_starts_where_it_was_seeked_to() {
+    let _one = one_at_a_time();
     let Some(t) = mp4("seek-sound.mp4", 320, 240, &steady(45, |_| gray(320, 240, 90)), true) else { return };
     let mut r = ClipReader::open(&t.0, 320).unwrap();
     for to in [700, 200] {
@@ -324,6 +334,7 @@ fn set_rotation(mp4: &mut [u8], degrees: u32) {
 
 #[test]
 fn rotated_phone_video_is_upright() {
+    let _one = one_at_a_time();
     let Some(t) = mp4("upright.mp4", 320, 192, &steady(6, |_| quadrants(320, 192)), false) else { return };
     let plain = std::fs::read(&t.0).unwrap();
     for (degrees, size, want) in [
@@ -349,6 +360,7 @@ fn rotated_phone_video_is_upright() {
 
 #[test]
 fn full_hd_has_right_colors_to_the_last_row() {
+    let _one = one_at_a_time();
     // 1080 rows are coded as 1088, and HD video usually isn't BT.601.
     let Some(t) = mp4("hd.mp4", 1920, 1080, &steady(2, |_| quadrants(1920, 1080)), false) else { return };
     for side in [1920, 1000] {
@@ -407,6 +419,7 @@ fn write_tagged_mp4(path: &Path, w: u32, h: u32, color: YuvColor) -> Result<()> 
 
 #[test]
 fn colors_are_read_as_the_file_says() {
+    let _one = one_at_a_time();
     let full = |c: YuvColor| YuvColor { full_range: true, ..c };
     for (i, color) in
         [YuvColor::BT709, YuvColor::BT601, full(YuvColor::BT709), full(YuvColor::BT601)].into_iter().enumerate()
@@ -426,6 +439,7 @@ fn colors_are_read_as_the_file_says() {
 
 #[test]
 fn plays_odd_sizes_and_any_file_name() {
+    let _one = one_at_a_time();
     let t = Temp::with("100% vídeo #1", &avi(33, 21, 10, &[RED; 5], true));
     let info = probe(&t.0).unwrap();
     assert_eq!((info.width, info.height, info.has_audio), (33, 21, true));
@@ -441,6 +455,7 @@ fn plays_odd_sizes_and_any_file_name() {
 
 #[test]
 fn poster_skips_a_black_start() {
+    let _one = one_at_a_time();
     let mut frames = vec![[0; 3]; 15];
     frames.extend([GREEN; 15]);
     let t = Temp::with("fade.avi", &avi(64, 48, 10, &frames, false));
@@ -468,6 +483,7 @@ fn read_all(path: &Path) -> Result<usize> {
 
 #[test]
 fn damaged_files_fail_without_panicking() {
+    let _one = one_at_a_time();
     assert!(probe(Path::new("Z:/no such file.mp4")).is_err());
     let junk = Temp::with("junk.mp4", &[&[0, 0, 0, 0x18], b"ftypisom".as_slice(), &[0xA5; 5000]].concat());
     assert!(probe(&junk.0).is_err() && poster(&junk.0, 320).is_err());
