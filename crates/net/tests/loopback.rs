@@ -469,3 +469,21 @@ async fn video_rejected_while_accept_video_false_and_next_event_works() {
     assert!(matches!(end, NetEvent::Closed { reason } if reason == "bye"));
     assert_eq!(tokio::time::timeout(WAIT, b.next_event()).await.unwrap(), None);
 }
+
+/// After a stall everything arrives at once: more frames than the app's channel holds
+/// (16) wait for it instead of being dropped, which would cost a keyframe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_frames_waits_for_the_app() {
+    let (_na, _nb, a, b) = pair().await;
+    for id in 0..40 {
+        // Apart, so that the sender doesn't thin out its own queue.
+        a.send_video(frame(id, id == 0, 200));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut got: Vec<u32> = drain(&b.video_rx(), Duration::from_millis(300)).await.iter().map(|f| f.frame_id).collect();
+    got.sort();
+    let sent = 40 - a.stats().video_frames_dropped as usize;
+    assert_eq!(b.diagnostics().video_rx_dropped, 0);
+    assert_eq!(got.len(), sent, "{got:?}");
+    assert!(sent > 20, "only {sent} sent");
+}

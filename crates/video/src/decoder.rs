@@ -13,7 +13,7 @@
 //! * holds deltas it can't decode yet (ahead of the next expected id, or while
 //!   waiting for a keyframe), and decodes them as soon as the frame they were waiting
 //!   for arrives, however late;
-//! * asks for a keyframe when that lasts [`REORDER_WAIT`], and on any decode error.
+//! * asks for a keyframe when that lasts [`reorder_wait`], and on any decode error.
 //!
 //! None of that helps when a decoder call never returns, which GPU drivers do: the
 //! thread is gone. [`ReceiverInner::push`] notices (see [`Watch`]), leaves the stuck
@@ -160,18 +160,28 @@ fn new_openh264() -> Result<Decoder> {
 
 /// Minimum spacing between keyframe requests while waiting for one.
 pub(crate) const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
-/// How long a missing frame may be outstanding before we ask for a keyframe. Until
-/// that arrives the missing frame is still welcome: a lost packet costs it at least a
-/// round trip, and the frames held behind it are intact.
+/// How long a missing frame may be outstanding before we ask for a keyframe, at least and
+/// at most: see [`reorder_wait`].
 pub(crate) const REORDER_WAIT: Duration = Duration::from_millis(150);
-/// Deltas held while waiting for an earlier frame (a second at 60 fps, ~160 KB at the
+pub(crate) const MAX_REORDER_WAIT: Duration = Duration::from_secs(1);
+/// Deltas held while waiting for an earlier frame (two seconds at 60 fps, ~320 KB at the
 /// call's bitrate cap). Beyond that the oldest go.
-pub(crate) const MAX_PENDING: usize = 60;
+pub(crate) const MAX_PENDING: usize = 120;
 /// How long a delta is held. By then the missing frame or a keyframe would have come, so
 /// the share is over or the delta is a late one of the share before.
 pub(crate) const PENDING_EXPIRY: Duration = Duration::from_secs(2);
+/// How long a missing frame may be outstanding before we ask for a keyframe. Until that
+/// arrives the missing frame is still welcome, but the sender stops resending it once it
+/// makes a keyframe. A lost packet arrives 9/8 of a round trip late, or twice that if it
+/// gets lost again, and asking any sooner makes things worse: the keyframe takes a round
+/// trip and the time to send it, and is large enough to lose packets itself.
+pub(crate) fn reorder_wait(rtt: Duration) -> Duration {
+    (rtt * 9 / 4 + Duration::from_millis(50)).clamp(REORDER_WAIT, MAX_REORDER_WAIT)
+}
+
 /// Frames queued for the decoder before `push` starts dropping (which shows up
-/// as a frame-id gap and triggers keyframe recovery).
+/// as a frame-id gap and triggers keyframe recovery). Also how many may arrive at once
+/// after a stall, plus what is decoded meanwhile: about half a second at 60 fps.
 pub(crate) const QUEUE_LEN: usize = 32;
 /// Log a warning on the first queue drop and every N drops thereafter so a wedged
 /// decoder shows up in default-level call logs.
@@ -266,6 +276,8 @@ struct Shared {
     /// this share: the next one may be smaller.
     gpu_only: CodecSet,
     generation: AtomicU64,
+    /// Round-trip time to the peer whose share is being received, ms (0 = unknown).
+    rtt_ms: AtomicU32,
     counters: ReceiverCounters,
     /// Never locked during a decoder call. `None` once the receiver is dropped.
     callbacks: Mutex<Option<Callbacks>>,
@@ -278,6 +290,7 @@ impl Shared {
             cpu_codecs: CodecSet::default(),
             gpu_only: CodecSet::default(),
             generation: AtomicU64::new(0),
+            rtt_ms: AtomicU32::new(0),
             counters: ReceiverCounters::default(),
             callbacks: Mutex::new(callbacks),
         })
@@ -614,6 +627,10 @@ impl ReceiverInner {
         if hung_before || step == Step::Open {
             self.shared.avoid_hardware(d.codec);
         }
+    }
+
+    pub(crate) fn set_rtt(&self, rtt_ms: u32) {
+        self.shared.rtt_ms.store(rtt_ms, Ordering::Relaxed);
     }
 
     pub(crate) fn reset(&self) {
@@ -1135,11 +1152,22 @@ impl DecodeState {
         self.check_stuck(now, out);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_rtt(&self, rtt_ms: u32) {
+        self.shared.rtt_ms.store(rtt_ms, Ordering::Relaxed);
+    }
+
+    /// To the peer whose share this is; zero while unknown.
+    fn rtt(&self) -> Duration {
+        Duration::from_millis(self.shared.rtt_ms.load(Ordering::Relaxed).into())
+    }
+
     /// Ask for a keyframe if the gap has lasted too long. What is held stays: if the
     /// missing frame arrives first after all, decoding just goes on, and otherwise
     /// deltas after the keyframe may already be here when it arrives.
     fn check_stuck(&mut self, now: Instant, out: &mut dyn FnMut(Outcome)) {
-        if !self.pending.is_empty() && self.gap_since.is_some_and(|t| now.duration_since(t) >= REORDER_WAIT) {
+        let wait = reorder_wait(self.rtt());
+        if !self.pending.is_empty() && self.gap_since.is_some_and(|t| now.duration_since(t) >= wait) {
             tracing::debug!(
                 expected = ?self.expected,
                 waiting = self.waiting_for_keyframe,

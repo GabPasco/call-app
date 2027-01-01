@@ -7,8 +7,10 @@
 //! modelled: capture (a frame per content change, sampled at 60 Hz like
 //! Windows.Graphics.Capture), the link (the share's slice of the call's 1.5 Mbps cap,
 //! carrying frames in order as call-net's per-frame stream priorities make noq do,
-//! with call-net's stale and backlog stream-reset rules), and one-way delay. The queue sits at the sender (the cap is enforced by the sender's
-//! pacer), so RTT stays flat and congestion shows up as reset frames, as in a call.
+//! with call-net's stale and backlog stream-reset rules, and its stream limit), packet
+//! loss, relay stalls, and one-way delay. The queue sits at the sender (the cap is enforced
+//! by the sender's pacer), so RTT stays flat and congestion shows up as reset frames, as in
+//! a call.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -93,6 +95,16 @@ pub(crate) struct SimConfig {
     /// Packets lost on the way, per thousand. QUIC resends them about a round trip
     /// later, so the frame they belong to completes after frames sent behind it.
     pub loss_permille: u32,
+    /// Lost packets come in bursts of this many on average (1 = independently).
+    pub loss_burst: u32,
+    /// Every 5 s nothing arrives, either way, for this long, and then everything at once:
+    /// what a relay does, as it carries the call over TCP.
+    pub stall_ms: u32,
+    /// Frames the peer lets be on their way at a time (call-net's `MAX_CONCURRENT_UNI_STREAMS`).
+    pub stream_limit: u32,
+    /// Give frames time to recover lost packets and not count stalls against them, and
+    /// size the receiver's wait for a missing frame by the RTT (`false`: as in 0.4).
+    pub patient: bool,
 }
 
 impl SimConfig {
@@ -120,6 +132,10 @@ impl SimConfig {
             probe_rtt: false,
             probe_rtt_aware_resets: true,
             loss_permille: 0,
+            loss_burst: 1,
+            stall_ms: 0,
+            stream_limit: 64,
+            patient: true,
             tuning: Default::default(),
             cut_divisor: 1,
             repeat_divisor: 1,
@@ -137,6 +153,13 @@ impl SimConfig {
         self.rate_aware_resets = false;
         self.probe_rtt_aware_resets = false;
         self.fifo_frames = false;
+        self.v0_4()
+    }
+
+    /// Without the allowances for lossy, distant and stalling links that came after 0.4.
+    pub(crate) fn v0_4(mut self) -> Self {
+        self.stream_limit = 16;
+        self.patient = false;
         self
     }
 }
@@ -147,12 +170,21 @@ const SUPERSEDE_SLACK_MAX_US: f64 = 150_000.0;
 const ACK_DELAY_ALLOWANCE_US: f64 = 25_000.0;
 const MAX_THROTTLE_DT_US: f64 = 100_000.0;
 const MAX_THROTTLE_EXTENSION_US: f64 = 350_000.0;
+const RECOVERY_ROUNDS: f64 = 3.0;
+const MAX_RECOVERY_US: f64 = 1_000_000.0;
+const MIN_STALL_US: u64 = 100_000;
+const MAX_STALL_US: u64 = 1_000_000;
 const MIN_BACKLOG_BYTES: f64 = 64.0 * 1024.0;
 /// BBRv3 ProbeRTT parameters in `noq-proto`: 5 s interval, 200 ms + 1 RTT duration, 4 × 1452 B floor.
 const PROBE_RTT_FIRST_US: u64 = 2_000_000;
 const PROBE_RTT_INTERVAL_US: u64 = 5_000_000;
 const PROBE_RTT_HOLD_US: u64 = 200_000;
 const PROBE_RTT_CWND_BYTES: f64 = 5_808.0;
+/// When relay stalls start: the one-second samples fall into them.
+const STALL_FIRST_US: u64 = 2_800_000;
+const STALL_INTERVAL_US: u64 = 5_000_000;
+/// The app judges loss over at least this many packets.
+const MIN_LOSS_PACKETS: u64 = 100;
 /// One 60 Hz display refresh.
 const REFRESH_US: u64 = 16_667;
 const STEP_US: u64 = 1000;
@@ -254,20 +286,86 @@ struct Queued {
     sent_us: Option<u64>,
     /// How long after `sent_us` the last lost packet was resent (0 = none lost).
     resend_us: u64,
+    /// When the ACK of all of it is back (set with `sent_us`).
+    acked_us: u64,
+    /// Its stream is open, so it counts against the peer's limit.
+    opened: bool,
+    /// Mirror `Sending.losing` and `Sending.stalled`.
+    losing: bool,
+    stalled_us: u64,
+}
+
+/// Start of the stall that `t` falls into, if any, and its end.
+fn stall_at(cfg: &SimConfig, t: u64) -> Option<(u64, u64)> {
+    let start = t - t.checked_sub(STALL_FIRST_US)? % STALL_INTERVAL_US;
+    let end = start + u64::from(cfg.stall_ms) * 1000;
+    (t < end).then_some((start, end))
+}
+
+/// When something arrives that would without stalls at `t`.
+fn past_stall(cfg: &SimConfig, t: u64) -> u64 {
+    stall_at(cfg, t).map_or(t, |(_, end)| end)
+}
+
+/// The peer's limit on open streams: it counts one as gone once the whole frame is there,
+/// and tells the sender when an eighth of the limit has gone.
+struct Streams {
+    limit: u64,
+    opened: u64,
+    /// When the receiver is done with each one, by frame id.
+    ends: Vec<(u64, u32)>,
+    ended: u64,
+    announced: u64,
+    /// Raised limits on their way to the sender: `(arrival, total)`.
+    updates: VecDeque<(u64, u64)>,
+    allowed: u64,
+}
+
+impl Streams {
+    fn new(limit: u32) -> Self {
+        let limit = u64::from(limit);
+        Self { limit, opened: 0, ends: Vec::new(), ended: 0, announced: limit, updates: VecDeque::new(), allowed: limit }
+    }
+
+    fn step(&mut self, cfg: &SimConfig, t: u64, one_way_us: u64) {
+        let before = self.ends.len();
+        self.ends.retain(|&(at, _)| at > t);
+        self.ended += (before - self.ends.len()) as u64;
+        if self.ended + self.limit - self.announced > self.limit / 8 {
+            self.announced = self.ended + self.limit;
+            self.updates.push_back((past_stall(cfg, t + one_way_us), self.announced));
+        }
+        while let Some(&(at, allowed)) = self.updates.front()
+            && at <= t
+        {
+            self.updates.pop_front();
+            self.allowed = allowed;
+        }
+    }
+
+    fn open(&mut self) -> bool {
+        let free = self.opened < self.allowed;
+        self.opened += u64::from(free);
+        free
+    }
 }
 
 /// Packet loss for the simulated link: a fixed pseudo-random sequence, so runs repeat.
 struct Loss {
     permille: u64,
+    burst: u64,
+    in_burst: bool,
     state: u64,
 }
 
 impl Loss {
-    fn new(permille: u32) -> Self {
-        Self { permille: u64::from(permille), state: 0x9e37_79b9_7f4a_7c15 }
+    fn new(permille: u32, burst: u32) -> Self {
+        Self { permille: u64::from(permille), burst: burst.into(), in_burst: false, state: 0x9e37_79b9_7f4a_7c15 }
     }
 
-    fn lost(&mut self) -> bool {
+    /// `first`: sent for the first time, so right behind the packet before it. What is
+    /// resent goes out a round trip later, when a burst is over.
+    fn lost(&mut self, first: bool) -> bool {
         if self.permille == 0 {
             return false;
         }
@@ -275,24 +373,37 @@ impl Loss {
         self.state ^= self.state << 13;
         self.state ^= self.state >> 7;
         self.state ^= self.state << 17;
-        (self.state >> 16) % 1000 < self.permille
+        let draw = (self.state >> 16) % 1_000_000;
+        if self.burst <= 1 || !first {
+            return draw % 1000 < self.permille;
+        }
+        // Gilbert: everything in a burst is lost, and bursts start often enough to lose
+        // `permille` overall.
+        self.in_burst = if self.in_burst {
+            draw >= 1_000_000 / self.burst
+        } else {
+            draw < 1_000_000 * self.permille / ((1000 - self.permille) * self.burst)
+        };
+        self.in_burst
     }
 
-    /// How long after a frame was sent its last lost packet goes out again: QUIC
-    /// declares a packet lost 9/8 of a round trip after sending it, each time.
-    fn resend_us(&mut self, bytes: f64, rtt_us: u64) -> u64 {
+    /// How often a frame's unluckiest packet is lost, and how many are in all. QUIC
+    /// declares a packet lost 9/8 of a round trip after sending it, and sends it again.
+    fn send(&mut self, bytes: f64) -> (u64, u64) {
         let packets = (bytes / PACKET_BYTES).ceil() as u32;
+        let mut total = 0;
         let rounds = (0..packets)
             .map(|_| {
                 let mut n = 0;
-                while self.lost() {
+                while self.lost(n == 0) {
                     n += 1;
                 }
+                total += n;
                 n
             })
             .max()
             .unwrap_or(0);
-        rounds * rtt_us * 9 / 8
+        (rounds, total)
     }
 }
 
@@ -337,6 +448,9 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
     };
     let mut pacing = Pacing::tuned(cfg.refine, cfg.max_backlog, cfg.keyframe_slack);
     let mut decode = DecodeState::with_choice(decoder).expect("decoder");
+    if cfg.patient {
+        decode.set_rtt(cfg.rtt_ms);
+    }
 
     let mut src = Source { bgra: Canvas::new(w, h, [0, 0, 0]), yuv: YUVBuffer::new(w as usize, h as usize) };
     let mut pending: Option<(Canvas, u64, u64)> = None; // captured, not yet encoded
@@ -348,7 +462,11 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
 
     let mut queue: VecDeque<Queued> = VecDeque::new();
     let mut arriving: VecDeque<(u64, EncodedFrame)> = VecDeque::new(); // by arrival time
-    let mut loss = Loss::new(cfg.loss_permille);
+    let mut loss = Loss::new(cfg.loss_permille, cfg.loss_burst);
+    let mut streams = Streams::new(cfg.stream_limit);
+    let mut losses_noticed: VecDeque<u64> = VecDeque::new();
+    let mut resend_bytes = 0.0;
+    let (mut packets_sent, mut packets_lost) = (0u64, 0u64);
     let mut viewer = Viewer {
         w,
         h,
@@ -437,7 +555,7 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 // call-net: a keyframe resets everything in flight; a delta resets
                 // late deltas, or old ones while the link is backlogged. A frame whose
                 // bytes were all sent still arrives, but stays in flight until ACKed.
-                queue.retain(|q| q.sent_us.is_none_or(|s| s + q.resend_us + rtt_us + ack_delay_us > t));
+                queue.retain(|q| q.sent_us.is_none() || q.acked_us > t);
                 let cwnd = if in_probe_rtt(t) { PROBE_RTT_CWND_BYTES } else { normal_cwnd };
                 // call-net counts on 80% of BBR's estimate for video (`VIDEO_RATE_SHARE`).
                 let bw_rate = cfg.rate_aware_resets.then(|| f64::from(cfg.path_kbps) * 125.0 * 0.8);
@@ -451,6 +569,17 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                 last_send_check_us = Some(t);
                 if cfg.probe_rtt_aware_resets {
                     extend_queue_while_throttled(&mut queue, dt_us, window_rate);
+                }
+                let losing = losses_noticed.front().is_some_and(|&l| l <= t);
+                losses_noticed.retain(|&l| l > t);
+                // Voice keeps ACKs coming unless the link stalls.
+                let stall_start = stall_at(cfg, t).map(|(start, _)| start);
+                for q in queue.iter_mut().filter(|_| cfg.patient) {
+                    q.losing |= losing;
+                    let pause = stall_start.map_or(0, |s| t - s.max(q.enqueued_us));
+                    if pause > MIN_STALL_US {
+                        q.stalled_us = q.stalled_us.max(pause.min(MAX_STALL_US));
+                    }
                 }
                 cap_queue_done_us(&mut queue, t, rate);
                 let resets = inflight_resets(&queue, is_key, t, rtt_us, rate, cfg.probe_rtt_aware_resets);
@@ -467,6 +596,11 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                         // Not all of it went out (a reset stream resends nothing).
                         lost_on_link += 1;
                         arriving.retain(|(_, f)| f.frame_id != q.frame.frame_id);
+                        if q.opened {
+                            // The receiver is done with it when it hears of the reset.
+                            streams.ends.retain(|&(_, id)| id != q.frame.frame_id);
+                            streams.ends.push((past_stall(cfg, t + rtt_us / 2), q.frame.frame_id));
+                        }
                     }
                     !reset
                 });
@@ -503,6 +637,10 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
                     remaining: bytes,
                     sent_us: None,
                     resend_us: 0,
+                    acked_us: 0,
+                    opened: false,
+                    losing: false,
+                    stalled_us: 0,
                 });
             }
         }
@@ -517,20 +655,37 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
             link_bytes_per_us
         };
         let mut budget = active_bytes_per_us * STEP_US as f64;
+        let resent = budget.min(resend_bytes);
+        resend_bytes -= resent;
+        budget -= resent;
+        streams.step(cfg, t, rtt_us / 2);
+        for q in queue.iter_mut().filter(|q| !q.opened) {
+            q.opened = streams.open();
+            if !q.opened {
+                break;
+            }
+        }
         loop {
-            let sending = queue.iter().filter(|q| q.sent_us.is_none()).count();
+            let sending = queue.iter().filter(|q| q.opened && q.sent_us.is_none()).count();
             if sending == 0 || budget <= 1e-9 {
                 break;
             }
             let share = if cfg.fifo_frames { budget } else { budget / sending as f64 };
-            for q in queue.iter_mut().filter(|q| q.sent_us.is_none()) {
+            for q in queue.iter_mut().filter(|q| q.opened && q.sent_us.is_none()) {
                 let used = q.remaining.min(share).min(budget);
                 q.remaining -= used;
                 budget -= used;
                 if q.remaining <= 1e-9 {
                     q.sent_us = Some(t);
-                    q.resend_us = loss.resend_us(q.bytes, rtt_us);
-                    let arrives = t + q.resend_us + rtt_us / 2;
+                    let (rounds, lost) = loss.send(q.bytes);
+                    losses_noticed.extend((1..=rounds).map(|n| t + n * rtt_us * 9 / 8));
+                    resend_bytes += lost as f64 * PACKET_BYTES;
+                    packets_lost += lost;
+                    packets_sent += (q.bytes / PACKET_BYTES).ceil() as u64 + lost;
+                    q.resend_us = rounds * rtt_us * 9 / 8;
+                    let arrives = past_stall(cfg, t + q.resend_us + rtt_us / 2);
+                    q.acked_us = past_stall(cfg, arrives + rtt_us / 2 + ack_delay_us);
+                    streams.ends.push((arrives, q.frame.frame_id));
                     let i = arriving.partition_point(|(a, _)| *a <= arrives);
                     arriving.insert(i, (arrives, q.frame.clone()));
                 }
@@ -564,10 +719,17 @@ pub(crate) fn run(cfg: &SimConfig, encoder: &mut dyn SimEncoder, decoder: Decode
         // The bitrate controller samples the link once a second, as the app does.
         if t >= next_sample {
             next_sample += 1_000_000;
+            // A stall raises QUIC's smoothed RTT for a moment.
+            let stalled = stall_at(cfg, t).or(stall_at(cfg, t.saturating_sub(100_000))).is_some();
+            let (sent, lost) = if packets_sent >= MIN_LOSS_PACKETS {
+                (std::mem::take(&mut packets_sent), std::mem::take(&mut packets_lost))
+            } else {
+                (0, 0)
+            };
             let sample = LinkSample {
-                rtt_ms: cfg.rtt_ms,
-                lost_delta: 0,
-                sent_delta: 500,
+                rtt_ms: cfg.rtt_ms + if stalled { cfg.stall_ms } else { 0 },
+                lost_delta: lost,
+                sent_delta: sent,
                 dropped_frames_delta: std::mem::take(&mut drops_since_sample),
             };
             let changed = controller.update(sample);
@@ -664,7 +826,8 @@ fn inflight_resets(
         let backlogged = delta_unsent > MIN_BACKLOG_BYTES;
         let age = t - q.enqueued_us;
         let overdue = t as f64 - q.done_us;
-        let reason = if !q.frame.keyframe && overdue > stale_after_us {
+        let recovery_us = if q.losing { (rtt_us as f64 * 9.0 / 8.0 * RECOVERY_ROUNDS).min(MAX_RECOVERY_US) } else { 0.0 };
+        let reason = if !q.frame.keyframe && overdue > stale_after_us + recovery_us + q.stalled_us as f64 {
             Some(SimResetReason::Late)
         } else if !q.frame.keyframe && backlogged && age >= backlog_age_us {
             Some(SimResetReason::Backlog)
@@ -852,9 +1015,9 @@ mod tests {
     #[test]
     fn loss_delays_the_expected_share_of_frames() {
         let delayed = |permille, packets: u32| {
-            let mut loss = Loss::new(permille);
+            let mut loss = Loss::new(permille, 1);
             let bytes = f64::from(packets) * PACKET_BYTES;
-            let delays: Vec<u64> = (0..20_000).map(|_| loss.resend_us(bytes, 80_000)).collect();
+            let delays: Vec<u64> = (0..20_000).map(|_| loss.send(bytes).0 * 90_000).collect();
             assert!(delays.iter().all(|d| d % 90_000 == 0), "9/8 of a round trip each time");
             delays.iter().filter(|d| **d > 0).count() as f64 / delays.len() as f64
         };

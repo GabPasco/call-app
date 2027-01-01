@@ -9,8 +9,8 @@ use openh264::formats::YUVBuffer;
 use crate::convert::bgra_to_i420;
 use crate::decoder::{
     DXVA_FALLBACK_FAILURES, DecodeState, DecoderChoice, FrameDecoder, KEYFRAME_REQUEST_INTERVAL,
-    MAX_EMPTY_DECODES, MAX_PENDING, MAX_STUCK_THREADS, MOCK_STEP_LIMIT, Outcome, PENDING_EXPIRY, QUEUE_LEN,
-    REORDER_WAIT, ReceiverInner, STALE_RESYNC_THRESHOLD, TRIAL_PICTURES, TRIAL_QUEUE_LEN,
+    MAX_EMPTY_DECODES, MAX_PENDING, MAX_REORDER_WAIT, MAX_STUCK_THREADS, MOCK_STEP_LIMIT, Outcome, PENDING_EXPIRY,
+    QUEUE_LEN, REORDER_WAIT, ReceiverInner, STALE_RESYNC_THRESHOLD, TRIAL_PICTURES, TRIAL_QUEUE_LEN, reorder_wait,
 };
 use crate::encoder::H264Encoder;
 use crate::sharer::{IDLE_REPEAT, KEYFRAME_REQUEST_SLACK, Pipeline, REFINE};
@@ -216,6 +216,35 @@ fn lasting_gap_requests_keyframe() {
     assert!(mean_abs_diff(&d.to_rgba(), &gradient(W, H, 5)) < 8.0);
     assert!(!st.has_pending());
     assert!(st.handle(&frames[2], ms(1010)).is_empty(), "too late now");
+}
+
+#[test]
+fn a_distant_sender_gets_longer_to_resend() {
+    let ms = Duration::from_millis;
+    // Unknown and short round trips wait as ever; beyond, for a packet lost twice.
+    assert_eq!(reorder_wait(ms(0)), REORDER_WAIT);
+    assert_eq!(reorder_wait(ms(40)), REORDER_WAIT);
+    assert_eq!(reorder_wait(ms(300)), ms(725));
+    assert_eq!(reorder_wait(ms(5000)), MAX_REORDER_WAIT);
+
+    let frames = encode_with_keyframes(4, &[]);
+    let t0 = Instant::now();
+    let gap = |rtt| {
+        let mut st = DecodeState::new().unwrap();
+        st.set_rtt(rtt);
+        assert_eq!(n_decoded(&st.handle(&frames[0], t0)), 1);
+        assert!(st.handle(&frames[2], t0).is_empty());
+        st
+    };
+    let mut near = gap(40);
+    assert!(asks_keyframe(&near.tick(t0 + REORDER_WAIT)));
+    let mut far = gap(300);
+    assert!(far.tick(t0 + ms(670)).is_empty());
+    // Resent twice, it arrives 9/4 of a round trip late, before we ask for a keyframe.
+    let out = far.handle(&frames[1], t0 + ms(675));
+    assert_eq!(n_decoded(&out), 2);
+    assert!(!asks_keyframe(&out));
+    assert!(asks_keyframe(&gap(300).tick(t0 + ms(725))));
 }
 
 #[test]
