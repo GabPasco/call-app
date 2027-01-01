@@ -129,6 +129,11 @@ impl ImageStore {
         ImageState::Loading
     }
 
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.worker.is_none()
+    }
+
     /// Free everything (leaving the chat).
     pub fn clear(&mut self) {
         self.entries.clear();

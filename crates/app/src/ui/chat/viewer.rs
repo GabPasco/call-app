@@ -63,6 +63,11 @@ impl Viewer {
         self.stop();
     }
 
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.conversation.is_some()
+    }
+
     fn stop(&mut self) {
         if self.clip.take().is_some()
             && let Some(v) = &mut self.video

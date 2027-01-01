@@ -262,6 +262,19 @@ impl App {
         if hidden {
             self.chat.viewer.pause();
         }
+        // Pictures take memory only while the chat is on screen. The window is still
+        // drawn once on its way to the tray.
+        let shown = self.chat_visible(&self.shared.state());
+        if !shown {
+            // `begin_chat` would, but it doesn't run while minimized, and a clip would
+            // play on over the ringtone.
+            self.chat.viewer.close();
+        }
+        if self.hiding {
+            ctx.request_repaint();
+        } else if hidden || !shown {
+            self.chat.images.clear();
+        }
         let now = viewing(self.chat.on_screen.as_ref(), hidden, minimized, focused);
         if now != self.chat.viewing {
             self.chat.viewing = now.clone();
@@ -851,5 +864,28 @@ mod tests {
         rig.key(Key::Escape, Modifiers::NONE, SIZE);
         assert_eq!(rig.app.active_sheet, ActiveSheet::None);
         assert!(rig.app.chat.current.is_some(), "Esc closed the viewer only");
+    }
+
+    #[test]
+    fn a_call_coming_in_while_minimized_closes_the_viewer_and_frees_the_pictures() {
+        use eframe::App as _;
+        let mut rig = rig(vec![demo::group()], false);
+        let id = ConversationId::Group(demo::GROUP);
+        rig.app.open_chat(false, id.clone());
+        rig.app.chat.viewer.show(id, demo::group().messages[2].id, 4);
+        rig.app.active_sheet = ActiveSheet::Media;
+        rig.run(SIZE, vec![]);
+        assert!(rig.app.chat.viewer.is_open() && !rig.app.chat.images.is_empty());
+
+        let (peer_name, peer_id) = ("Mira".into(), demo::peer("Mira"));
+        rig.app.shared.state().phase = Phase::Incoming { peer_name, peer_id, room_peers: vec![] };
+        // eframe runs only `logic` for a minimized window.
+        let app = &mut rig.app;
+        let mut out = rig.ctx.run_ui(Default::default(), |ui| {
+            app.logic(&ui.ctx().clone(), &mut eframe::Frame::_new_kittest());
+        });
+        out.textures_delta.clear();
+        assert!(!rig.app.chat.viewer.is_open());
+        assert!(rig.app.chat.images.is_empty());
     }
 }

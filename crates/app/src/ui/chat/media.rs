@@ -46,6 +46,11 @@ pub enum Picture {
 }
 
 impl Images {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.store.is_empty() && self.thumbs.is_empty()
+    }
+
     /// The picture of `att`: the file when it's an image we have (textures at most
     /// `max_side`), else its preview.
     pub fn get(&mut self, ctx: &egui::Context, att: &AttachmentView, max_side: u32) -> Picture {

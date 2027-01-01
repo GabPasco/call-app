@@ -151,7 +151,7 @@ The interface automatically follows your system theme (warm paper in light mode,
    - Hovering a shared screen shows its stream resolution/FPS, sound volume, refresh, stop watching, and full screen (`F11` or double-click).
 5. Save someone as a contact to call them later straight from their tile on the home screen, without a new code. Right-click a contact's tile to message or rename them, copy their ID, or remove them.
 6. **Chat:** click **Chats** on the home screen (or press `Ctrl+T`) for your conversations, and start a new chat or a group from there.
-   - Add photos and videos with the paperclip, by dropping files on the conversation, or by pasting them: up to 10 per message, 200 MB each. Files up to 32 MB from your contacts download by themselves; click the others to get them.
+   - Add photos and videos with the paperclip, by dropping files on the conversation, or by pasting them: up to 10 per message, 200 MB each. Files up to 32 MB from your contacts download by themselves (up to 512 MB a day); click the others to get them.
    - Right-click a message to reply to it or copy it. Click a quoted message to jump to the original.
    - Messages to someone who is offline wait on your device and go out when you're both online.
    - With **Only contacts can call me** on, messages from people who aren't your contacts aren't accepted either, except in groups you're in or in answer to you.
