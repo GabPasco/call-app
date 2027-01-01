@@ -2,6 +2,26 @@
 
 All notable changes to `call-app` are documented in this file.
 
+## [v0.5.0-beta.1] - 2027-01-02
+
+Calls work with `v0.4.0`: the call protocol didn't change. Chat needs this version on both sides.
+
+### Added
+- **Chat:** direct and group conversations (up to 32 people) with replies, photos, videos and files of any kind (up to 200 MB each), during a call or without one. Everything goes straight between devices, with no server: messages wait on your device until the other person is online. File transfers slow down during a call and pause while a screen is shared or watched. (#27)
+
+### Changed
+- **Screen sharing on bad networks:** people with packet loss or a very high ping get far more of the picture. In simulation, a viewer with a 300 ms ping and 3% loss went from 9 to 28 frames per second. For the full effect the viewer needs this version too. On slow or lossy links the picture can run a little further behind. (#28)
+- **Steadier voice:** the app learns from recent stalls how much voice to keep in reserve, and repeats voice for people who lose many packets. On connections that stall, voice can arrive up to about a quarter of a second later; good connections stay as they were. (#28)
+- **Faster reconnects:** after a dropped connection the app keeps trying for a minute instead of 30 seconds, and gets back sooner once the network returns. (#28)
+
+### Fixed
+- **Share quality stuck low after an outage:** a short outage no longer counts as a slow connection, so the picture recovers sooner. (#28)
+- **Slow sending while the app is covered or minimized:** Windows 11 could hold a call to about half its bandwidth while you shared a game or another full-screen window. (#28)
+- **Ping during an outage:** it now rises instead of staying at the last good value. (#28)
+- **Call log:** warnings that came from several threads at once are no longer lost. (#27)
+
+**Full Changelog**: https://github.com/GabPasco/call-app/compare/v0.4.0...v0.5.0-beta.1
+
 ## [v0.4.0] - 2026-12-19
 
 ### Breaking / Protocol
