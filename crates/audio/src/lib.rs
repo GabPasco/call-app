@@ -30,6 +30,8 @@ mod jitter;
 #[cfg(windows)]
 mod loopback;
 mod mixer;
+#[cfg(test)]
+mod net_sim;
 mod resample;
 mod share;
 mod sounds;

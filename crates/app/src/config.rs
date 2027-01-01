@@ -629,6 +629,12 @@ mod tests {
             media + headers + acks <= call_net::MAX_SEND_KBPS,
             "{media} + {headers} + {acks} kbps"
         );
+        // To a peer whose link loses packets, every voice packet goes out twice.
+        let copies = call_audio::VOICE_KBPS;
+        assert!(
+            media + headers + copies + acks <= call_net::MAX_SEND_KBPS,
+            "{media} + {headers} + {copies} + {acks} kbps"
+        );
     }
 
     #[test]

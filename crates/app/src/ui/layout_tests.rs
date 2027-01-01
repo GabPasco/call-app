@@ -198,7 +198,7 @@ fn crowded() -> CallInfo {
     c.sharing_fps = 60;
     c.sharing_audio = true;
     c.audio_error = Some("device lost".into());
-    c.stats.ping_ms = Some(1444);
+    c.stats.ping_ms = Some(12_444);
     c.stats.path = call_net::PathKind::Relay;
     c
 }

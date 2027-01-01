@@ -25,8 +25,9 @@ use tokio::task::JoinHandle;
 use super::logic::{
     Activity, CloseAction, HELLO_TIMEOUT, IncomingCtx, IncomingDecision, LEFT_PEER_TTL,
     RECONNECT_WINDOW, RING_TIMEOUT, choose_watched_share, clean_name, clean_ticket_for,
-    deafen_transition, decide_incoming, is_transient_mesh_decline, keep_own_dial, mesh_dial_delay,
-    normalize_decoders, on_close, reconcile_roster, room_phase, short_id, should_dial_mesh_peer,
+    deafen_transition, decide_incoming, dial_staggered, is_transient_mesh_decline, keep_own_dial,
+    mesh_dial_delay, normalize_decoders, on_close, reconcile_roster, room_phase, short_id,
+    should_dial_mesh_peer,
 };
 use super::media::{AudioCmd, Media, MediaParams, ShareRequest, VideoCmd};
 use super::{
@@ -40,8 +41,15 @@ use crate::call_log::{
 /// Time given to a final control message (Bye / Decline) to reach the peer before closing.
 const FLUSH_DELAY: Duration = Duration::from_millis(400);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// One round of redialing: this many dials, [`REDIAL_STAGGER`] apart, in this much time.
 const REDIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const REDIAL_DIALS: u32 = 4;
+const REDIAL_STAGGER: Duration = Duration::from_millis(2_500);
+/// Pause before redialing someone who was reached but refused or hung up early.
 const REDIAL_BACKOFF: Duration = Duration::from_secs(2);
+/// Pause between rounds when they couldn't be reached at all. A round takes long enough by
+/// itself not to hammer anyone.
+const REDIAL_PAUSE: Duration = Duration::from_millis(500);
 const TICKET_REFRESH: Duration = Duration::from_secs(60);
 /// Cap simultaneous unaccepted join requests so a flood cannot grow memory.
 const MAX_PENDING_JOINS: usize = 8;
@@ -1671,8 +1679,8 @@ impl Controller {
         }
     }
 
-    /// Schedule a dial for `peer_id` in `MeshConnecting` or `Reconnecting`, alternating
-    /// between the peer's ticket (direct addresses) and their bare id (discovery).
+    /// Schedule a round of dials for `peer_id` in `MeshConnecting` or `Reconnecting`,
+    /// alternating between the peer's ticket (direct addresses) and their bare id (discovery).
     fn schedule_peer_dial(&mut self, peer_id: &str, delay: Duration) {
         let Some(node) = self.node.clone() else {
             return;
@@ -1703,10 +1711,12 @@ impl Controller {
         if Instant::now() + delay >= deadline {
             return;
         }
-        let target = match &peer.ticket {
-            Some(t) if attempts.is_multiple_of(2) => t.clone(),
-            _ => peer.id.clone(),
-        };
+        let targets = (0..REDIAL_DIALS)
+            .map(|i| match &peer.ticket {
+                Some(t) if i.is_multiple_of(2) => t.clone(),
+                _ => peer.id.clone(),
+            })
+            .collect();
         *attempts += 1;
         let tx = self.tx.clone();
         let pid = peer.id.clone();
@@ -1714,7 +1724,13 @@ impl Controller {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let result = match tokio::time::timeout(REDIAL_TIMEOUT, node.dial(&target)).await {
+            let dial = |target: String| {
+                let node = node.clone();
+                async move { node.dial(&target).await }
+            };
+            let discard = |call: Call| call.close("duplicate connection");
+            let dials = dial_staggered(targets, REDIAL_STAGGER, dial, discard);
+            let result = match tokio::time::timeout(REDIAL_TIMEOUT, dials).await {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("timed out")),
             };
@@ -2008,7 +2024,7 @@ impl Controller {
                     reason: Some(format!("{e:#}")),
                     attempt: Some(attempts),
                 });
-                self.schedule_peer_dial(&peer_id, REDIAL_BACKOFF);
+                self.schedule_peer_dial(&peer_id, REDIAL_PAUSE);
             }
         }
     }

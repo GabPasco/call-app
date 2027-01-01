@@ -1,10 +1,14 @@
 //! Pure decision helpers for the controller and UI, kept free of I/O so they can be unit tested.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::time::Duration;
 
-use call_net::ConnStats;
-use call_proto::{MAX_ROOM_SIZE, MAX_ROSTER_MEMBERS, PeerMember, RoomId};
-use call_video::{LinkSample, VideoCodec};
+use anyhow::Result;
+use call_net::{AudioPacket, ConnStats};
+use call_proto::{FRAME_SAMPLES, MAX_ROOM_SIZE, MAX_ROSTER_MEMBERS, PeerMember, RoomId};
+use call_video::{LinkSample, RttTracker, VideoCodec};
+use tokio::task::JoinSet;
 
 use super::{PeerStatus, Phase};
 use crate::config::{SHARE_MAX_BITRATE_KBPS, SHARE_MIN_BITRATE_KBPS};
@@ -21,13 +25,18 @@ pub const AUTO_MIN_MAX_KBPS: u32 = 800;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an outgoing or incoming call rings before giving up.
 pub const RING_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long we try to restore a dropped call.
-pub const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+/// How long we try to restore a dropped call. A peer whose relay connection died without a
+/// word needs about 20 s to notice and reconnect to the relay before we can reach them, so
+/// this leaves room for that to take two tries.
+pub const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 /// How long after the lower id should have dialed the higher one dials itself, in case
 /// the other side can't (see [`mesh_dial_delay`]).
 pub const MESH_FALLBACK: Duration = Duration::from_secs(5);
 /// How long someone who left stays out of the roster: others may still list them.
 pub const LEFT_PEER_TTL: Duration = Duration::from_secs(30);
+
+/// Fewest packets a second of a share's link is judged by, see [`aggregate_link_sample`].
+pub const MIN_LOSS_PACKETS: u64 = 100;
 
 /// Longest name shown for a peer, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
@@ -329,6 +338,238 @@ pub fn link_sample(prev: Option<&ConnStats>, cur: &ConnStats) -> LinkSample {
     }
 }
 
+/// Tells the seconds in which a link was cut off from those in which it was slow. Nothing
+/// at all comes back during an outage (a live one returns at least a ping every second).
+/// The frames dropped meanwhile, and the packets found lost when the link returns, say
+/// nothing about how much it carries: lowering the bitrate for them only leaves the viewer
+/// with a minute of poor picture after every outage.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutageWatch {
+    /// How long nothing has arrived.
+    silent: Duration,
+}
+
+impl OutageWatch {
+    /// Whether the sample of a poll that saw `recv_bytes` arrive in `interval` belongs to
+    /// an outage.
+    pub fn is_outage(&mut self, recv_bytes: u64, interval: Duration) -> bool {
+        let was_silent = !self.silent.is_zero();
+        self.silent = if recv_bytes == 0 { self.silent + interval } else { Duration::ZERO };
+        was_silent || !self.silent.is_zero()
+    }
+
+    /// The ping to show, given the last one measured: no answer for seconds means it is at
+    /// least that long, not that it is still what it was.
+    pub fn ping_ms(&self, last: Option<u32>) -> Option<u32> {
+        let silent = self.silent.as_millis() as u32;
+        last.map(|ms| if silent >= 2_000 { ms.max(silent) } else { ms })
+    }
+}
+
+/// Decides whether voice to a peer is sent with [`VoiceCopies`], from the loss measured on
+/// everything we send them. Update all of them about once a second with [`Self::update_all`].
+///
+/// Copies help against loss the link has anyway and make it worse when our own packets
+/// overfill it, which can't be told beforehand: a full queue that lasts looks like a longer
+/// path, and a short one hardly delays anything. So they are tried, and given up for a
+/// while if the loss or the RTT goes up with them. Loss makes everyone's stop: they share
+/// our uplink, and those who started later only know the loss it had by then.
+#[derive(Debug, Default)]
+pub struct LossWatch {
+    prev: Option<ConnStats>,
+    rtt: RttTracker,
+    /// Packets lost and sent lately, older ones counting less.
+    lost: f64,
+    sent: f64,
+    /// Updates in a row that spoke for a change: starting copies, or giving them up.
+    streak: u32,
+    /// Copies are on: the loss ratio when they started.
+    before: Option<f64>,
+    /// Updates they have been on.
+    on_for: u32,
+    /// Updates left before they are tried again.
+    hold_off: u32,
+    /// Times in a row they were given up.
+    failures: u32,
+    /// Updates left to ignore because of an outage.
+    skip: u32,
+}
+
+impl LossWatch {
+    /// Loss ratio from which copies are sent, and below which they stop. Opus' own FEC
+    /// hides less than that.
+    const START: f64 = 0.05;
+    const STOP: f64 = 0.02;
+    /// How much of the past is kept per update: a memory of about five.
+    const KEEP: f64 = 0.8;
+    /// Too few packets to judge by: about two seconds of voice.
+    const MIN_SENT: f64 = 100.0;
+    /// Updates the loss has to last before copies start, so that what it was without them
+    /// is known.
+    const SETTLE: u32 = 5;
+    /// Updates in a row that the loss has to be up for copies to be blamed: a link that
+    /// loses packets in bursts has bad seconds anyway.
+    const WORSE: u32 = 3;
+    /// Updates without copies after they made things worse, doubled for each time in a row
+    /// up to this many times: every try costs a full uplink some seconds of voice. Copies
+    /// that last that long worked.
+    const HOLD_OFF: u32 = 60;
+    const MAX_DOUBLINGS: u32 = 3;
+    /// An outage says nothing about the loss. What was in flight is found lost in the two
+    /// updates after the last silent one.
+    const SKIP: u32 = 3;
+
+    /// Loss ratio with copies that they are to blame for, when it was `before` without.
+    fn worse_than(before: f64) -> f64 {
+        before * 1.5 + 0.04
+    }
+
+    pub fn update_all<'a>(peers: impl Iterator<Item = (&'a mut LossWatch, ConnStats)>) {
+        let mut worse = false;
+        let all: Vec<_> = peers
+            .map(|(watch, cur)| {
+                worse |= watch.update(cur);
+                watch
+            })
+            .collect();
+        if worse {
+            all.into_iter().for_each(Self::give_up);
+        }
+    }
+
+    /// Whether to send copies.
+    pub fn copies(&self) -> bool {
+        self.before.is_some()
+    }
+
+    fn give_up(&mut self) {
+        self.before = None;
+        self.streak = 0;
+        self.hold_off = Self::HOLD_OFF << self.failures.min(Self::MAX_DOUBLINGS);
+        self.failures += 1;
+    }
+
+    /// Returns true if copies made the loss worse.
+    fn update(&mut self, cur: ConnStats) -> bool {
+        if self.prev.as_ref().is_some_and(|p| cur.recv_bytes == p.recv_bytes) {
+            self.skip = Self::SKIP;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            self.prev = Some(cur);
+            return false;
+        }
+        let s = link_sample(self.prev.as_ref(), &cur);
+        // A growing queue: these losses are congestion, more packets would add to it.
+        let congested = self.rtt.observe(cur.rtt_ms);
+        self.prev = Some(cur);
+        self.lost = self.lost * Self::KEEP + s.lost_delta as f64;
+        self.sent = self.sent * Self::KEEP + s.sent_delta as f64;
+        let loss = if self.sent >= Self::MIN_SENT { self.lost / self.sent } else { 0.0 };
+        if let Some(before) = self.before {
+            self.on_for += 1;
+            if self.on_for >= Self::HOLD_OFF {
+                self.failures = 0;
+            }
+            // This second by itself too: the average remembers a short dropout for longer.
+            let limit = Self::worse_than(before);
+            let worse = loss > limit && s.lost_delta as f64 > limit * s.sent_delta as f64;
+            self.streak = if worse { self.streak + 1 } else { 0 };
+            if self.streak >= Self::WORSE {
+                return true;
+            }
+            if congested {
+                self.give_up();
+            } else if loss < Self::STOP {
+                self.before = None;
+                self.streak = 0;
+            }
+        } else if self.hold_off > 0 {
+            self.hold_off -= 1;
+        } else if congested || loss < Self::START {
+            self.streak = 0;
+        } else {
+            self.streak += 1;
+            if self.streak >= Self::SETTLE {
+                self.streak = 0;
+                self.on_for = 0;
+                self.before = Some(loss);
+            }
+        }
+        false
+    }
+
+    pub fn loss_pct(&self) -> f32 {
+        if self.sent > 0.0 { (self.lost / self.sent * 100.0) as f32 } else { 0.0 }
+    }
+}
+
+/// A second copy of each voice packet, to send along with the one [`Self::BACK`] later.
+/// Opus' FEC recovers a single lost packet; this covers losing that many in a row. The
+/// receiver drops the copies it doesn't need, so any version understands them.
+#[derive(Debug, Default)]
+pub struct VoiceCopies {
+    recent: VecDeque<AudioPacket>,
+}
+
+impl VoiceCopies {
+    pub const BACK: usize = 2;
+
+    /// `pkt` is being sent: the earlier packet to repeat with it.
+    pub fn next(&mut self, pkt: &AudioPacket) -> Option<AudioPacket> {
+        let copy = (self.recent.len() >= Self::BACK)
+            .then(|| self.recent.pop_front())
+            .flatten();
+        self.recent.push_back(pkt.clone());
+        // Not across a pause (muted meanwhile): far too late to be of use.
+        let gap = (Self::BACK * FRAME_SAMPLES) as u32;
+        copy.filter(|c| pkt.timestamp.wrapping_sub(c.timestamp) == gap)
+    }
+}
+
+/// Dial `targets` in order, each `stagger` after the one before without giving up on the
+/// earlier ones, until one connects. Fails when all of them have.
+///
+/// A lone attempt retransmits its first packet after 1, 3 and 7 s, so a peer who becomes
+/// reachable in between is noticed seconds late; a fresh attempt asks again right away.
+pub async fn dial_staggered<T, F>(
+    targets: Vec<String>,
+    stagger: Duration,
+    dial: impl Fn(String) -> F,
+    discard: impl Fn(T),
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    let mut targets = targets.into_iter().peekable();
+    let mut dials = JoinSet::new();
+    let mut error = anyhow::anyhow!("nowhere to dial");
+    let mut timer = tokio::time::interval(stagger);
+    while targets.peek().is_some() || !dials.is_empty() {
+        tokio::select! {
+            _ = timer.tick(), if targets.peek().is_some() => {
+                if let Some(t) = targets.next() {
+                    dials.spawn(dial(t));
+                }
+            }
+            Some(done) = dials.join_next() => match done {
+                Ok(Ok(conn)) => {
+                    while let Some(other) = dials.try_join_next() {
+                        if let Ok(Ok(other)) = other {
+                            discard(other);
+                        }
+                    }
+                    return Ok(conn);
+                }
+                Ok(Err(e)) => error = e,
+                Err(e) => error = e.into(),
+            },
+        }
+    }
+    Err(error)
+}
+
 pub fn loss_pct(sample: &LinkSample) -> f32 {
     if sample.sent_delta == 0 {
         0.0
@@ -340,18 +581,19 @@ pub fn loss_pct(sample: &LinkSample) -> f32 {
 /// One sample for the whole audience of a share, which is encoded once for everybody:
 /// the worst of each measure, so it adapts to the weakest link. `None` when nobody
 /// watches (nothing to adapt to).
+///
+/// A link that carried only a few packets says little about its loss (one lost of ten is
+/// not 10%), so it is counted as if it had carried [`MIN_LOSS_PACKETS`].
 pub fn aggregate_link_sample(watchers: &[LinkSample]) -> Option<LinkSample> {
-    let ratio = |s: &LinkSample| match s.sent_delta {
-        0 => 0.0,
-        sent => s.lost_delta as f64 / sent as f64,
-    };
+    let sent = |s: &LinkSample| s.sent_delta.max(MIN_LOSS_PACKETS);
+    let ratio = |s: &LinkSample| s.lost_delta as f64 / sent(s) as f64;
     let lossiest = watchers
         .iter()
         .max_by(|a, b| ratio(a).total_cmp(&ratio(b)))?;
     Some(LinkSample {
         rtt_ms: watchers.iter().map(|s| s.rtt_ms).max()?,
         lost_delta: lossiest.lost_delta,
-        sent_delta: lossiest.sent_delta,
+        sent_delta: if lossiest.lost_delta > 0 { sent(lossiest) } else { lossiest.sent_delta },
         dropped_frames_delta: watchers.iter().map(|s| s.dropped_frames_delta).max()?,
     })
 }
@@ -968,7 +1210,7 @@ mod tests {
             (30, 1, 100, 2)
         );
         // Each measure from the link that is worst at it. Loss is compared as a ratio:
-        // 5 of 50 is worse than 8 of 1000.
+        // 5 of 50 (counted as 5 of 100) is worse than 8 of 1000.
         let worst = aggregate_link_sample(&[
             sample(20, 8, 1000, 0),
             sample(90, 0, 0, 1),
@@ -977,7 +1219,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (worst.rtt_ms, worst.lost_delta, worst.sent_delta, worst.dropped_frames_delta),
-            (90, 5, 50, 4)
+            (90, 5, 100, 4)
         );
         // An idle link has no loss.
         assert_eq!(loss_pct(&aggregate_link_sample(&[sample(10, 0, 0, 0)]).unwrap()), 0.0);
@@ -1150,5 +1392,337 @@ mod tests {
             decide_share_update(false, true, true),
             ShareUpdateAction::Restart
         );
+    }
+
+    /// One second of a link, as the 1 Hz poll sees it.
+    fn second(sent: u64, lost: u64, dropped: u64) -> LinkSample {
+        LinkSample {
+            rtt_ms: 140,
+            lost_delta: lost,
+            sent_delta: sent,
+            dropped_frames_delta: dropped,
+        }
+    }
+
+    /// A viewer's 10 s outage from a real call log: (bytes received, sample) per second.
+    /// The link had been carrying a growing share before, and did again after.
+    fn outage() -> Vec<(u64, LinkSample)> {
+        let mut secs = vec![(1_100, second(124, 0, 19))];
+        secs.extend([32, 28, 19, 15, 11, 3, 4, 11, 10].map(|dropped| (0, second(2, 0, dropped))));
+        // It comes back: what was in flight turns out to be lost.
+        secs.push((9_000, second(60, 40, 6)));
+        secs
+    }
+
+    #[test]
+    fn an_outage_does_not_cost_the_viewer_the_bitrate() {
+        use call_video::{BitrateController, ShareSettings};
+        // Bitrate after the outage, and seconds until it is back where it was.
+        let replay = |ignore_outage: bool| {
+            let settings = ShareSettings { bitrate_kbps: 827, fps: 60, ..Default::default() };
+            let mut c = BitrateController::with_max_kbps(settings, 1_300);
+            let mut watch = OutageWatch::default();
+            for (recv, s) in outage() {
+                if !watch.is_outage(recv, Duration::from_secs(1)) || !ignore_outage {
+                    c.update_with_rtt(s, false);
+                }
+            }
+            let after = c.bitrate_kbps();
+            let mut secs = 0;
+            while c.bitrate_kbps() < 827 {
+                c.update_with_rtt(second(160, 0, 0), false);
+                secs += 1;
+            }
+            (after, secs)
+        };
+        let (before, now) = (replay(false), replay(true));
+        println!("after the outage (kbps, seconds to recover): {before:?} -> {now:?}");
+        assert!(now.0 >= 827 * 3 / 4, "{now:?}");
+        assert!(now.1 < before.1 / 2, "{before:?} -> {now:?}");
+    }
+
+    #[test]
+    fn outage_watch_skips_silent_seconds_and_the_one_after() {
+        let mut w = OutageWatch::default();
+        let mut poll = |recv| (w.is_outage(recv, Duration::from_secs(1)), w.ping_ms(Some(80)));
+        assert_eq!([poll(500), poll(300)], [(false, Some(80)); 2]);
+        // One quiet second proves nothing about the ping; from then on it is that long.
+        assert_eq!([poll(0), poll(0)], [(true, Some(80)), (true, Some(2_000))]);
+        assert_eq!(poll(0), (true, Some(3_000)));
+        assert_eq!([poll(900), poll(900)], [(true, Some(80)), (false, Some(80))]);
+        assert_eq!(w.ping_ms(None), None);
+    }
+
+    #[test]
+    fn a_handful_of_packets_is_not_a_loss_rate() {
+        // One lost of ten says less than 30 of 500, and isn't congestion by itself.
+        let (quiet, lossy) = (second(10, 1, 0), second(500, 30, 0));
+        let agg = aggregate_link_sample(&[quiet, lossy]).unwrap();
+        assert_eq!((agg.lost_delta, agg.sent_delta), (30, 500));
+        let agg = aggregate_link_sample(&[quiet]).unwrap();
+        assert!(loss_pct(&agg) <= 1.0, "{agg:?}");
+        // Losing a good part of them still shows.
+        let agg = aggregate_link_sample(&[second(40, 8, 0)]).unwrap();
+        assert!(loss_pct(&agg) >= 8.0, "{agg:?}");
+        // Nothing lost: passed on as it is.
+        assert_eq!(aggregate_link_sample(&[second(10, 0, 3)]).unwrap().sent_delta, 10);
+    }
+
+    /// Feed a second of `sent` packets with `lost` of them gone.
+    fn lose(w: &mut LossWatch, total: &mut ConnStats, rtt_ms: u32, sent: u64, lost: u64) -> bool {
+        total.rtt_ms = rtt_ms;
+        total.sent_packets += sent;
+        total.lost_packets += lost;
+        total.recv_bytes += 5_000;
+        LossWatch::update_all([(&mut *w, total.clone())].into_iter());
+        w.copies()
+    }
+
+    #[test]
+    fn voice_is_repeated_only_on_lossy_uncongested_links() {
+        let (mut w, mut t) = (LossWatch::default(), ConnStats::default());
+        // What was lost before we looked doesn't count, nor do the first few packets.
+        assert!(!lose(&mut w, &mut t, 80, 1_000, 500));
+        assert!(!lose(&mut w, &mut t, 80, 50, 10));
+        for _ in 0..10 {
+            lose(&mut w, &mut t, 80, 60, 0);
+        }
+        // A single bad second of a good link is not enough...
+        assert!(!lose(&mut w, &mut t, 80, 60, 6));
+        // ...8% that stays is, until it is nearly gone.
+        assert!((0..15).any(|_| lose(&mut w, &mut t, 80, 60, 5)));
+        assert!((0..10).all(|_| lose(&mut w, &mut t, 80, 60, 2)), "3% keeps them on");
+        assert!((0..10).any(|_| !lose(&mut w, &mut t, 80, 60, 0)));
+
+        // The same loss with a growing queue is congestion, also once the queue has lasted
+        // so long that it passes for the normal RTT.
+        assert!((0..15).any(|_| lose(&mut w, &mut t, 80, 60, 6)));
+        assert!((0..3).any(|_| !lose(&mut w, &mut t, 400, 60, 6)));
+        assert!((0..40).all(|_| !lose(&mut w, &mut t, 400, 60, 6)));
+    }
+
+    /// What [`LossWatch`] does to the link it watches: voice to `peers` shares an uplink of
+    /// `kbps` that queues up to `buffer_ms` and drops the rest, and loses `random` of the
+    /// packets anyway, `burst` at a time on average. Returns the loss before copies could
+    /// start, the average afterwards, and the share of the time they were on.
+    fn closed_loop(
+        peers: usize,
+        kbps: f64,
+        buffer_ms: f64,
+        random: f64,
+        burst: f64,
+    ) -> [f64; 3] {
+        const SECS: usize = 600;
+        const PACKET_BITS: f64 = call_audio::VOICE_KBPS as f64 * 20.0;
+        let mut seed = 7u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut watches: Vec<_> =
+            (0..peers).map(|_| (LossWatch::default(), ConnStats::default(), false)).collect();
+        let (mut queue, mut on) = (0.0f64, 0);
+        let mut per_sec = Vec::new();
+        for _ in 0..SECS {
+            let (mut lost, mut sent) = (0, 0);
+            for frame in 0..50 {
+                queue = (queue - kbps * 20.0).max(0.0);
+                for i in 0..peers {
+                    let (watch, stats, losing) = &mut watches[(i + frame) % peers];
+                    for _ in 0..1 + usize::from(watch.copies()) {
+                        let full = queue >= kbps * buffer_ms;
+                        queue += if full { 0.0 } else { PACKET_BITS };
+                        *losing = unit()
+                            < if *losing {
+                                1.0 - 1.0 / burst
+                            } else {
+                                random / (1.0 - random) / burst
+                            };
+                        let gone = u64::from(full || *losing);
+                        stats.sent_packets += 1;
+                        stats.lost_packets += gone;
+                        (lost, sent) = (lost + gone, sent + 1);
+                    }
+                }
+            }
+            per_sec.push(lost as f64 / sent as f64);
+            LossWatch::update_all(watches.iter_mut().map(|(watch, stats, _)| {
+                stats.rtt_ms = 60 + (queue / kbps) as u32;
+                stats.recv_bytes += 5_000;
+                (watch, stats.clone())
+            }));
+            on += watches.iter().filter(|(w, ..)| w.copies()).count();
+        }
+        let mean = |s: &[f64]| s.iter().sum::<f64>() / s.len() as f64;
+        [mean(&per_sec[..5]), mean(&per_sec[5..]), on as f64 / (SECS * peers) as f64]
+    }
+
+    #[test]
+    fn someones_dropout_does_not_stop_the_copies_of_others() {
+        // Packets sent and lost and whether anything arrived, by second. The dropout lasts
+        // 3 s and is found out at once or a second later, or is too short for a silent one.
+        let (sent, lost) = (100, 8);
+        let silent = (100, 0, false);
+        let dropouts: [&[(u64, u64, bool)]; 3] = [
+            &[silent, silent, silent, (100, 300, true)],
+            &[silent, silent, silent, (100, 20, true), (100, 290, true)],
+            &[(100, 80, true), (100, 70, true)],
+        ];
+        for dropout in dropouts {
+            let mut watches: [(LossWatch, ConnStats); 2] = Default::default();
+            let mut second = |theirs: (u64, u64, bool)| {
+                LossWatch::update_all(watches.iter_mut().zip([theirs, (sent, lost, true)]).map(
+                    |((watch, stats), (sent, lost, heard))| {
+                        stats.rtt_ms = 80;
+                        stats.sent_packets += sent;
+                        stats.lost_packets += lost;
+                        stats.recv_bytes += if heard { 5_000 } else { 0 };
+                        (watch, stats.clone())
+                    },
+                ));
+                [watches[0].0.copies(), watches[1].0.copies()]
+            };
+            for _ in 0..20 {
+                second((sent, lost, true));
+            }
+            for &s in dropout.iter().chain([&(sent, lost, true); 20]) {
+                assert_eq!(second(s), [true, true], "{dropout:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_outage_of_a_good_link_does_not_start_copies() {
+        let (mut w, mut t) = (LossWatch::default(), ConnStats::default());
+        for _ in 0..10 {
+            assert!(!lose(&mut w, &mut t, 80, 100, 0));
+        }
+        for _ in 0..3 {
+            t.sent_packets += 100;
+            LossWatch::update_all([(&mut w, t.clone())].into_iter());
+        }
+        assert!(!lose(&mut w, &mut t, 80, 100, 200));
+        assert!(!lose(&mut w, &mut t, 80, 100, 100));
+        assert!((0..20).all(|_| !lose(&mut w, &mut t, 80, 100, 0)));
+    }
+
+    #[test]
+    fn copies_that_make_the_loss_worse_are_given_up() {
+        let run = |name: &str, r: [f64; 3]| {
+            let [before, after, on] = r.map(|x| x * 100.0);
+            println!("{name}: loss {before:.1}% -> {after:.1}%, copies on {on:.0}%");
+            r
+        };
+        // Our own voice overfills the uplink: a queue that lasts, and one too short to notice.
+        for buffer_ms in [20.0, 300.0] {
+            for (peers, kbps) in [(3, 145.0), (7, 340.0)] {
+                let name = format!("{peers} peers, {kbps} kbps, {buffer_ms} ms buffer");
+                let [_, loss, on] = run(&name, closed_loop(peers, kbps, buffer_ms, 0.0, 1.0));
+                assert!(on < 0.03 && loss < 0.085, "about 7% without copies");
+            }
+            // It carries the voice, and loses some anyway, but not twice the voice.
+            let name = format!("7 peers, 600 kbps, {buffer_ms} ms buffer, 6% random");
+            let [_, loss, on] = run(&name, closed_loop(7, 600.0, buffer_ms, 0.06, 1.0));
+            assert!(on < 0.3 && loss < 0.08);
+        }
+        // Loss that isn't ours keeps them on, in bursts too.
+        for (random, burst, least) in [(0.08, 1.0, 0.95), (0.2, 1.0, 0.95), (0.08, 5.0, 0.8)] {
+            let name = format!("5 Mbps, {random} random, bursts of {burst}");
+            let [_, _, on] = run(&name, closed_loop(1, 5_000.0, 20.0, random, burst));
+            assert!(on > least);
+        }
+        let r = closed_loop(7, 5_000.0, 20.0, 0.08, 5.0);
+        let [_, _, on] = run("7 peers, 5 Mbps, 0.08 random, bursts of 5", r);
+        assert!(on > 0.7, "one peer's bad seconds rarely stop everyone's");
+    }
+
+    #[test]
+    fn voice_copies_follow_two_packets_later_but_not_across_a_pause() {
+        let pkt = |seq: u16, frame: u32| AudioPacket {
+            seq,
+            timestamp: frame * FRAME_SAMPLES as u32,
+            data: vec![seq as u8],
+        };
+        let mut c = VoiceCopies::default();
+        let mut next = |seq, frame| c.next(&pkt(seq, frame)).map(|p| p.seq);
+        assert_eq!([next(7, 0), next(8, 1)], [None, None]);
+        assert_eq!([next(9, 2), next(10, 3)], [Some(7), Some(8)]);
+        // Muted for 100 frames: seqs go on, the packets from before are worthless.
+        assert_eq!([next(11, 104), next(12, 105), next(13, 106)], [None, None, Some(11)]);
+    }
+
+    #[tokio::test]
+    async fn staggered_dials_take_the_first_that_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stagger = Duration::from_millis(40);
+        let (started, discarded) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let dial = |target: String| {
+            started.fetch_add(1, Ordering::Relaxed);
+            async move {
+                match target.as_str() {
+                    "dead" => std::future::pending().await,
+                    "refused" => Err(anyhow::anyhow!("refused")),
+                    _ => Ok(target),
+                }
+            }
+        };
+        let run = |targets: &[&str]| {
+            let targets = targets.iter().map(|t| t.to_string()).collect();
+            dial_staggered(targets, stagger, dial, |_| {
+                discarded.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        // The first one hangs: the next starts without waiting for it to give up.
+        let t0 = std::time::Instant::now();
+        assert_eq!(run(&["dead", "refused", "up", "up"]).await.unwrap(), "up");
+        assert!(t0.elapsed() >= stagger * 2);
+        assert_eq!(started.load(Ordering::Relaxed), 3, "no more dials once connected");
+        assert_eq!(discarded.load(Ordering::Relaxed), 0);
+        let e = run(&["refused", "refused"]).await.unwrap_err();
+        assert_eq!(e.to_string(), "refused");
+        assert!(run(&[]).await.is_err());
+    }
+
+    /// Real endpoints on this PC: an old address that no longer answers doesn't hold up the
+    /// good one, and several dials answered at once leave a single connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn staggered_dials_reach_a_real_peer_once() {
+        use call_net::{Call, Node};
+        let (us, gone, peer) = (
+            Node::bind_local(None).await.unwrap(),
+            Node::bind_local(None).await.unwrap(),
+            Node::bind_local(None).await.unwrap(),
+        );
+        let (dead, good) = (gone.ticket().await.unwrap(), peer.ticket().await.unwrap());
+        gone.shutdown().await;
+        let accepted = tokio::spawn(async move {
+            // Busy for a moment, so that more than one dial is waiting.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let mut calls = Vec::new();
+            while let Ok(Ok(Some(c))) =
+                tokio::time::timeout(Duration::from_secs(2), peer.accept()).await
+            {
+                calls.push(c);
+            }
+            calls
+        });
+        let dial = |t: String| {
+            let us = us.clone();
+            async move { us.dial(&t).await }
+        };
+        let targets = vec![dead, good.clone(), good.clone(), good];
+        let stagger = Duration::from_millis(200);
+        let call = tokio::time::timeout(
+            Duration::from_secs(10),
+            dial_staggered(targets, stagger, dial, |c: Call| c.close("duplicate connection")),
+        )
+        .await
+        .expect("must not wait for the dead address")
+        .unwrap();
+        let calls = accepted.await.unwrap();
+        assert!(!call.is_closed());
+        let open = calls.iter().filter(|c| !c.is_closed()).count();
+        assert_eq!(open, 1, "of {} accepted", calls.len());
+        call.close("done");
     }
 }
