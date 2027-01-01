@@ -2,7 +2,7 @@
 //! sizes people use, and checks that nothing runs off the sides.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Pos2, Rect, Shape, Vec2, vec2};
 
@@ -22,10 +22,12 @@ enum Sheet {
     Rename,
 }
 
-struct Rig {
-    ctx: egui::Context,
-    app: App,
+pub(super) struct Rig {
+    pub ctx: egui::Context,
+    pub app: App,
     time: f64,
+    /// The window has the keyboard.
+    pub focused: bool,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -55,17 +57,21 @@ impl Painted {
 
     /// Text cut off by the window's sides or by whatever it is drawn in.
     fn cut_off_sideways(&self) -> Vec<&(String, Rect, Rect)> {
-        self.texts
-            .iter()
-            .filter(|(_, r, clip)| {
-                let seen = clip.intersect(self.screen);
-                // Scrolled out of view vertically: not visible at all.
-                r.bottom() > seen.top()
-                    && r.top() < seen.bottom()
-                    && (r.left() < seen.left() - 0.5 || r.right() > seen.right() + 0.5)
-            })
-            .collect()
+        cut_off(&self.texts, self.screen)
     }
+}
+
+fn cut_off(texts: &[(String, Rect, Rect)], screen: Rect) -> Vec<&(String, Rect, Rect)> {
+    texts
+        .iter()
+        .filter(|(_, r, clip)| {
+            let seen = clip.intersect(screen);
+            // Scrolled out of view vertically: not visible at all.
+            r.bottom() > seen.top()
+                && r.top() < seen.bottom()
+                && (r.left() < seen.left() - 0.5 || r.right() > seen.right() + 0.5)
+        })
+        .collect()
 }
 
 fn collect_texts(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
@@ -81,7 +87,7 @@ fn collect_texts(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>)
 }
 
 impl Rig {
-    fn new(info: CallInfo) -> Self {
+    pub fn new(info: CallInfo) -> Self {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let dir = std::env::temp_dir().join("call-app-layout-tests");
         let config = Config {
@@ -108,7 +114,57 @@ impl Rig {
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let updater = Updater::new(rt.handle(), shared.clone());
         let app = App::new(ControllerHandle::detached(shared), updater, &ctx, "call-app".into(), None);
-        Self { ctx, app, time: 0.0, _rt: rt }
+        Self { ctx, app, time: 0.0, focused: true, _rt: rt }
+    }
+
+    /// One frame of the whole app, as eframe runs it, in a focused window.
+    /// `content` is the window without its title bar.
+    pub fn pass(&mut self, content: Vec2, scale: f32, events: Vec<egui::Event>) -> egui::FullOutput {
+        use eframe::App as _;
+        let screen = Rect::from_min_size(Pos2::ZERO, content + chrome_extra());
+        self.time += 0.1;
+        let mut input =
+            egui::RawInput { time: Some(self.time), screen_rect: Some(screen), events, ..Default::default() };
+        let window = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        window.native_pixels_per_point = Some(scale);
+        window.focused = Some(self.focused);
+        let mut frame = eframe::Frame::_new_kittest();
+        let app = &mut self.app;
+        self.ctx.run_ui(input, |ui| {
+            app.logic(&ui.ctx().clone(), &mut frame);
+            app.ui(ui, &mut frame);
+        })
+    }
+
+    /// Run the whole app for a frame with `events`, then until it settles. Returns the
+    /// text on screen and how soon the last frame wanted another.
+    pub fn run(&mut self, content: Vec2, events: Vec<egui::Event>) -> (Vec<(String, Rect, Rect)>, Duration) {
+        let mut events = Some(events);
+        let (mut texts, mut again) = (Vec::new(), Duration::MAX);
+        for _ in 0..5 {
+            let mut out = self.pass(content, 1.0, events.take().unwrap_or_default());
+            out.textures_delta.clear();
+            again = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+            texts.clear();
+            for s in &out.shapes {
+                collect_texts(&s.shape, s.clip_rect, &mut texts);
+            }
+        }
+        (texts, again)
+    }
+
+    pub fn click(&mut self, pos: Pos2, button: egui::PointerButton, content: Vec2) -> Vec<(String, Rect, Rect)> {
+        let modifiers = egui::Modifiers::NONE;
+        self.run(content, vec![egui::Event::PointerMoved(pos)]);
+        self.run(content, vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers }]);
+        self.run(content, vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers }]).0
+    }
+
+    pub fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers, content: Vec2) -> Vec<(String, Rect, Rect)> {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        self.run(content, vec![egui::Event::ModifiersChanged(modifiers), event(true)]);
+        let none = egui::Modifiers::NONE;
+        self.run(content, vec![event(false), egui::Event::ModifiersChanged(none)]).0
     }
 
     /// Draw the call with `sheet` over it in a window with room for `content`.
@@ -139,7 +195,7 @@ impl Rig {
                 let ctx = ui.ctx().clone();
                 let state = app.shared.snapshot();
                 if chrome::CUSTOM_TITLE_BAR {
-                    chrome::title_bar(ui, kit::palette(&ctx), &super::status_title("call-app", &state));
+                    chrome::title_bar(ui, kit::palette(&ctx), &super::status_title("call-app", &state, 0));
                 }
                 bounds = kit::sheet_bounds(&ctx);
                 app.in_call(ui, &state, false);
@@ -755,4 +811,98 @@ fn sheets_clamp_inside_min_viewport_and_keep_pinned_chrome_visible() {
     assert_inside_sheet("Rename", &p, rect, "Rename contact");
     assert_inside_sheet("Rename", &p, rect, "Save");
     assert_inside_sheet("Rename", &p, rect, "Cancel");
+}
+
+/// Chats with names and words of every awkward length.
+fn awkward_chats() -> crate::chat::ChatState {
+    use super::chat::demo::{self, ME, Talk, photo, ready, video};
+    use crate::chat::{ConversationId, FileState};
+
+    let long_name = "Maximiliana Wolfeschlegelsteinhausen-Bergedorf of Somewhere";
+    let mut t = Talk::new(1_700_000_000_000, 5000);
+    let word = "W".repeat(400);
+    let first = t.say(long_name, 1, &word);
+    t.say(ME, 1, &format!("https://example.com/{}", "a/b-c_".repeat(60)));
+    let q = t.quote(first);
+    t.send(ME, 1, "ok", vec![], Some(q));
+    let pics = (1..=8).map(|n| photo(n, 4000, 100, if n % 2 == 0 { ready() } else { FileState::Waiting })).collect();
+    t.send(long_name, 1, "line one\n\nline two\n", pics, None);
+    t.send(long_name, 1, "", vec![photo(9, 0, 0, FileState::Failed("no\nspace".into()))], None);
+    t.send(ME, 1, "", vec![video(7, FileState::Remote)], None);
+    t.system(1, &format!("{long_name} renamed the group to \"{}\"", "long title ".repeat(20)));
+    let mut group = (*t.done(ConversationId::Group(demo::GROUP), &"Long group name ".repeat(8), &[(long_name, true), ("Bo", false)], 1234)).clone();
+    group.has_older = true;
+    let mut state = demo::state();
+    state.conversations.retain(|c| c.id != group.id);
+    state.conversations.insert(0, Arc::new(group));
+    state.error = Some("Couldn't save the chat history: there is not enough space on the disk. Free some and try again.".into());
+    state
+}
+
+#[test]
+fn nothing_in_the_chats_runs_off_the_sides() {
+    use super::chat::demo;
+    use crate::chat::ConversationId;
+    use crate::config::Contact;
+
+    let group = ConversationId::Group(demo::GROUP);
+    for in_call in [false, true] {
+        let mut rig = Rig::new(crowded());
+        if !in_call {
+            rig.app.shared.state().phase = Phase::Idle;
+            rig.app.shared.state().call = None;
+        }
+        rig.app.shared.edit_config(|c| {
+            for n in ["Mira", "Maximiliana Wolfeschlegelsteinhausen-Bergedorf", "Bo"] {
+                c.contacts.push(Contact { name: n.into(), id: demo::peer(n) });
+            }
+        });
+        let chats = awkward_chats();
+        let conv = chats.conversations[0].clone();
+        let mut titled = (*conv).clone();
+        // Text fields scroll long text on purpose.
+        titled.title = "Group".into();
+        rig.app.shared.chat.set_state(chats);
+        let sheets = [
+            ActiveSheet::None,
+            ActiveSheet::NewChat,
+            ActiveSheet::NewGroup,
+            ActiveSheet::GroupInfo(demo::GROUP),
+            ActiveSheet::Media,
+        ];
+        for w in [kit::WINDOW_MIN.x, kit::WINDOW_SIZE.x, 639.0, 640.0, 760.0, 1100.0] {
+            for h in [kit::WINDOW_MIN.y, kit::WINDOW_SIZE.y] {
+                for sheet in &sheets {
+                    for list in [false, true] {
+                        rig.app.active_sheet = ActiveSheet::None;
+                        rig.app.show_for_test(in_call, (!list).then(|| group.clone()), &titled);
+                        rig.app.active_sheet = sheet.clone();
+                        let (texts, _) = rig.run(vec2(w, h), vec![]);
+                        assert_eq!(rig.app.active_sheet, *sheet);
+                        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h) + chrome_extra());
+                        let cut = cut_off(&texts, screen);
+                        assert!(cut.is_empty(), "call {in_call}, {sheet:?}, list {list} at {w}x{h}: cut off {cut:#?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn home_keeps_room_for_the_name_beside_the_chats_button() {
+    let mut rig = Rig::new(one_to_one());
+    rig.app.shared.state().phase = Phase::Idle;
+    rig.app.shared.state().call = None;
+    rig.app.shared.edit_config(|c| c.display_name = "Maximiliana Wolfeschlegelsteinhausen".into());
+    rig.app.shared.chat.set_state(super::chat::demo::state());
+    for w in [kit::WINDOW_MIN.x, 420.0, kit::WINDOW_SIZE.x, 700.0] {
+        let size = vec2(w, kit::WINDOW_SIZE.y);
+        let (texts, _) = rig.run(size, vec![]);
+        let cut = cut_off(&texts, Rect::from_min_size(Pos2::ZERO, size + chrome_extra()));
+        assert!(cut.is_empty(), "at {w}: {cut:#?}");
+        let name = texts.iter().find(|(t, ..)| t.starts_with("Maximiliana")).expect("our name").1;
+        let badge = texts.iter().find(|(t, ..)| t == "4").expect("unread badge").1;
+        assert!(name.width() >= 60.0 && name.right() < badge.left(), "at {w}: {name:?} {badge:?}");
+    }
 }

@@ -54,6 +54,7 @@ pub mod keys {
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::H);
     pub const STATS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::I);
     pub const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+    pub const CHATS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::T);
     pub const FULLSCREEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F11);
 }
 
@@ -248,6 +249,11 @@ pub(super) enum ActiveSheet {
     SharePicker,
     Invite,
     Rename { id: String, draft: String },
+    NewChat,
+    NewGroup,
+    GroupInfo(call_proto::chat::GroupId),
+    /// A photo or video of a chat, over the whole window.
+    Media,
 }
 
 impl ActiveSheet {
@@ -315,6 +321,7 @@ pub struct App {
     invite_error: Option<String>,
     /// Last non-zero per-peer volume, for one-click mute/unmute toggles.
     saved_peer_volumes: HashMap<String, f32>,
+    chat: chat::ChatUi,
     /// Keep the call window floating above other apps.
     always_on_top: bool,
     /// The always-on-top level currently applied to the viewport.
@@ -423,6 +430,7 @@ impl App {
             invite_input: String::new(),
             invite_error: None,
             saved_peer_volumes: HashMap::new(),
+            chat: chat::ChatUi::new(render_state.clone()),
             always_on_top,
             always_on_top_applied: None,
             saved_voice_volume,
@@ -502,10 +510,11 @@ impl App {
                 Err(e) => tracing::debug!("tray icon: {e:#}"),
             }
         }
+        let unread = self.shared.chat.snapshot().unread();
         let status = {
             let s = self.shared.state();
             tray::Status {
-                tooltip: status_title(&self.base_title, &s),
+                tooltip: status_title(&self.base_title, &s, unread),
                 call: s
                     .call
                     .as_ref()
@@ -545,6 +554,7 @@ impl App {
         self.relay_since = None;
         self.remote_video.clear();
         self.remote_video_peer = None;
+        self.leave_call_chat();
     }
 
     fn send(&self, cmd: Command) {
@@ -684,6 +694,10 @@ impl App {
         if pressed(&keys::SETTINGS) && !matches!(state.phase, Phase::Incoming { .. }) {
             self.toggle_settings();
         }
+        let ringing = matches!(state.phase, Phase::Incoming { .. } | Phase::Outgoing { .. });
+        if pressed(&keys::CHATS) && !ringing && !self.active_sheet.is_open() {
+            self.toggle_chats(state);
+        }
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if pressed(&keys::FULLSCREEN) && state.phase.is_in_call() {
@@ -752,8 +766,9 @@ fn can_escape_outgoing(phase: &Phase, sheet_open: bool, popup_open: bool) -> boo
     matches!(phase, Phase::Outgoing { .. }) && !sheet_open && !popup_open
 }
 
-/// The window title, also used as the tray tooltip: what's going on, then the app.
-fn status_title(base: &str, state: &UiState) -> String {
+/// The window title, also used as the tray tooltip: what's going on (a call, else
+/// unread messages), then the app.
+fn status_title(base: &str, state: &UiState, unread: usize) -> String {
     let call_title = state
         .call
         .as_ref()
@@ -772,7 +787,11 @@ fn status_title(base: &str, state: &UiState) -> String {
         Phase::Outgoing { peer_label, .. } => format!("Calling {peer_label}… — {base}"),
         Phase::InCall => format!("In call with {call_title} — {base}"),
         Phase::Reconnecting { .. } => format!("Reconnecting to {call_title}… — {base}"),
-        _ => base.to_string(),
+        _ => match unread {
+            0 => base.to_string(),
+            1 => format!("1 unread message — {base}"),
+            n => format!("{n} unread messages — {base}"),
+        },
     }
 }
 
@@ -825,13 +844,15 @@ impl eframe::App for App {
             desktop::window::set_cloaked(frame, false);
             self.cloaked = false;
         }
+        let ringing = matches!(self.shared.state().phase, Phase::Incoming { .. });
+        let unread = self.notice_unread(ctx, ringing);
         let (in_call, incoming, busy, title) = {
             let s = self.shared.state();
             (
                 s.phase.is_in_call(),
                 matches!(s.phase, Phase::Incoming { .. }),
                 s.phase.is_in_call() || matches!(s.phase, Phase::Outgoing { .. } | Phase::Incoming { .. }),
-                status_title(&self.base_title, &s),
+                status_title(&self.base_title, &s, unread),
             )
         };
         if !in_call {
@@ -849,6 +870,8 @@ impl eframe::App for App {
             self.active_sheet = ActiveSheet::None;
         }
         self.window_status(ctx, incoming, title);
+        // `ui` doesn't run for a minimized window, and draws nothing in the tray.
+        self.sync_viewing(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -864,6 +887,7 @@ impl eframe::App for App {
         self.poll_devices();
         self.sources.poll();
         self.shortcuts(&ctx, &state);
+        self.begin_chat();
 
         let mut style_changed = false;
         let reduce = self.reduce_motion();
@@ -978,6 +1002,11 @@ impl eframe::App for App {
                     .frame(page)
                     .show(ui, |ui| self.incoming(ui, &name, &id, &room));
             }
+            _ if self.chat.open => {
+                egui::CentralPanel::default()
+                    .frame(page.inner_margin(Margin::ZERO))
+                    .show(ui, |ui| self.chat_page(ui, &state));
+            }
             _ => {
                 egui::CentralPanel::default()
                     .frame(page)
@@ -1000,9 +1029,12 @@ impl eframe::App for App {
             }
             ActiveSheet::Rename { .. } => self.rename_sheet(&ctx),
             ActiveSheet::Settings => self.settings_sheet(&ctx, &state),
+            _ => self.chat_sheets(&ctx, &state),
         }
+        self.sync_viewing(&ctx);
         let lift = toast_lift(in_call, video_fullscreen, self.fs_controls_rect.is_some());
-        self.toast(&ctx, &state, lift, esc_free);
+        self.toast(&ctx, &state, lift - self.chat_lift(), esc_free);
+        self.chat_esc(&ctx, &state, esc_free);
         if chrome::CUSTOM_TITLE_BAR {
             chrome::resize_edges(&ctx);
         }

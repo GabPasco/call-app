@@ -646,6 +646,7 @@ fn shortcuts_list(ui: &mut Ui, pal: &Palette) {
         (vec![shortcut_text(&ctx, &keys::HANG_UP)], "Leave the call"),
         (vec![shortcut_text(&ctx, &keys::STATS)], "Show connection details"),
         (vec![shortcut_text(&ctx, &keys::FULLSCREEN)], "Full screen while watching a share"),
+        (vec![shortcut_text(&ctx, &keys::CHATS)], "Open or close the chats"),
         (vec![shortcut_text(&ctx, &keys::SETTINGS)], "Open or close settings"),
         (vec!["Enter".into(), "Esc".into()], "Answer or decline an incoming call"),
         (vec!["Esc".into()], "Cancel a call you're making, close a sheet, leave full screen"),

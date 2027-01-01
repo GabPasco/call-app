@@ -38,6 +38,22 @@ pub enum Icon {
     Warning,
     Info,
     Search,
+    Chat,
+    Users,
+    Attach,
+    Send,
+    Reply,
+    Back,
+    Forward,
+    Down,
+    Play,
+    Pause,
+    Download,
+    Clock,
+    More,
+    Trash,
+    Photo,
+    Film,
 }
 
 /// Points on a circle, angles in degrees, counter-clockwise from +x (y up).
@@ -234,6 +250,94 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Search => {
             p.circle_stroke(at(0.43, 0.43), 0.27 * s, st);
             line(&[(0.63, 0.63), (0.88, 0.88)]);
+        }
+        Icon::Chat => {
+            // A speech bubble with its tail at the bottom left.
+            p.line(
+                [
+                    arc(at(0.74, 0.32), 0.15 * s, 90.0, 0.0, 6),
+                    arc(at(0.74, 0.55), 0.15 * s, 0.0, -90.0, 6),
+                    vec![at(0.44, 0.70), at(0.24, 0.88), at(0.24, 0.70)],
+                    arc(at(0.26, 0.55), 0.15 * s, 270.0, 180.0, 6),
+                    arc(at(0.26, 0.32), 0.15 * s, 180.0, 90.0, 6),
+                    vec![at(0.74, 0.17)],
+                ]
+                .concat(),
+                st,
+            );
+        }
+        Icon::Users => {
+            p.circle_stroke(at(0.38, 0.33), 0.15 * s, st);
+            p.line(arc(at(0.38, 0.90), 0.29 * s, 12.0, 168.0, 16), st);
+            p.line(arc(at(0.66, 0.33), 0.15 * s, -90.0, 100.0, 12), st);
+            p.line(arc(at(0.66, 0.90), 0.29 * s, 12.0, 74.0, 8), st);
+        }
+        Icon::Attach => {
+            // A paperclip, drawn upright and leaning right.
+            line(&[(0.80, 0.44), (0.47, 0.77)]);
+            p.line(arc(at(0.345, 0.645), 0.177 * s, -45.0, -225.0, 12), st);
+            line(&[(0.22, 0.52), (0.55, 0.19)]);
+            p.line(arc(at(0.635, 0.275), 0.12 * s, 135.0, -45.0, 10), st);
+            line(&[(0.72, 0.36), (0.41, 0.67)]);
+            p.line(arc(at(0.368, 0.628), 0.06 * s, -45.0, -225.0, 8), st);
+            line(&[(0.326, 0.586), (0.60, 0.31)]);
+        }
+        Icon::Send => {
+            line(&[(0.12, 0.16), (0.90, 0.50), (0.12, 0.84), (0.26, 0.50), (0.12, 0.16)]);
+            line(&[(0.26, 0.50), (0.56, 0.50)]);
+        }
+        Icon::Reply => {
+            line(&[(0.38, 0.20), (0.12, 0.44), (0.38, 0.68)]);
+            line(&[(0.12, 0.44), (0.58, 0.44)]);
+            p.line(arc(at(0.58, 0.72), 0.28 * s, 90.0, 0.0, 10), st);
+            line(&[(0.86, 0.72), (0.86, 0.82)]);
+        }
+        Icon::Back => line(&[(0.62, 0.18), (0.30, 0.50), (0.62, 0.82)]),
+        Icon::Forward => line(&[(0.38, 0.18), (0.70, 0.50), (0.38, 0.82)]),
+        Icon::Down => {
+            line(&[(0.5, 0.16), (0.5, 0.82)]);
+            line(&[(0.22, 0.54), (0.5, 0.82), (0.78, 0.54)]);
+        }
+        Icon::Play => {
+            let pts = vec![at(0.28, 0.14), at(0.84, 0.50), at(0.28, 0.86)];
+            p.add(eframe::egui::Shape::convex_polygon(pts, color, Stroke::new(w, color)));
+        }
+        Icon::Pause => {
+            for x in [0.24, 0.58] {
+                p.rect_filled(
+                    Rect::from_min_max(at(x, 0.16), at(x + 0.18, 0.84)),
+                    CornerRadius::same((s * 0.05) as u8),
+                    color,
+                );
+            }
+        }
+        Icon::Download => {
+            line(&[(0.5, 0.12), (0.5, 0.62)]);
+            line(&[(0.28, 0.42), (0.5, 0.64), (0.72, 0.42)]);
+            line(&[(0.14, 0.66), (0.14, 0.86), (0.86, 0.86), (0.86, 0.66)]);
+        }
+        Icon::Clock => {
+            p.circle_stroke(at(0.5, 0.5), 0.38 * s, st);
+            line(&[(0.5, 0.28), (0.5, 0.52), (0.66, 0.60)]);
+        }
+        Icon::More => {
+            for x in [0.20, 0.5, 0.80] {
+                p.circle_filled(at(x, 0.5), 0.085 * s, color);
+            }
+        }
+        Icon::Trash => {
+            line(&[(0.14, 0.26), (0.86, 0.26)]);
+            line(&[(0.38, 0.26), (0.38, 0.12), (0.62, 0.12), (0.62, 0.26)]);
+            line(&[(0.23, 0.26), (0.29, 0.88), (0.71, 0.88), (0.77, 0.26)]);
+        }
+        Icon::Photo => {
+            rect_stroke(0.10, 0.16, 0.90, 0.84, 0.10);
+            p.circle_filled(at(0.33, 0.38), 0.075 * s, color);
+            line(&[(0.14, 0.74), (0.38, 0.54), (0.52, 0.66), (0.68, 0.46), (0.87, 0.68)]);
+        }
+        Icon::Film => {
+            rect_stroke(0.08, 0.22, 0.66, 0.78, 0.10);
+            line(&[(0.66, 0.44), (0.92, 0.28), (0.92, 0.72), (0.66, 0.56)]);
         }
     }
 }

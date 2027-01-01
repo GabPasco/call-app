@@ -26,6 +26,8 @@ use crate::firewall::{FixOutcome, Status as FwStatus};
 const ACCEPT_KEY_DELAY: Duration = Duration::from_millis(700);
 /// In full screen, the controls hide after the mouse and keyboard rest this long.
 const FS_IDLE_HIDE: f32 = 2.5;
+/// Width of the Leave button with its name on it.
+const LEAVE_W: f32 = 104.0;
 /// Width of the hover toolbar on the shared screen, volume slider included.
 const HOVER_BAR_W: f32 = 228.0;
 /// The shared-screen stage while the first frame decodes. Video overlays (this,
@@ -243,6 +245,23 @@ impl App {
         }
         self.fs_controls_rect = None;
 
+        // The chat sits beside the call when there's room, else over the board: the
+        // header, the notices and the controls always stay.
+        let chat = self.chat_visible(state);
+        let beside = chat && super::chat::beside_call(ctx.content_rect().width());
+        if beside {
+            egui::Panel::right("call_chat")
+                .exact_size(super::chat::CALL_SIDE_W)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(pal.bg))
+                .show(ui, |ui| {
+                    let edge = ui.max_rect();
+                    self.chat_page(ui, state);
+                    ui.painter().vline(edge.left() + 0.5, edge.y_range(), Stroke::new(1.0, pal.border));
+                });
+        }
+
         let mut any_level_active = false;
         egui::Panel::bottom("call_pill")
             .frame(egui::Frame::new().fill(pal.bg).inner_margin(Margin {
@@ -269,7 +288,9 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 self.call_banners(ui, pal, state, &info);
                 let board = ui.available_rect_before_wrap();
-                if info.watched().is_some() {
+                if chat && !beside {
+                    self.chat_over_board(ui, pal, state, &info, fullscreen);
+                } else if info.watched().is_some() {
                     self.sharer_chips(ui, pal, &info);
                     let avail = ui.available_size();
                     let max_h = watched_stage_max_height(avail.y);
@@ -326,6 +347,23 @@ impl App {
         let any_pending = info.peers.iter().any(|p| !p.is_connected());
         let fast_tick = any_level_active || (any_pending && kit::motion_on(ui));
         ctx.request_repaint_after(Duration::from_millis(if fast_tick { 50 } else { 250 }));
+    }
+
+    /// In a narrow window the chat takes the board's place, under a small picture of
+    /// the share being watched when the window is tall enough for both.
+    fn chat_over_board(&mut self, ui: &mut Ui, pal: &Palette, state: &UiState, info: &CallInfo, fullscreen: bool) {
+        // To the edges of the window, past the panel's margin.
+        let mut area = ui.available_rect_before_wrap().expand2(vec2(16.0, 4.0));
+        if info.watched().is_some() && !fullscreen && area.height() >= 470.0 {
+            let h = (area.height() * 0.32).min(220.0);
+            let stage = Rect::from_min_size(area.min + vec2(16.0, 4.0), vec2(area.width() - 32.0, h));
+            self.video_stage(ui, pal, stage, info, false);
+            area.min.y = stage.bottom() + 8.0;
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("call_chat").max_rect(area));
+        child.set_clip_rect(area);
+        child.painter().hline(area.x_range(), area.top() + 0.5, Stroke::new(1.0, pal.border));
+        self.chat_page(&mut child, state);
     }
 
     /// Title, link quality, timer, pin and settings.
@@ -880,6 +918,15 @@ impl App {
                             if kit::round(ui, pal, Icon::Refresh, Tone::Plain, d, "Refresh the picture (asks for a fresh frame)", 0.0).clicked() {
                                 self.send(Command::RequestKeyframe);
                             }
+                            let unread = self.shared.chat.snapshot().unread();
+                            let r = kit::round(ui, pal, Icon::Chat, Tone::Plain, d, "Chats (leaves full screen)", 0.0);
+                            kit::count_badge(ui.painter(), pal, r.rect.center() + vec2(15.0, -15.0), unread);
+                            if r.clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                if !self.chat_visible(state) {
+                                    self.toggle_chats(state);
+                                }
+                            }
                             if kit::round(ui, pal, Icon::ExitFullscreen, Tone::Plain, d, "Exit full screen (Esc)", 0.0).clicked() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                             }
@@ -1126,6 +1173,10 @@ impl App {
                 }
             });
             kit::menu_separator(ui, pal);
+            if kit::menu_item(ui, pal, Some(Icon::Chat), "Message", pal.text).clicked() {
+                self.open_chat(true, crate::chat::ConversationId::Direct(peer.id.clone()));
+                ui.close();
+            }
             if peer.remote_share.is_some() {
                 let watching = self.remote_video_peer.as_deref() == Some(peer.id.as_str());
                 let (label, cmd) = if watching {
@@ -1301,9 +1352,12 @@ impl App {
         let d = 42.0;
         let gap = 8.0;
         let sep_w = 1.0 + 2.0 * gap;
-        let leave_w = 104.0;
         let pad = 8.0;
-        let w = 4.0 * d + 3.0 * gap + sep_w + leave_w + 2.0 * pad;
+        let buttons = 5.0 * d + 4.0 * gap + sep_w + 2.0 * pad;
+        // A narrow window leaves no room for the word.
+        let compact = ui.available_width() < buttons + LEAVE_W;
+        let leave_w = if compact { d } else { LEAVE_W };
+        let w = buttons + leave_w;
         let mut mic_active = false;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
@@ -1319,6 +1373,7 @@ impl App {
                         self.deafen_button(ui, pal, info, d);
                         self.share_button(ui, pal, state, info, d);
                         self.add_button(ui, pal, state, info, d);
+                        self.chats_button(ui, pal, state, d, Tone::Plain);
                         // Visual separator before the destructive Leave button.
                         let (sep_r, _) = ui.allocate_exact_size(vec2(1.0, d - 14.0), Sense::hover());
                         ui.painter().vline(
@@ -1327,10 +1382,13 @@ impl App {
                             Stroke::new(1.0, pal.border),
                         );
                         let tip = format!("Leave call ({})", shortcut_text(ui.ctx(), &keys::HANG_UP));
-                        if kit::button(ui, pal, Tone::Stop, Some(Icon::HangUp), "Leave", vec2(leave_w, d))
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
+                        let leave = if compact {
+                            kit::round(ui, pal, Icon::HangUp, Tone::Stop, d, &tip, 0.0)
+                        } else {
+                            kit::button(ui, pal, Tone::Stop, Some(Icon::HangUp), "Leave", vec2(leave_w, d))
+                                .on_hover_text(tip)
+                        };
+                        if leave.clicked() {
                             self.send(Command::HangUp);
                         }
                     });
