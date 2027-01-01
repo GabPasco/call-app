@@ -4,8 +4,10 @@
 //! No subcommand starts the GUI. `host` / `join <ticket>` run a call in the
 //! terminal, optionally sharing a screen (useful for testing without the GUI).
 
+mod attach;
 mod call;
 mod call_log;
+mod chat;
 mod cli;
 mod config;
 mod desktop;

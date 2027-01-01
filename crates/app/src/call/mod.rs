@@ -455,6 +455,8 @@ pub struct Shared {
     pub store: ConfigStore,
     pub log_config: CallLogConfig,
     pub frame: FrameSlot,
+    /// Chat service handle. Detached (does nothing) until [`Shared::with_chat`].
+    pub chat: crate::chat::ChatHandle,
     repaint: RepaintFn,
     /// Ringtone and cues, driven by state changes in [`Shared::update`]. `None` in
     /// the headless CLI.
@@ -474,6 +476,7 @@ impl Shared {
             store,
             log_config,
             frame: FrameSlot::default(),
+            chat: crate::chat::ChatHandle::detached(),
             repaint,
             sounds: None,
         }

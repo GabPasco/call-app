@@ -794,6 +794,7 @@ dependencies = [
  "directories",
  "eframe",
  "png",
+ "postcard",
  "raw-window-handle",
  "reqwest",
  "rustls",

@@ -3,6 +3,7 @@
 //! (device and capture-source lists) on background threads.
 
 mod call_view;
+mod chat;
 mod chrome;
 mod home;
 mod icon;

@@ -13,6 +13,7 @@
 //! immediately writes the 4-byte [`CONTROL_PREAMBLE`] so the acceptor's `accept_bi`
 //! returns; after that both directions carry length-prefixed [`Control`] messages.
 
+pub mod chat;
 mod rate_cap;
 mod tasks;
 
