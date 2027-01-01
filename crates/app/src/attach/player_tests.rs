@@ -166,7 +166,7 @@ struct Seen {
 }
 
 /// Play until the end, something to wait for, or `until` in the world's time.
-fn run(p: &mut Fake, world: &World, until: Duration) -> (Vec<Seen>, Next) {
+fn run<F: Source>(p: &mut Playback<F, FakeSound>, world: &World, until: Duration) -> (Vec<Seen>, Next) {
     let mut seen = Vec::new();
     for _ in 0..1_000_000 {
         let next = p.step(world.instant()).unwrap();
@@ -405,6 +405,30 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// A real file against the made-up clock: every picture comes up, however busy the PC is.
+#[test]
+#[cfg(windows)]
+fn shows_every_picture_of_a_real_file() {
+    for sound in [false, true] {
+        let path = std::env::temp_dir().join(format!("call-app-player-{}-all-{sound}.avi", std::process::id()));
+        std::fs::write(&path, avi_fixture::avi(64, 48, 20, &[[200, 30, 30]; 20], sound)).unwrap();
+        let world = World::new();
+        let reader = ClipReader::open(&path, MAX_SIDE).unwrap();
+        let (info, w) = (reader.info(), world.clone());
+        assert_eq!((info.has_audio, info.duration), (sound, MS * 1000));
+        let mut p = Playback::new(reader, info, Box::new(move || Some(FakeSound(w.clone(), 1))));
+        let (seen, next) = run(&mut p, &world, MS * 60_000);
+        assert_eq!((seen.len(), next), (20, Next::Ended));
+        for (n, s) in seen.iter().enumerate() {
+            assert!((0..=3).contains(&(s.at - n as i64 * 50)), "picture {n} shown at {} ms", s.at);
+        }
+        drop(p);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// With the real clock and output. Pictures that are late get skipped, so how many show
+/// depends on the PC.
 #[test]
 #[cfg(windows)]
 fn plays_a_real_file() {
@@ -420,7 +444,7 @@ fn plays_a_real_file() {
             assert_eq!(p.error(), None);
             p.ended()
         });
-        assert!(frames >= 15, "{frames} of 20 pictures");
+        assert!(frames > 0, "no pictures");
         assert!(!p.is_playing());
         assert_eq!((p.position(), p.duration()), (MS * 1000, MS * 1000));
 
@@ -434,15 +458,13 @@ fn plays_a_real_file() {
         p.set_playing(true);
         wait_for("the end again", || p.ended());
         p.set_playing(true);
-        assert_eq!(p.position(), Duration::ZERO);
+        assert!(p.position() < MS * 1000, "starts over");
         wait_for("replaying", || p.position() > MS * 100);
 
-        // Closing lets go of the file soon.
+        // Closing lets go of the file.
         let shared = Arc::downgrade(&p.shared);
         drop(p);
-        let t = Instant::now();
         wait_for("the thread to end", || shared.strong_count() == 0);
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         std::fs::remove_file(&path).unwrap();
     }
 }

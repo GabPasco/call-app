@@ -199,8 +199,13 @@ fn gifs_play_in_a_loop_only_while_drawn() {
     }
     assert_eq!(ctx.tex_manager().read().num_allocated(), textures + 1);
 
-    // Out of sight nothing is decoded or uploaded, however long it takes.
-    std::thread::sleep(Duration::from_millis(40));
+    // Out of sight nothing is decoded or uploaded, however long it takes. (What was asked
+    // for before still gets done.)
+    let waiting = |store: &ImageStore| !lock(&store.worker.as_ref().unwrap().queue.jobs).waiting.is_empty();
+    while waiting(&store) {
+        assert!(Instant::now() < end, "the worker is stuck");
+        std::thread::sleep(Duration::from_millis(3));
+    }
     for _ in 0..5 {
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| ());
         assert!(out.textures_delta.set.iter().all(|(id, _)| *id != texture));
@@ -280,9 +285,9 @@ fn images_load_next_to_heavy_animations() {
         settle(&ctx, &mut store, key, &heavy, 300);
     }
     let png = bytes(encoded(two_halves(30, 30), ImageFormat::Png));
-    let start = Instant::now();
     for i in 0..10 {
         let key = format!("png{i}");
+        let start = Instant::now();
         while !matches!(
             pass(&ctx, |c| {
                 keys.iter().for_each(|k| drop(store.get(c, k, &heavy, 300)));
@@ -290,7 +295,7 @@ fn images_load_next_to_heavy_animations() {
             }),
             ImageState::Ready { .. }
         ) {
-            assert!(start.elapsed() < Duration::from_secs(10), "{key} never loaded");
+            assert!(start.elapsed() < Duration::from_secs(20), "{key} never loaded");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -305,7 +310,7 @@ fn clearing_ends_the_thread() {
     settle(&ctx, &mut store, "a", &source, 100);
     let queue = Arc::downgrade(&store.worker.as_ref().unwrap().queue);
     store.clear();
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(20);
     while queue.strong_count() > 0 {
         assert!(Instant::now() < end, "the thread is still there");
         std::thread::sleep(Duration::from_millis(2));

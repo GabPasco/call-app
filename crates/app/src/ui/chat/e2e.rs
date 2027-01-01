@@ -154,7 +154,9 @@ impl Person {
     }
 
     fn close(&self) {
-        self.rig.app.shared.chat.shutdown(Duration::from_secs(10));
+        // Opening the same data again before it is all saved would miss the rest.
+        let closed = self.rig.app.shared.chat.shutdown(Duration::from_secs(60));
+        assert!(closed || std::thread::panicking(), "still closing");
     }
 }
 
