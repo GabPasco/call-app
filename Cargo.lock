@@ -782,7 +782,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "call-app"
-version = "0.4.0"
+version = "0.5.0-beta.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "call-audio"
-version = "0.4.0"
+version = "0.5.0-beta.1"
 dependencies = [
  "anyhow",
  "call-proto",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "call-net"
-version = "0.4.0"
+version = "0.5.0-beta.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "call-proto"
-version = "0.4.0"
+version = "0.5.0-beta.1"
 dependencies = [
  "anyhow",
  "postcard",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "call-video"
-version = "0.4.0"
+version = "0.5.0-beta.1"
 dependencies = [
  "anyhow",
  "call-proto",
