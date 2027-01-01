@@ -95,6 +95,16 @@ The interface automatically follows your system theme (warm paper in light mode,
   </tr>
 </table>
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-files-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-chat-files-light.png">
+    <img src="docs/assets/screenshot-chat-files-light.png" alt="call-app chat with a photo and documents, each showing its name and size" width="420">
+  </picture>
+  <br>
+  <sub><strong>Files of any kind</strong> — the full extension always shows, and call-app never opens what you receive.</sub>
+</div>
+
 <table>
   <tr>
     <td align="center" width="52%">
