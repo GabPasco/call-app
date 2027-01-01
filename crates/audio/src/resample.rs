@@ -55,6 +55,14 @@ impl StreamResampler {
         self.inner.is_some()
     }
 
+    /// Forget the sound so far: what comes next doesn't continue it.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        if let Some(fft) = self.inner.as_mut() {
+            fft.reset();
+        }
+    }
+
     /// Feed `input` and append every completed output sample to `out`.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let Some(fft) = self.inner.as_mut() else {

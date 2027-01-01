@@ -51,12 +51,7 @@ pub(crate) struct MfDecoder {
     gpu: Option<Gpu>,
     provides_samples: bool,
     out_size_hint: u32,
-    /// Coded frame size (e.g. 1920×1088) and the visible area inside it.
-    frame: (u32, u32),
-    visible: (u32, u32, u32, u32),
-    /// Row pitch in bytes for linear system-memory NV12 buffers (`MF_MT_DEFAULT_STRIDE`,
-    /// or the coded width when unset). Negative means bottom-up.
-    stride: i32,
+    layout: Layout,
     pub(crate) name: String,
     sample_time: i64,
     /// Consecutive inputs for which polling for the output found nothing.
@@ -158,9 +153,7 @@ impl MfDecoder {
                 gpu: manager,
                 provides_samples: false,
                 out_size_hint: 0,
-                frame: (0, 0),
-                visible: (0, 0, 0, 0),
-                stride: 0,
+                layout: Layout::default(),
                 name,
                 sample_time: 0,
                 poll_misses: 0,
@@ -187,7 +180,7 @@ impl MfDecoder {
             };
             self.transform.SetOutputType(0, &t, 0).context("set decoder output type")?;
             let current = self.transform.GetOutputCurrentType(0).unwrap_or(t);
-            self.read_geometry(&current);
+            self.layout = Layout::of(&current);
             let info = self.transform.GetOutputStreamInfo(0)?;
             self.provides_samples = info.dwFlags
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
@@ -195,32 +188,6 @@ impl MfDecoder {
             self.out_size_hint = info.cbSize;
         }
         Ok(())
-    }
-
-    fn read_geometry(&mut self, t: &IMFMediaType) {
-        let (w, h) = mf::frame_size(t).unwrap_or((0, 0));
-        self.frame = (w, h);
-        self.visible = (0, 0, w, h);
-        // SAFETY: plain attribute getter; MF_MT_DEFAULT_STRIDE stores a signed i32 as UINT32.
-        self.stride = unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-            .ok()
-            .map(|v| v as i32)
-            .filter(|&s| s != 0)
-            .unwrap_or(w as i32);
-        let mut area = MFVideoArea::default();
-        // SAFETY: MFVideoArea is plain data of exactly the blob's size.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>())
-        };
-        // SAFETY: plain attribute getter into a correctly sized buffer.
-        if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) }.is_ok()
-            && area.Area.cx > 0
-            && area.Area.cy > 0
-        {
-            let x = area.OffsetX.value.max(0) as u32;
-            let y = area.OffsetY.value.max(0) as u32;
-            self.visible = (x, y, (area.Area.cx as u32).min(w - x.min(w)), (area.Area.cy as u32).min(h - y.min(h)));
-        }
     }
 
     /// Forget all reference frames (the next input is a keyframe).
@@ -324,8 +291,8 @@ impl MfDecoder {
             let our_sample = if self.provides_samples {
                 None
             } else {
-                let stride = self.stride.unsigned_abs().max(self.frame.0);
-                let rows = self.frame.1.saturating_add(self.frame.1.div_ceil(2));
+                let stride = self.layout.stride.unsigned_abs().max(self.layout.frame.0);
+                let rows = self.layout.frame.1.saturating_add(self.layout.frame.1.div_ceil(2));
                 let size = self.out_size_hint.max(stride.saturating_mul(rows)).max(1);
                 let s = MFCreateSample()?;
                 s.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
@@ -374,55 +341,53 @@ impl MfDecoder {
 
     fn read_frame(&mut self, sample: &IMFSample) -> Result<DecodedFrame> {
         self.step.set(Step::ReadBack);
-        let visible = self.visible;
-        anyhow::ensure!(visible.2 > 0 && visible.3 > 0, "decoder output has no size");
-        // SAFETY: COM calls on the decoder's output sample.
-        let buffer = unsafe { sample.GetBufferByIndex(0)? };
-        if let Some(gpu) = &mut self.gpu
-            && let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>()
+        read_sample(sample, self.gpu.as_mut(), &self.layout)
+    }
+}
+
+/// How an NV12 picture lies in its buffer, read from its media type.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Layout {
+    /// Coded frame size (e.g. 1920×1088) and the visible area inside it.
+    pub(super) frame: (u32, u32),
+    pub(super) visible: (u32, u32, u32, u32),
+    /// Row pitch in bytes for linear system-memory NV12 buffers (`MF_MT_DEFAULT_STRIDE`,
+    /// or the coded width when unset). Negative means bottom-up.
+    pub(super) stride: i32,
+}
+
+impl Layout {
+    pub(super) fn of(t: &IMFMediaType) -> Self {
+        let (w, h) = mf::frame_size(t).unwrap_or((0, 0));
+        let mut visible = (0, 0, w, h);
+        // SAFETY: plain attribute getter; MF_MT_DEFAULT_STRIDE stores a signed i32 as UINT32.
+        let stride = unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+            .ok()
+            .map(|v| v as i32)
+            .filter(|&s| s != 0)
+            .unwrap_or(w as i32);
+        let mut area = MFVideoArea::default();
+        // SAFETY: MFVideoArea is plain data of exactly the blob's size.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>())
+        };
+        // SAFETY: plain attribute getter into a correctly sized buffer.
+        if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) }.is_ok()
+            && area.Area.cx > 0
+            && area.Area.cy > 0
         {
-            return gpu.read_back(&dxgi, visible);
+            let x = area.OffsetX.value.max(0) as u32;
+            let y = area.OffsetY.value.max(0) as u32;
+            visible = (x, y, (area.Area.cx as u32).min(w - x.min(w)), (area.Area.cy as u32).min(h - y.min(h)));
         }
-        if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-            // SAFETY: the 2D buffer is locked only while copying out of it.
-            unsafe {
-                let mut scan0 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                b2.Lock2D(&mut scan0, &mut pitch).context("lock decoded frame")?;
-                let result = if pitch <= 0 {
-                    Err(anyhow::anyhow!("bottom-up NV12 is not supported"))
-                } else {
-                    // System memory NV12: the chroma plane follows the coded height of luma.
-                    copy_planes(scan0, pitch as usize, self.frame.1 as usize, visible)
-                };
-                let _ = b2.Unlock2D();
-                return result;
-            }
-        }
-        // Plain linear memory buffer (e.g. our `MFCreateMemoryBuffer` output when
-        // decoding without DXVA, or a software MFT that does not expose `IMF2DBuffer`).
-        // SAFETY: the buffer is locked only while copying out of it, and we check that
-        // its valid length covers both NV12 planes before reading.
-        unsafe {
-            let mut ptr = std::ptr::null_mut();
-            let mut len = 0u32;
-            buffer.Lock(&mut ptr, None, Some(&mut len)).context("lock decoded frame")?;
-            let result = self.read_linear_nv12(ptr, len as usize, visible);
-            let _ = buffer.Unlock();
-            result
-        }
+        Self { frame: (w, h), visible, stride }
     }
 
     /// Copy an NV12 frame out of a locked linear `IMFMediaBuffer`.
     ///
     /// # Safety
     /// `ptr` must point to `len` readable bytes.
-    unsafe fn read_linear_nv12(
-        &self,
-        ptr: *const u8,
-        len: usize,
-        visible: (u32, u32, u32, u32),
-    ) -> Result<DecodedFrame> {
+    unsafe fn read_linear_nv12(&self, ptr: *const u8, len: usize) -> Result<DecodedFrame> {
         anyhow::ensure!(self.stride > 0, "bottom-up NV12 is not supported");
         let pitch = self.stride as usize;
         let plane_rows = self.frame.1 as usize;
@@ -431,30 +396,91 @@ impl MfDecoder {
             .context("decoded frame size overflow")?;
         anyhow::ensure!(len >= needed, "decoded buffer too small ({len} < {needed})");
         // SAFETY: `ptr` has at least `needed` readable bytes, covering both planes.
-        unsafe { copy_planes(ptr, pitch, plane_rows, visible) }
+        unsafe { copy_planes(ptr, pitch, plane_rows, self.visible) }
+    }
+}
+
+/// Copy a decoded NV12 picture into system memory, from the GPU when it is there.
+pub(super) fn read_sample(sample: &IMFSample, gpu: Option<&mut Gpu>, layout: &Layout) -> Result<DecodedFrame> {
+    let visible = layout.visible;
+    anyhow::ensure!(visible.2 > 0 && visible.3 > 0, "decoder output has no size");
+    // SAFETY: COM calls on the decoder's output sample.
+    let buffer = unsafe { sample.GetBufferByIndex(0)? };
+    if let Some(gpu) = gpu
+        && let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>()
+    {
+        return gpu.read_back(&dxgi, visible);
+    }
+    if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+        // SAFETY: the 2D buffer is locked only while copying out of it.
+        unsafe {
+            let mut scan0 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            b2.Lock2D(&mut scan0, &mut pitch).context("lock decoded frame")?;
+            let result = if pitch <= 0 {
+                Err(anyhow::anyhow!("bottom-up NV12 is not supported"))
+            } else {
+                // System memory NV12: the chroma plane follows the coded height of luma.
+                copy_planes(scan0, pitch as usize, layout.frame.1 as usize, visible)
+            };
+            let _ = b2.Unlock2D();
+            return result;
+        }
+    }
+    // Plain linear memory buffer (e.g. our `MFCreateMemoryBuffer` output when
+    // decoding without DXVA, or a software MFT that does not expose `IMF2DBuffer`).
+    // SAFETY: the buffer is locked only while copying out of it, and we check that
+    // its valid length covers both NV12 planes before reading.
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        buffer.Lock(&mut ptr, None, Some(&mut len)).context("lock decoded frame")?;
+        let result = layout.read_linear_nv12(ptr, len as usize);
+        let _ = buffer.Unlock();
+        result
     }
 }
 
 /// The decoder's D3D11 device, and a staging texture for reading pictures back.
-struct Gpu {
-    _manager: IMFDXGIDeviceManager,
-    device: Device,
+pub(super) struct Gpu {
+    pub(super) manager: IMFDXGIDeviceManager,
+    pub(super) device: Device,
     staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
 }
 
 impl Gpu {
+    pub(super) fn new() -> Result<Self> {
+        let device = Device::new()?;
+        // SAFETY: COM calls with valid arguments.
+        unsafe {
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("MFCreateDXGIDeviceManager")?;
+            manager.ResetDevice(&device.device, token)?;
+            Ok(Self { manager, device, staging: None })
+        }
+    }
+
     /// Copy a decoded GPU picture into system memory. Done by hand rather than with
     /// `IMF2DBuffer::Lock2D`: Media Foundation's readback of DXVA surfaces stalls
     /// for ~60 ms per frame while the GPU is also encoding and compositing.
     fn read_back(&mut self, buffer: &IMFDXGIBuffer, visible: (u32, u32, u32, u32)) -> Result<DecodedFrame> {
+        let (tex, index) = texture_of(buffer)?;
+        self.read_texture(&tex, index, visible)
+    }
+
+    /// Copy the `visible` part of an NV12 texture into system memory.
+    pub(super) fn read_texture(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        index: u32,
+        visible: (u32, u32, u32, u32),
+    ) -> Result<DecodedFrame> {
         // SAFETY: COM calls with valid arguments. The device is multithread-protected
         // (shared with the decoder); the mapped staging texture is read only within
         // its row pitch and height, checked in `copy_planes`.
         unsafe {
-            let mut tex: Option<ID3D11Texture2D> = None;
-            buffer.GetResource(&ID3D11Texture2D::IID, (&raw mut tex).cast()).context("decoded texture")?;
-            let tex = tex.context("decoded texture")?;
-            let index = buffer.GetSubresourceIndex()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
             let matches = self.staging.as_ref().is_some_and(|(d, _)| {
@@ -476,7 +502,7 @@ impl Gpu {
             }
             let (staging_desc, staging) = self.staging.as_ref().unwrap();
             let ctx = &self.device.context;
-            ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, &tex, index, None);
+            ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, tex, index, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("map decoded frame")?;
             let result = if mapped.pData.is_null() {
@@ -488,6 +514,16 @@ impl Gpu {
             ctx.Unmap(staging, 0);
             result
         }
+    }
+}
+
+/// The GPU texture behind a decoder's buffer, and the picture's index in it.
+pub(super) fn texture_of(buffer: &IMFDXGIBuffer) -> Result<(ID3D11Texture2D, u32)> {
+    // SAFETY: COM calls with a valid out-parameter of the type asked for.
+    unsafe {
+        let mut tex: Option<ID3D11Texture2D> = None;
+        buffer.GetResource(&ID3D11Texture2D::IID, (&raw mut tex).cast()).context("decoded texture")?;
+        Ok((tex.context("decoded texture")?, buffer.GetSubresourceIndex()?))
     }
 }
 
@@ -530,17 +566,10 @@ enum Output {
 
 /// Give a D3D11-aware decoder its own device so it decodes with DXVA.
 fn attach_device(transform: &IMFTransform) -> Result<Gpu> {
-    let device = Device::new()?;
-    // SAFETY: COM calls with valid arguments.
-    unsafe {
-        let mut token = 0;
-        let mut manager = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-        let manager = manager.context("MFCreateDXGIDeviceManager")?;
-        manager.ResetDevice(&device.device, token)?;
-        transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-        Ok(Gpu { _manager: manager, device, staging: None })
-    }
+    let gpu = Gpu::new()?;
+    // SAFETY: plain COM call; the manager outlives its use by the transform (see `Drop`).
+    unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)? };
+    Ok(gpu)
 }
 
 impl Drop for MfDecoder {
