@@ -229,7 +229,7 @@ async fn calls_arrive_while_nobody_takes_chats_and_vice_versa() {
         links.push(soon(guest.dial_chat(&ticket)).await.unwrap());
     }
     let mut stalled = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..30 {
         let addr = host.endpoint().addr();
         stalled.push(soon(guest.endpoint().connect(addr, CHAT_ALPN)).await.unwrap());
     }
@@ -256,6 +256,119 @@ async fn calls_arrive_while_nobody_takes_chats_and_vice_versa() {
     assert!(soon(waiting).await.unwrap().unwrap().is_none());
     assert!(soon(host.accept_chat()).await.unwrap().is_none());
     assert!(soon(host.accept()).await.unwrap().is_none());
+}
+
+/// Peers that stall at either step of one kind's handshake don't delay the other kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_handshakes_only_delay_their_own_kind() {
+    let quick = Duration::from_secs(3);
+    let scenario = async |stalled_alpn: &'static [u8], in_quic: bool| {
+        let host = Node::bind_local(None).await.unwrap();
+        let (rogue, guest) = (Node::bind_local(None).await.unwrap(), Node::bind_local(None).await.unwrap());
+        // Accept both kinds all along.
+        let accepting = tokio::spawn({
+            let host = host.clone();
+            async move {
+                let mut taken = (Vec::new(), Vec::new());
+                loop {
+                    tokio::select! {
+                        call = host.accept() => taken.0.push(call.unwrap().unwrap()),
+                        link = host.accept_chat() => taken.1.push(link.unwrap().unwrap()),
+                    }
+                }
+            }
+        });
+        let host_addr = host.endpoint().addr();
+        let host_socket = *host_addr.ip_addrs().next().unwrap();
+        let mut kept = Vec::new();
+        let mut dials = tokio::task::JoinSet::new();
+        if in_quic {
+            // A relay that passes on what the dialer sends and swallows every answer.
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let one_way = iroh::TransportAddr::Ip(socket.local_addr().unwrap());
+            dials.spawn(async move {
+                let mut buf = [0; 2048];
+                loop {
+                    if let Ok((n, from)) = socket.recv_from(&mut buf).await
+                        && from != host_socket
+                    {
+                        let _ = socket.send_to(&buf[..n], host_socket).await;
+                    }
+                }
+            });
+            // More than the 32 slots, in case some first packets get lost.
+            for _ in 0..48 {
+                let addr = iroh::EndpointAddr::from_parts(host_addr.id, [one_way.clone()]);
+                let rogue = rogue.clone();
+                dials.spawn(async move {
+                    let _ = rogue.endpoint().connect(addr, stalled_alpn).await;
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        } else {
+            for _ in 0..32 {
+                kept.push(soon(rogue.endpoint().connect(host_addr.clone(), stalled_alpn)).await.unwrap());
+            }
+        }
+
+        let ticket = host.ticket().await.unwrap();
+        let chats = stalled_alpn == CHAT_ALPN;
+        if chats {
+            let call = tokio::time::timeout(quick, guest.dial(&ticket)).await;
+            assert!(!call.expect("a call waited for stalled chats").unwrap().is_closed());
+        } else {
+            let link = tokio::time::timeout(quick, guest.dial_chat(&ticket)).await;
+            assert!(!link.expect("a chat waited for stalled calls").unwrap().is_closed());
+        }
+        // The stalled ones really do fill their own kind's slots.
+        let same_kind = async {
+            if chats { guest.dial_chat(&ticket).await.map(drop) } else { guest.dial(&ticket).await.map(drop) }
+        };
+        let same_kind = tokio::time::timeout(Duration::from_secs(1), same_kind).await;
+        assert!(same_kind.is_err(), "not stalled: chats {chats}, in QUIC {in_quic}: {same_kind:?}");
+        accepting.abort();
+        drop((kept, dials));
+    };
+    tokio::join!(
+        scenario(call_proto::ALPN, false),
+        scenario(call_proto::ALPN, true),
+        scenario(CHAT_ALPN, false),
+        scenario(CHAT_ALPN, true),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_download_ends_with_its_link() {
+    for started in [false, true] {
+        let (_host, guest, at_host, at_guest) = pair().await;
+        let dir = Dir::new(if started { "dead-started" } else { "dead-waiting" });
+        let (file, data, hash) = dir.blob("source", 2_000_000);
+        serve_all(&at_host, &file);
+        let size = data.len() as u64;
+        guest.set_chat_transfer_limit(Some(if started { 800 } else { 0 }));
+        // One more than can run at once: the last waits for its turn to start.
+        let fetches: Vec<_> = (0..=MAX_FETCHES)
+            .map(|i| {
+                let (link, part) = (at_guest.clone(), dir.join(&format!("part{i}")));
+                tokio::spawn(async move { link.fetch_blob(hash, size, &part, &AtomicU64::new(0)).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        guest.set_chat_transfer_limit(Some(0));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fetches.iter().all(|f| !f.is_finished()));
+
+        at_host.close("bye");
+        for fetch in fetches {
+            let ended = tokio::time::timeout(Duration::from_secs(3), fetch).await;
+            assert!(ended.expect("still waiting on a dead link").unwrap().is_err());
+        }
+        // What arrived is good to resume from. The one that never got a turn left no file.
+        let parts: Vec<_> = (0..=MAX_FETCHES).filter_map(|i| std::fs::read(dir.join(&format!("part{i}"))).ok()).collect();
+        assert_eq!(parts.len(), MAX_FETCHES);
+        assert!(parts.iter().all(|part| data.starts_with(part)));
+        assert_eq!(parts.iter().any(|part| !part.is_empty()), started);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

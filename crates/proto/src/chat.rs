@@ -264,12 +264,15 @@ pub fn truncate_utf8(s: &mut String, max: usize) {
     s.truncate(s.floor_char_boundary(max));
 }
 
-/// One line of at most `max` bytes: no control characters, and none of the invisible
-/// direction overrides that can disguise a file name (`"exe.gpj"` shown as `"jpg.exe"`).
+/// One line of at most `max` bytes: no control characters or line separators, and none
+/// of the invisible direction marks that can disguise a file name (`"exe.gpj"` shown as
+/// `"jpg.exe"`).
 pub fn clean_label(s: &str, max: usize) -> String {
-    let direction = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let hidden = |c| {
+        matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
     let mut out = String::new();
-    for c in s.trim().chars().filter(|&c| !c.is_control() && !direction(c)) {
+    for c in s.trim().chars().filter(|&c| !c.is_control() && !hidden(c)) {
         if out.len() + c.len_utf8() > max {
             break;
         }
@@ -421,6 +424,9 @@ mod tests {
         assert_eq!(ticket, None);
         assert_eq!(clean_label("  \u{202e} ", 10), "");
         assert_eq!(clean_label("ab cd", 3), "ab");
+        assert_eq!(clean_label("a\u{2028}b\u{2029}c\u{61c}d\u{200f}e\u{2066}f\r\n", 99), "abcdef");
+        // Joiners stay: emoji and several scripts need them.
+        assert_eq!(clean_label("👩\u{200d}🚀", 99), "👩\u{200d}🚀");
     }
 
     #[test]

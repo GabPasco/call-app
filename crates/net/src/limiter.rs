@@ -1,9 +1,10 @@
 //! Token bucket that holds attachment traffic to a rate which can change, or drop to
 //! zero (pause), while transfers are running.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::rate_cap::kbps_to_bytes_per_sec;
@@ -16,25 +17,63 @@ const MIN_PIECE: usize = 512;
 pub(crate) const MAX_PIECE: usize = 16 * 1024;
 
 /// One direction's limit, shared by every transfer going that way.
+///
+/// Transfers reserve their place under a short lock and wait outside it, so one that is
+/// stuck elsewhere (on a peer that doesn't read, say) never holds up the others.
 pub(crate) struct Limiter {
-    /// kbps; `None` is unlimited, `Some(0)` paused.
+    /// kbps; `None` is unlimited, `Some(0)` paused. Changed only with `bucket` locked.
     limit: watch::Sender<Option<u32>>,
-    /// Locked while waiting for tokens: tokio's mutex is first come, first served, so
-    /// transfers take turns.
     bucket: Mutex<Bucket>,
 }
 
+/// Running totals in bytes. A reservation may go once `earned` reaches what had been
+/// reserved before it: first come, first served.
 struct Bucket {
-    /// Bytes that may go now. Negative after a piece: the next one waits until it's repaid.
-    tokens: f64,
-    refilled: Instant,
+    reserved: f64,
+    earned: f64,
+    /// When `earned` was last brought up to date.
+    settled: Instant,
+}
+
+impl Bucket {
+    /// Credit the time since the last call at `limit`, which was in force all along.
+    fn settle(&mut self, limit: Option<u32>) {
+        let now = Instant::now();
+        let elapsed = (now - self.settled).as_secs_f64();
+        self.settled = now;
+        self.earned = match limit {
+            // Everyone goes at once; nothing stays owed.
+            None => self.reserved,
+            Some(0) => self.earned,
+            Some(kbps) => {
+                let rate = kbps_to_bytes_per_sec(kbps) as f64;
+                // An idle bucket saves up one piece at most.
+                (self.earned + rate * elapsed).min(self.reserved + rate * PIECE.as_secs_f64())
+            }
+        };
+    }
+}
+
+/// A place in the queue, given back if the wait is abandoned.
+struct Reservation<'a> {
+    limiter: &'a Limiter,
+    bytes: f64,
+    used: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.used {
+            self.limiter.bucket().earned += self.bytes;
+        }
+    }
 }
 
 impl Default for Limiter {
     fn default() -> Self {
         Self {
             limit: watch::Sender::new(None),
-            bucket: Mutex::new(Bucket { tokens: 0.0, refilled: Instant::now() }),
+            bucket: Mutex::new(Bucket { reserved: 0.0, earned: 0.0, settled: Instant::now() }),
         }
     }
 }
@@ -42,7 +81,13 @@ impl Default for Limiter {
 impl Limiter {
     /// Takes effect on transfers already waiting.
     pub(crate) fn set(&self, kbps: Option<u32>) {
+        let mut bucket = self.bucket();
+        bucket.settle(*self.limit.borrow());
         self.limit.send_replace(kbps);
+    }
+
+    fn bucket(&self) -> MutexGuard<'_, Bucket> {
+        self.bucket.lock().expect("poisoned")
     }
 
     /// How many bytes to move at a time under the current limit.
@@ -68,28 +113,42 @@ impl Limiter {
         if limit.borrow().is_none() {
             return;
         }
-        let mut bucket = self.bucket.lock().await;
+        let bytes = bytes as f64;
+        let turn = {
+            let mut bucket = self.bucket();
+            bucket.settle(*limit.borrow_and_update());
+            let turn = bucket.reserved;
+            bucket.reserved += bytes;
+            turn
+        };
+        let mut reservation = Reservation { limiter: self, bytes, used: false };
         loop {
-            let Some(kbps) = *limit.borrow_and_update() else { return };
-            if kbps == 0 {
-                let _ = limit.changed().await;
-                continue;
-            }
-            let rate = kbps_to_bytes_per_sec(kbps) as f64;
-            let now = Instant::now();
-            let earned = rate * (now - bucket.refilled).as_secs_f64();
-            bucket.tokens = (bucket.tokens + earned).min(rate * PIECE.as_secs_f64());
-            bucket.refilled = now;
-            if bucket.tokens >= 0.0 {
-                bucket.tokens -= bytes as f64;
-                return;
-            }
-            let wait = Duration::from_secs_f64(-bucket.tokens / rate);
+            let wait = {
+                let mut bucket = self.bucket();
+                let now = *limit.borrow_and_update();
+                bucket.settle(now);
+                match now {
+                    None => break,
+                    _ if bucket.earned >= turn => break,
+                    Some(0) => None,
+                    Some(kbps) => {
+                        let rate = kbps_to_bytes_per_sec(kbps) as f64;
+                        Some(Duration::from_secs_f64((turn - bucket.earned) / rate))
+                    }
+                }
+            };
+            let waited = async {
+                match wait {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
+                _ = waited => {}
                 _ = limit.changed() => {}
             }
         }
+        reservation.used = true;
     }
 }
 
@@ -149,6 +208,59 @@ mod tests {
         // ...which lifting the limit forgives at once.
         limiter.set(None);
         tokio::time::timeout(SECOND, waiting).await.unwrap().unwrap();
+    }
+
+    /// A transfer that is not being polled, or gives up, doesn't cost the others more
+    /// than its own piece.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_or_cancelled_transfer_does_not_block_others() {
+        for resume in [Some(8), None] {
+            let limiter = Limiter::default();
+            limiter.set(Some(0));
+            let mut stuck = Box::pin(async {
+                limiter.acquire(1_000).await;
+                limiter.acquire(1_000).await;
+            });
+            let mut cancelled = Box::pin(async {
+                limiter.acquire(1).await;
+                limiter.acquire(1_000_000).await;
+            });
+            assert!(!poll_once(stuck.as_mut()).await && !poll_once(cancelled.as_mut()).await);
+            limiter.set(Some(8)); // 1 KB/s
+            tokio::time::sleep(SECOND * 2).await;
+            assert!(!poll_once(cancelled.as_mut()).await, "a megabyte went at once");
+            drop(cancelled);
+            limiter.set(Some(0));
+            limiter.set(resume);
+            tokio::time::timeout(SECOND * 5, async {
+                limiter.acquire(1_000).await;
+                limiter.acquire(1_000).await;
+            })
+            .await
+            .expect("blocked by a transfer that isn't moving");
+            drop(stuck);
+        }
+    }
+
+    /// Poll a future once; whether it finished.
+    async fn poll_once(mut fut: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_ready())).await
+    }
+
+    /// Time spent paused isn't credited to the transfers that waited through it.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_pause_leaves_no_burst() {
+        let limiter = Limiter::default();
+        limiter.set(Some(8)); // 1 KB/s
+        limiter.acquire(1_000).await;
+        limiter.set(Some(0));
+        tokio::time::sleep(SECOND * 3600).await;
+        limiter.set(Some(8));
+        let start = Instant::now();
+        for _ in 0..3 {
+            limiter.acquire(1_000).await;
+        }
+        assert!(start.elapsed() > SECOND * 28 / 10, "{:?}", start.elapsed());
     }
 
     #[test]
