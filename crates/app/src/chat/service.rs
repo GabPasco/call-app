@@ -68,6 +68,8 @@ const MAX_STRIKES: u32 = 3;
 const STALL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 /// Groups we left and deleted that are remembered.
 const MAX_DEPARTED: usize = 200;
+/// How often we tell one person, per link, that we left a group after all.
+const MAX_LEFT_AGAIN: usize = MAX_DEPARTED;
 /// Shown in place of messages there was no room for.
 const MORE_WAITING: &str = "More messages are waiting. Open this chat or reply to get them.";
 /// Least time between two rounds of updating names everywhere.
@@ -274,6 +276,8 @@ struct Connected<L> {
     clock_offset_ms: i64,
     /// We refused something of theirs. They keep it until the next link.
     refused: bool,
+    /// Times we told them again that we left a group.
+    left_again: usize,
     /// Files being sent to them.
     serving: Arc<AtomicUsize>,
 }
@@ -293,8 +297,8 @@ struct Conv {
     /// Messages from people we don't know while that isn't so, since we last looked.
     unanswered: usize,
     unanswered_bytes: u64,
-    /// The line saying that there is no room for more of them.
-    notice: Option<MessageId>,
+    /// Position and length of the line saying that there is no room for more of them.
+    notice: Option<(u64, u64)>,
     /// By time, then by when they were stored.
     entries: Vec<Entry>,
     /// The log from here on is in `entries`.
@@ -545,7 +549,7 @@ impl<T: Transport> Service<T> {
                 conv.wrote = i.wrote;
                 conv.unanswered = i.unanswered;
                 conv.unanswered_bytes = i.unanswered_bytes;
-                conv.notice = i.notice;
+                conv.notice = i.notice_at;
                 conv.last_activity_ms = i.last_activity_ms;
             }
             conv.last_activity_ms = conv.last_activity_ms.max(latest.unwrap_or(0));
@@ -964,7 +968,7 @@ impl<T: Transport> Service<T> {
                     wrote: c.wrote,
                     unanswered: c.unanswered,
                     unanswered_bytes: c.unanswered_bytes,
-                    notice: c.notice,
+                    notice_at: c.notice,
                 })
                 .collect(),
             groups: self.groups.values().cloned().collect(),
@@ -1129,9 +1133,10 @@ impl<T: Transport> Service<T> {
     fn note_more(&mut self, id: &ConversationId) {
         if self.convs.get(id).is_some_and(|c| c.notice.is_none()) {
             let me = self.me.clone();
-            let notice = self.append_system(id, &me, MORE_WAITING.into());
+            let pos = self.conversation(id).end;
+            self.append_system(id, &me, MORE_WAITING.into());
             let conv = self.conversation(id);
-            (conv.notice, conv.hidden) = (Some(notice), false);
+            (conv.notice, conv.hidden) = (Some((pos, conv.end - pos)), false);
         }
     }
 
@@ -1144,8 +1149,14 @@ impl<T: Transport> Service<T> {
             return false;
         }
         (c.unanswered, c.unanswered_bytes) = (0, 0);
-        if let Some(n) = notice {
-            self.delete_message(id, n);
+        if let Some((pos, len)) = notice {
+            if let Some(e) = c.entries.iter().find(|e| e.pos == pos) {
+                let message = e.msg.id;
+                self.delete_message(id, message);
+            } else if pos + len <= c.end {
+                // Too far back to be in memory.
+                self.store.push(Op::Erase { conversation: id.clone(), pos, len });
+            }
         }
         self.mark_dirty();
         true
@@ -1162,10 +1173,16 @@ impl<T: Transport> Service<T> {
     /// We may take now what we refused before. People send everything we don't have yet
     /// with each new link, so get new ones.
     fn retry_refused(&mut self) {
+        self.retry_refused_but(&[]);
+    }
+
+    fn retry_refused_but(&mut self, not: &[String]) {
         let refused: Vec<String> = self
             .people
             .iter()
-            .filter(|(_, p)| p.link.as_ref().is_some_and(|l| l.refused))
+            .filter(|(id, p)| {
+                p.link.as_ref().is_some_and(|l| l.refused) && !not.contains(id)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for peer in refused {
@@ -1256,6 +1273,7 @@ impl<T: Transport> Service<T> {
             draining: false,
             clock_offset_ms: 0,
             refused: false,
+            left_again: 0,
             serving: Arc::default(),
         });
         self.greet.retain(|p| *p != peer);
@@ -1555,8 +1573,17 @@ impl<T: Transport> Service<T> {
         let conv = ConversationId::Group(id);
         let joined = self.groups.get(&id).is_some_and(|g| !g.left);
         let invited = !joined && has(&info, &self.me);
-        if self.departed.iter().any(|d| d.id == id && !d.is_invitation(&info)) {
-            // Whoever told them about the group also hears that we left, and tells them.
+        if let Some(d) = self.departed.iter().find(|d| d.id == id && !d.is_invitation(&info)) {
+            // If it is older than our leaving, the others tell them. If not, they all have
+            // us in their list again, and each of them sends us this.
+            let answer = d.leave_again(info, peer, &self.me);
+            if let Some(l) = self.people.get_mut(peer).and_then(|p| p.link.as_mut())
+                && l.left_again < MAX_LEFT_AGAIN
+                && let Some(answer) = answer
+            {
+                l.left_again += 1;
+                self.send_frame(peer, ChatFrame::Group(answer));
+            }
             return self.refused(peer, "a group we left");
         }
         if (joined || invited) && !self.has_room(peer, &conv)
@@ -2155,21 +2182,19 @@ impl<T: Transport> Service<T> {
         self.mark_dirty();
     }
 
-    fn append_system(&mut self, id: &ConversationId, author: &str, text: String) -> MessageId {
+    fn append_system(&mut self, id: &ConversationId, author: &str, text: String) {
         let now = (self.host.now_ms)();
         let conv = self.conversation(id);
         conv.last_activity_ms = now;
         let at_ms = conv.entries.last().map_or(now, |e| e.msg.sent_at_ms.max(now));
-        let message = random_id();
         let msg = StoredMessage {
-            id: message,
+            id: random_id(),
             author: author.to_string(),
             mine: false,
             at_ms,
             body: StoredBody::System(text),
         };
         self.append(id, msg, None);
-        message
     }
 
     fn insert_records(&mut self, id: &ConversationId, records: Vec<Record>) {
@@ -2208,10 +2233,11 @@ impl<T: Transport> Service<T> {
     fn delete_conversation(&mut self, id: &ConversationId) {
         let Some(old) = self.convs.remove(id) else { return };
         // What they have left can come with their next link, but don't go and get it.
-        for p in others(&self.groups, &self.me, id) {
-            if let Some(l) = self.people.get_mut(&p).and_then(|p| p.link.as_mut()) {
-                l.refused = false;
-            }
+        let people = others(&self.groups, &self.me, id);
+        if let ConversationId::Direct(p) = id
+            && let Some(l) = self.people.get_mut(p).and_then(|p| p.link.as_mut())
+        {
+            l.refused = false;
         }
         if let ConversationId::Group(g) = id
             && self.groups.get(g).is_some_and(|g| !g.left)
@@ -2242,7 +2268,7 @@ impl<T: Transport> Service<T> {
         }
         self.list_dirty = true;
         // There may be room for others now.
-        self.retry_refused();
+        self.retry_refused_but(&people);
     }
 
     // ------------------------------------------------------------ attachments
