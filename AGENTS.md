@@ -4,9 +4,9 @@ Read this file first before planning or editing code. Keep changes simple, fast,
 
 ## What this project is
 
-**call-app** is a **performance-first** native Rust peer-to-peer voice and screen-sharing desktop app.
+**call-app** is a **performance-first** native Rust peer-to-peer voice, screen-sharing and chat desktop app.
 
-- **Today (shipped):** 1:1 and **small-group** (up to 8 people, full P2P mesh) end-to-end encrypted voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 4K / 60 fps, with software fallback; encode once with selective `WatchShare` fan-out, decode one watched screen at a time) and shared app/system audio on Windows, using `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
+- **Today (shipped):** 1:1 and **small-group** (up to 8 people, full P2P mesh) end-to-end encrypted voice calls + GPU-accelerated screen sharing (AV1 / HEVC / H.264 up to 4K / 60 fps, with software fallback; encode once with selective `WatchShare` fan-out, decode one watched screen at a time) and shared app/system audio on Windows; direct and group chat with images, videos and replies, without a server (messages wait on the author's device until the recipient is online). Built on `iroh` (QUIC + BBRv3), `eframe`/`egui` (`wgpu`), and a single standalone `.exe` with GitHub Releases auto-update.
 - **Vision (North Star):** **Multi-platform** support (Windows, Linux, macOS) with **low latency**, **minimal CPU/GPU overhead**, and clean, unobtrusive desktop UX (push-to-talk, global hotkeys, per-app audio, echo cancellation). No mandatory accounts, no heavy browser/Electron shell, no server bloat.
 
 When making design choices, build cleanly for today's scope while keeping crate boundaries and abstractions ready for multiple OS backends. See [docs/VISION.md](docs/VISION.md).
@@ -26,17 +26,17 @@ When making design choices, build cleanly for today's scope while keeping crate 
 
 | Crate | Path | Responsibility |
 |---|---|---|
-| `call-proto` | `crates/proto` | Wire protocol (v4): `Control` messages (`Hello`, `Roster`, `WatchShare`, etc.), `RoomId`, `MAX_ROOM_SIZE`, `AudioPacket` (Voice/Share), `EncodedFrame`, `VideoCodec`, constants (`ALPN`, `PROTOCOL_VERSION`). |
-| `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, concurrent incoming handshakes, per-peer QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset). |
+| `call-proto` | `crates/proto` | Wire protocol (v4): `Control` messages (`Hello`, `Roster`, `WatchShare`, etc.), `RoomId`, `MAX_ROOM_SIZE`, `AudioPacket` (Voice/Share), `EncodedFrame`, `VideoCodec`, constants (`ALPN`, `PROTOCOL_VERSION`). Chat frames and limits in `chat.rs` (`CHAT_ALPN`, `CHAT_VERSION`, versioned apart from calls). |
+| `call-net` | `crates/net` | `iroh` P2P endpoint, tickets, concurrent incoming handshakes, per-peer QUIC connection (BBRv3, control stream, audio datagrams, frame-per-stream video + stream reset), chat links and attachment transfers on their own ALPN (`chat.rs`). |
 | `call-audio` | `crates/audio` | `cpal` mic/speaker I/O, `rubato` resampling to 48 kHz, `nnnoiseless` RNNoise, `opus` encode/decode, multi-peer `Mixer` (independent jitter buffers + PLC + per-peer volume + soft limiter), WASAPI process loopback (`ShareAudioCapture`). |
 | `call-video` | `crates/video` | Screen/window capture (WGC), GPU pipeline (D3D11 Video Processor + Media Foundation NVENC/AMF/QSV + DXVA decode), CPU `openh264` fallback, `BitrateController`. |
-| `call-app` | `crates/app` | Compact desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader; speed-dial home, tile call board, settings and share sheets in `ui/`), call state machine (`call/`), persistent TOML config (`config.rs`), low-overhead JSONL call diagnostic logging (`call_log.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`), Windows Firewall check + elevated fix for relayed calls (`firewall.rs`). |
+| `call-app` | `crates/app` | Compact desktop GUI (`eframe`/`egui` + `wgpu` NV12 shader; speed-dial home, tile call board, settings and share sheets in `ui/`), call state machine (`call/`), chat service with its history and outbox on disk (`chat/`), persistent TOML config (`config.rs`), low-overhead JSONL call diagnostic logging (`call_log.rs`), CLI test modes (`cli.rs`), GitHub Releases updater (`update.rs`), Windows Firewall check + elevated fix for relayed calls (`firewall.rs`). |
 
 ## Documentation map (read only what your task needs)
 
 - [docs/VISION.md](docs/VISION.md) — Product vision, Today vs Target matrix, UX roadmap, non-goals.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate boundaries, threading model, data pipelines, call lifecycle, UI rendering.
-- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Wire formats, codec negotiation, QUIC stream/datagram rules, congestion & bitrate adaptation.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate boundaries, threading model, data pipelines, call lifecycle, chat service, UI rendering.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Wire formats, codec negotiation, QUIC stream/datagram rules, congestion & bitrate adaptation, chat.
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — Latency & low-overhead engineering rules, GPU/audio hot-path invariants, profiling & benchmarking.
 - [docs/PR_GUIDE.md](docs/PR_GUIDE.md) — Conventional PR titles, size/risk labels, review-focus structure, and pre-PR checklist.
 - [README.md](README.md) — End-user quick start, build prerequisites, and release instructions.
@@ -78,7 +78,7 @@ Build notes:
 ## Working rules for agents
 
 - **Stay scoped.** Read only the docs and source files needed for your task. Don't refactor unrelated crates, and match the surrounding file's formatting instead of running `cargo fmt --all` across untouched files.
-- **Keep the test harness continuously updated.** Whenever you add functionality, change behavior, or fix a bug, add or update the corresponding automated tests and harnesses (unit/integration tests across crates, pure logic tests in `crates/app/src/call/logic.rs`, and the screen-share quality harness in `crates/video/src/quality/` when touching video or transport) so the test harness continuously grows to cover all or most of the project's functionality.
+- **Keep the test harness continuously updated.** Whenever you add functionality, change behavior, or fix a bug, add or update the corresponding automated tests and harnesses (unit/integration tests across crates, pure logic tests in `crates/app/src/call/logic.rs`, chat scenarios with several in-memory services in `crates/app/src/chat/tests.rs`, and the screen-share quality harness in `crates/video/src/quality/` when touching video or transport) so the test harness continuously grows to cover all or most of the project's functionality.
 - **Thoroughly test before opening a PR.** Every change must be properly tested *before* opening a PR: run `cargo test --workspace` (plus relevant `--release` tests, harnesses, or manual end-to-end checks for UI, audio, hardware video, or networking) and resolve regressions first. Any UI change **must** be visually tested before opening the PR by inspecting rendered screenshots or live views across affected screens/modals, themes, and viewport sizes (headless unit/layout tests alone are not enough). For docs-only changes, verify referenced file paths, symbols, links, and commands against the repo (see [docs/PR_GUIDE.md](docs/PR_GUIDE.md)).
 - **Guard unsafe code.** Every `unsafe` block (Win32/COM/D3D11/MF/WASAPI) must have a clear `// SAFETY:` comment explaining why the invariants hold.
 - **Keep docs truthful.** If your change alters wire protocol, crate APIs, threading, performance invariants, or shipped vs planned status, update the matching file in `docs/` (and `README.md` / `AGENTS.md` if top-level facts changed) in the same PR.

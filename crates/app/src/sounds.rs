@@ -15,6 +15,8 @@
 //!   deafened, since deafen means "I don't want to hear the call". The deafen and
 //!   undeafen cues themselves always play (feedback for the action), and so do the
 //!   connect and end cues (they mark the call's edges; deafen resets per call).
+//! * A chat message plays a soft cue, outside of calls too, unless deafened. The chat
+//!   service decides when ([`crate::call::Shared::play_message_sound`]).
 //! * After a reconnect the shares restart on their own; their cues are skipped for
 //!   [`RESUME_QUIET`] so a dropped link doesn't sound like four share changes.
 
@@ -248,6 +250,13 @@ impl CallSounds {
         self.player.stop_loop();
     }
 
+    /// A chat message arrived.
+    pub fn message(&self) {
+        if !self.silenced.load(Ordering::Relaxed) {
+            self.player.play(Sound::Message);
+        }
+    }
+
     /// React to a state change. Non-blocking. Called under the state lock, so changes
     /// from different threads are seen in order (a stop never overtakes its start).
     pub fn on_change(&self, before: SoundDigest, after: SoundDigest) {
@@ -427,6 +436,7 @@ mod tests {
         cfg.sounds_enabled = false;
         assert!(route(&cfg, Sound::ShareStopped).is_none());
         assert!(route(&cfg, Sound::Ringback).is_none());
+        assert!(route(&cfg, Sound::Message).is_none());
         assert!(route(&cfg, Sound::Ringtone).is_some());
         cfg.ringtone_enabled = false;
         assert!(route(&cfg, Sound::Ringtone).is_none());
